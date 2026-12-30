@@ -2852,6 +2852,7 @@
   "host.card.settings.vdd_copy_guide": "セットアップガイドをコピー",
   "host.card.settings.discovery": "LAN検出（mDNS）",
   "host.card.settings.discovery_loopback": "ループバックバインド時は無効",
+  "host.card.settings.discovery_non_lan": "非LANバインド時は無効（0.0.0.0 を使用）",
   "host.card.settings.install_service": "SYSTEMサービスをインストール…",
   "host.card.settings.start_service": "SYSTEMサービスを開始",
   "host.card.settings.uninstall_service": "SYSTEMサービスをアンインストール…",

@@ -171,6 +171,8 @@ pub struct HostSnapshot {
     pub remote_update_eligible: bool,
     #[serde(default)]
     pub listen_is_loopback: bool,
+    #[serde(default)]
+    pub listen_is_non_lan: bool,
     pub pause_screen: bool,
     pub running_as_service: bool,
     pub active_desktop: String,
@@ -184,6 +186,16 @@ pub struct HostSnapshot {
         deserialize_with = "versyxdesk_core::i18n::deserialize_language_preference_or_default"
     )]
     pub language: versyxdesk_core::i18n::LanguagePreference,
+}
+
+fn is_non_lan_bind_addr(addr: std::net::SocketAddr) -> bool {
+    !addr.ip().is_loopback()
+        && !addr.ip().is_unspecified()
+        && !matches!(
+            addr.ip(),
+            std::net::IpAddr::V4(v4)
+                if versyxdesk_core::desktop::discovery::is_discoverable_lan_ipv4(v4)
+        )
 }
 
 impl HostSnapshot {
@@ -259,6 +271,7 @@ impl HostSnapshot {
                 .map(|g| g.clone()),
             remote_update_eligible: shared.remote_update_eligible,
             listen_is_loopback: shared.listen_addr.ip().is_loopback(),
+            listen_is_non_lan: is_non_lan_bind_addr(shared.listen_addr),
             pause_screen: shared.pause_screen.load(Ordering::Relaxed),
             running_as_service: shared.running_as_service,
             active_desktop,
@@ -1869,6 +1882,17 @@ mod tests {
             !legacy.listen_is_loopback,
             "legacy snapshot without listenIsLoopback must default to false"
         );
+        assert!(
+            !legacy.listen_is_non_lan,
+            "legacy snapshot without listenIsNonLan must default to false"
+        );
+
+        // Verify non-LAN bind classifier distinguishes Tailscale/WAN binds from wildcard,
+        // loopback, and private LAN binds.
+        assert!(is_non_lan_bind_addr("100.64.0.10:4685".parse().unwrap()));
+        assert!(!is_non_lan_bind_addr("0.0.0.0:4685".parse().unwrap()));
+        assert!(!is_non_lan_bind_addr("127.0.0.1:4685".parse().unwrap()));
+        assert!(!is_non_lan_bind_addr("192.168.1.20:4685".parse().unwrap()));
 
         // Modern payload with `hostVersion`, `allowAudio: false`, and `allowUiAutomation: false` round-trips cleanly.
         let mut modern = legacy;

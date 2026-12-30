@@ -3137,6 +3137,7 @@
   "host.card.settings.vdd_copy_guide": "Kopiuj poradnik",
   "host.card.settings.discovery": "Wykrywanie w sieci LAN (mDNS)",
   "host.card.settings.discovery_loopback": "Nieaktywne na adresie loopback",
+  "host.card.settings.discovery_non_lan": "Nieaktywne na adresie spoza LAN (użyj 0.0.0.0)",
   "host.card.settings.install_service": "Zainstaluj usługę SYSTEM…",
   "host.card.settings.start_service": "Uruchom usługę SYSTEM",
   "host.card.settings.uninstall_service": "Odinstaluj usługę SYSTEM…",

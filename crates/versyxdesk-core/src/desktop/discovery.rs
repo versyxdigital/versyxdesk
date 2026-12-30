@@ -18,6 +18,9 @@ pub const MDNS_PORT: u16 = 5353;
 pub const MDNS_SERVICE_TYPE: &str = "_versyxdesk._tcp.local.";
 pub const MDNS_DNS_SD_ENUM_TYPE: &str = "_services._dns-sd._udp.local.";
 pub const MAX_MDNS_PACKET_BYTES: usize = 1500;
+/// RFC 6762 §17 allows incoming LAN mDNS datagrams up to 9000 bytes (for example Apple
+/// `mDNSResponder` queries carrying Known-Answer Suppression records on busy Wi-Fi networks).
+pub const MAX_MDNS_RECV_PACKET_BYTES: usize = 9000;
 pub const MAX_PAIRING_URI_BYTES: usize = 2048;
 /// Default TLS 1.3 TCP port for the opt-in Mobile AI Co-Pilot Companion Bridge (`versyxdesk://companion`).
 pub const COMPANION_DEFAULT_PORT: u16 = 4686;
@@ -36,8 +39,8 @@ const DNS_CLASS_CACHE_FLUSH: u16 = 0x8000;
 const DNS_QCLASS_UNICAST_RESPONSE: u16 = 0x8000;
 const MAX_DNS_NAME_JUMPS: usize = 16;
 const MAX_DNS_NAME_BYTES: usize = 255;
-const MAX_DNS_RECORDS_PER_PACKET: usize = 64;
-const MAX_DNS_QUESTIONS_PER_PACKET: usize = 32;
+const MAX_DNS_RECORDS_PER_PACKET: usize = 128;
+const MAX_DNS_QUESTIONS_PER_PACKET: usize = 64;
 const MAX_DISCOVERED_HOSTS: usize = 64;
 const MAX_TAILSCALE_PROBE_PEERS: usize = 24;
 const MAX_TAILSCALE_CONCURRENT_PROBES: usize = 8;
@@ -1358,7 +1361,7 @@ pub fn parse_mdns_query_for_host(
     instance_fqdn: Option<&str>,
     hostname_local: Option<&str>,
 ) -> Option<MdnsQueryMatch> {
-    if packet.len() < 12 || packet.len() > MAX_MDNS_PACKET_BYTES {
+    if packet.len() < 12 || packet.len() > MAX_MDNS_RECV_PACKET_BYTES {
         return None;
     }
     let flags = u16::from_be_bytes([packet[2], packet[3]]);
@@ -1590,7 +1593,7 @@ fn parse_mdns_response_detailed(packet: &[u8]) -> ParsedMdnsPacket {
         goodbye_instances: HashSet::new(),
         goodbye_hosts: HashSet::new(),
     };
-    if packet.len() < 12 || packet.len() > MAX_MDNS_PACKET_BYTES {
+    if packet.len() < 12 || packet.len() > MAX_MDNS_RECV_PACKET_BYTES {
         return empty();
     }
     let flags = u16::from_be_bytes([packet[2], packet[3]]);
@@ -2020,7 +2023,7 @@ fn discover_lan_mdns_hosts_blocking(timeout: Duration) -> Vec<DiscoveredHost> {
             let _ = sock.send_to(&query, target);
         }
         match sock.recv_from(&mut buf) {
-            Ok((n, _src)) if n > 0 && n <= MAX_MDNS_PACKET_BYTES => {
+            Ok((n, _src)) if n > 0 && n <= MAX_MDNS_RECV_PACKET_BYTES => {
                 let parsed = parse_mdns_response_detailed(&buf[..n]);
                 if !parsed.goodbye_hosts.is_empty() || !parsed.goodbye_instances.is_empty() {
                     evicted_hosts.extend(parsed.goodbye_hosts.iter().cloned());
@@ -3052,5 +3055,20 @@ mod tests {
             select_primary_lan_ipv4(&[Ipv4Addr::new(192, 168, 1, 20)], &[]),
             Some(Ipv4Addr::new(192, 168, 1, 20))
         );
+    }
+
+    #[test]
+    fn mdns_accepts_large_rfc6762_queries_with_known_answers_and_rejects_oversized() {
+        let mut large_query = build_mdns_ptr_query(true);
+        // Simulate an Apple mDNSResponder query with trailing Known-Answer records (> 1500 B).
+        large_query.resize(2400, 0);
+        let qm = parse_mdns_query_wants_versyxdesk(&large_query)
+            .expect("RFC 6762 §17 query > 1500 B must be accepted");
+        assert!(qm.wants_service_record);
+        assert!(qm.unicast_requested);
+
+        let mut oversized = build_mdns_ptr_query(true);
+        oversized.resize(MAX_MDNS_RECV_PACKET_BYTES + 1, 0);
+        assert!(parse_mdns_query_wants_versyxdesk(&oversized).is_none());
     }
 }

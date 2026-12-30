@@ -2947,6 +2947,7 @@
   "host.card.settings.vdd_copy_guide": "Copiar guia de configuração",
   "host.card.settings.discovery": "Descoberta na LAN (mDNS)",
   "host.card.settings.discovery_loopback": "Inativo em endereço loopback",
+  "host.card.settings.discovery_non_lan": "Inativo fora da LAN (use 0.0.0.0)",
   "host.card.settings.install_service": "Instalar serviço SYSTEM…",
   "host.card.settings.start_service": "Iniciar serviço SYSTEM",
   "host.card.settings.uninstall_service": "Desinstalar serviço SYSTEM…",

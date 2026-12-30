@@ -421,6 +421,96 @@ fn is_shortcut_modifier(keysym: u32) -> bool {
     )
 }
 
+fn is_shift_modifier(keysym: u32) -> bool {
+    matches!(keysym, 0xFFE1 | 0xFFE2)
+}
+
+fn opposite_ascii_letter_keysym(keysym: u32) -> Option<u32> {
+    match keysym {
+        0x0041..=0x005A | 0x0061..=0x007A => Some(keysym ^ 0x20),
+        _ => None,
+    }
+}
+
+/// Pure key-event mapper for Direct RDP sessions:
+/// - Always sends hardware scan codes (`Operation::KeyPressed`/`KeyReleased`) for modifiers,
+///   special keys, shortcut chords, `Space`, lowercase ASCII letters (`w`/`a`/`s`/`d`), ASCII
+///   digits (`0`–`9`), and shifted uppercase letters (`Shift+W`) so browser/native games receive
+///   real physical scan codes instead of `VK_PACKET`.
+/// - Keeps `Operation::UnicodeKeyPressed`/`UnicodeKeyReleased` for unshifted uppercase text
+///   (mobile auto-cap / `send_text`), shifted punctuation, and non-ASCII Unicode so cross-layout
+///   typing stays accurate.
+fn map_rdp_key_operation(
+    pressed: bool,
+    keysym: u32,
+    held_shortcut_mods: &mut HashSet<u32>,
+    held_shift_mods: &mut HashSet<u32>,
+    active_unicode_keys: &mut HashMap<u32, char>,
+) -> Option<Operation> {
+    if is_shortcut_modifier(keysym) {
+        if pressed {
+            held_shortcut_mods.insert(keysym);
+        } else {
+            held_shortcut_mods.remove(&keysym);
+        }
+        return keysym_to_rdp_scancode(keysym).map(|(ext, code)| {
+            let sc = Scancode::from_u8(ext, code);
+            if pressed {
+                Operation::KeyPressed(sc)
+            } else {
+                Operation::KeyReleased(sc)
+            }
+        });
+    }
+    if is_shift_modifier(keysym) {
+        if pressed {
+            held_shift_mods.insert(keysym);
+        } else {
+            held_shift_mods.remove(&keysym);
+        }
+        return keysym_to_rdp_scancode(keysym).map(|(ext, code)| {
+            let sc = Scancode::from_u8(ext, code);
+            if pressed {
+                Operation::KeyPressed(sc)
+            } else {
+                Operation::KeyReleased(sc)
+            }
+        });
+    }
+
+    if pressed {
+        let prefer_scancode = !held_shortcut_mods.is_empty()
+            || keysym == 0x0020
+            || matches!(keysym, 0x0061..=0x007A | 0x0030..=0x0039)
+            || (!held_shift_mods.is_empty() && matches!(keysym, 0x0041..=0x005A));
+
+        if prefer_scancode && let Some((ext, code)) = keysym_to_rdp_scancode(keysym) {
+            // Clear any prior Unicode tracking for this letter (or opposite case) if Shift
+            // toggled mid-hold so key-up releases the hardware scancode cleanly.
+            active_unicode_keys.remove(&keysym);
+            if let Some(alt) = opposite_ascii_letter_keysym(keysym) {
+                active_unicode_keys.remove(&alt);
+            }
+            return Some(Operation::KeyPressed(Scancode::from_u8(ext, code)));
+        }
+        if let Some(ch) = keysym_to_unicode_char(keysym) {
+            active_unicode_keys.insert(keysym, ch);
+            Some(Operation::UnicodeKeyPressed(ch))
+        } else {
+            keysym_to_rdp_scancode(keysym)
+                .map(|(ext, code)| Operation::KeyPressed(Scancode::from_u8(ext, code)))
+        }
+    } else if let Some(ch) = active_unicode_keys.remove(&keysym).or_else(|| {
+        opposite_ascii_letter_keysym(keysym).and_then(|alt| active_unicode_keys.remove(&alt))
+    }) {
+        Some(Operation::UnicodeKeyReleased(ch))
+    } else if let Some((ext, code)) = keysym_to_rdp_scancode(keysym) {
+        Some(Operation::KeyReleased(Scancode::from_u8(ext, code)))
+    } else {
+        keysym_to_unicode_char(keysym).map(Operation::UnicodeKeyReleased)
+    }
+}
+
 fn decode_windows_1252(bytes: &[u8]) -> String {
     const CP1252_EXTRA: [char; 32] = [
         '\u{20AC}', '\u{0081}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}',
@@ -2610,6 +2700,7 @@ async fn run_rdp_session(
     let mut input_db = InputDatabase::new();
     let mut last_mouse_mask: u32 = 0;
     let mut held_shortcut_mods: HashSet<u32> = HashSet::new();
+    let mut held_shift_mods: HashSet<u32> = HashSet::new();
     let mut active_unicode_keys: HashMap<u32, char> = HashMap::new();
     let mut clip_fifo = RdpClipFifoState::default();
     let mut frame_seq: u64 = 0;
@@ -2835,6 +2926,7 @@ async fn run_rdp_session(
                                 let _ = input_db.release_all();
                                 last_mouse_mask = 0;
                                 held_shortcut_mods.clear();
+                                held_shift_mods.clear();
                                 active_unicode_keys.clear();
 
                                 let mut seq = activation_factory.create();
@@ -3117,44 +3209,13 @@ async fn run_rdp_session(
                         }
                     }
                     RdpOutbound::Key { pressed, keysym } => {
-                        let op = if is_shortcut_modifier(keysym) {
-                            if pressed {
-                                held_shortcut_mods.insert(keysym);
-                            } else {
-                                held_shortcut_mods.remove(&keysym);
-                            }
-                            keysym_to_rdp_scancode(keysym).map(|(ext, code)| {
-                                let sc = Scancode::from_u8(ext, code);
-                                if pressed {
-                                    Operation::KeyPressed(sc)
-                                } else {
-                                    Operation::KeyReleased(sc)
-                                }
-                            })
-                        } else if pressed {
-                            // When NO Ctrl/Alt/Win modifier is held and the keysym is a printable character,
-                            // send UnicodeKeyPressed so shifted symbols (!, @, A, +) and CapsLock states
-                            // always type the exact intended character on any keyboard layout.
-                            if held_shortcut_mods.is_empty()
-                                && let Some(ch) = keysym_to_unicode_char(keysym)
-                            {
-                                active_unicode_keys.insert(keysym, ch);
-                                Some(Operation::UnicodeKeyPressed(ch))
-                            } else if let Some((ext, code)) = keysym_to_rdp_scancode(keysym) {
-                                Some(Operation::KeyPressed(Scancode::from_u8(ext, code)))
-                            } else if let Some(ch) = keysym_to_unicode_char(keysym) {
-                                active_unicode_keys.insert(keysym, ch);
-                                Some(Operation::UnicodeKeyPressed(ch))
-                            } else {
-                                None
-                            }
-                        } else if let Some(ch) = active_unicode_keys.remove(&keysym) {
-                            Some(Operation::UnicodeKeyReleased(ch))
-                        } else if let Some((ext, code)) = keysym_to_rdp_scancode(keysym) {
-                            Some(Operation::KeyReleased(Scancode::from_u8(ext, code)))
-                        } else {
-                            keysym_to_unicode_char(keysym).map(Operation::UnicodeKeyReleased)
-                        };
+                        let op = map_rdp_key_operation(
+                            pressed,
+                            keysym,
+                            &mut held_shortcut_mods,
+                            &mut held_shift_mods,
+                            &mut active_unicode_keys,
+                        );
 
                         if let Some(op) = op {
                             let events = input_db.apply([op]);
@@ -3784,5 +3845,39 @@ mod tests {
         assert_eq!(adopted, dual);
         // Mismatched desktop size is rejected cleanly
         assert!(RdpMonitorLayoutPlan::from_gcc_monitors(&gcc.monitors, 1920, 1080).is_none());
+
+        // 5. Direct RDP key mapping: WASD, Space, digits, and Shift+W emit hardware Scancodes
+        //    while unshifted uppercase & non-ASCII keep UnicodeKeyPressed.
+        let mut shortcuts = HashSet::new();
+        let mut shifts = HashSet::new();
+        let mut unicodes = HashMap::new();
+        assert!(matches!(
+            map_rdp_key_operation(true, b'w' as u32, &mut shortcuts, &mut shifts, &mut unicodes),
+            Some(Operation::KeyPressed(sc)) if sc == Scancode::from_u8(false, 0x11)
+        ));
+        assert!(matches!(
+            map_rdp_key_operation(true, 0x0020, &mut shortcuts, &mut shifts, &mut unicodes),
+            Some(Operation::KeyPressed(sc)) if sc == Scancode::from_u8(false, 0x39)
+        ));
+        assert!(matches!(
+            map_rdp_key_operation(true, b'W' as u32, &mut shortcuts, &mut shifts, &mut unicodes),
+            Some(Operation::UnicodeKeyPressed('W'))
+        ));
+        assert!(matches!(
+            map_rdp_key_operation(false, b'W' as u32, &mut shortcuts, &mut shifts, &mut unicodes),
+            Some(Operation::UnicodeKeyReleased('W'))
+        ));
+        assert!(matches!(
+            map_rdp_key_operation(true, 0xFFE1, &mut shortcuts, &mut shifts, &mut unicodes),
+            Some(Operation::KeyPressed(_))
+        ));
+        assert!(matches!(
+            map_rdp_key_operation(true, b'W' as u32, &mut shortcuts, &mut shifts, &mut unicodes),
+            Some(Operation::KeyPressed(sc)) if sc == Scancode::from_u8(false, 0x11)
+        ));
+        assert!(matches!(
+            map_rdp_key_operation(true, 'é' as u32, &mut shortcuts, &mut shifts, &mut unicodes),
+            Some(Operation::UnicodeKeyPressed('é'))
+        ));
     }
 }

@@ -2852,6 +2852,7 @@
   "host.card.settings.vdd_copy_guide": "复制配置指南",
   "host.card.settings.discovery": "局域网发现（mDNS）",
   "host.card.settings.discovery_loopback": "回环地址绑定时未启用",
+  "host.card.settings.discovery_non_lan": "非局域网绑定时未启用（请使用 0.0.0.0）",
   "host.card.settings.install_service": "安装 SYSTEM 服务…",
   "host.card.settings.start_service": "启动 SYSTEM 服务",
   "host.card.settings.uninstall_service": "卸载 SYSTEM 服务…",

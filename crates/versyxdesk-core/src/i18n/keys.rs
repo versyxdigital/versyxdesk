@@ -2789,6 +2789,7 @@ define_msg_keys! {
     HostCardSettingsVddCopyGuide => "host.card.settings.vdd_copy_guide",
     HostCardSettingsDiscovery => "host.card.settings.discovery",
     HostCardSettingsDiscoveryLoopback => "host.card.settings.discovery_loopback",
+    HostCardSettingsDiscoveryNonLan => "host.card.settings.discovery_non_lan",
     HostCardSettingsInstallService => "host.card.settings.install_service",
     HostCardSettingsStartService => "host.card.settings.start_service",
     HostCardSettingsUninstallService => "host.card.settings.uninstall_service",

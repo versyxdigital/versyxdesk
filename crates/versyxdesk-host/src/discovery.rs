@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use tokio::net::UdpSocket as TokioUdpSocket;
 use tokio::sync::watch;
 use versyxdesk_core::desktop::discovery::{
-    MAX_MDNS_PACKET_BYTES, MDNS_MULTICAST_V4, MDNS_PORT, MDNS_SERVICE_TYPE, MdnsServiceRecord,
+    MAX_MDNS_RECV_PACKET_BYTES, MDNS_MULTICAST_V4, MDNS_PORT, MDNS_SERVICE_TYPE, MdnsServiceRecord,
     bind_mdns_multicast_socket, build_mdns_local_hostname, build_mdns_service_announcement,
     cert_fingerprint_prefix16, detect_primary_lan_ipv4, is_discoverable_lan_ipv4,
     parse_mdns_query_for_host, sanitize_mdns_instance_label,
@@ -133,6 +133,7 @@ async fn run_host_mdns_loop(
 ) {
     let multicast_dest = SocketAddr::V4(SocketAddrV4::new(MDNS_MULTICAST_V4, MDNS_PORT));
     let mut logged_bind_failure = false;
+    let mut logged_no_lan_ip = false;
 
     while !*shutdown_rx.borrow() {
         // 1. Park completely at 0 wakeups/sec while LAN discovery is disabled.
@@ -150,11 +151,26 @@ async fn run_host_mdns_loop(
             continue;
         }
 
-        // 2. Resolve private LAN IPv4; if offline/disconnected, wait passively before retrying.
+        // 2. Resolve private LAN IPv4; if offline/disconnected or bound to a non-LAN IP (e.g.
+        //    Tailscale), log once and wait passively before retrying.
         let Some(lan_ip) = resolve_advertised_lan_ipv4(shared.listen_addr) else {
+            if !logged_no_lan_ip {
+                if !shared.listen_addr.ip().is_unspecified() {
+                    tracing::warn!(
+                        "LAN mDNS discovery is enabled, but host is bound to non-LAN address {} — bind to 0.0.0.0 or a private LAN IPv4 to advertise on Wi-Fi/LAN",
+                        shared.listen_addr
+                    );
+                } else {
+                    tracing::debug!(
+                        "LAN mDNS discovery waiting for an active private LAN IPv4 adapter"
+                    );
+                }
+                logged_no_lan_ip = true;
+            }
             wait_backoff_or_signal(&shared, &mut shutdown_rx, MDNS_RETRY_BACKOFF).await;
             continue;
         };
+        logged_no_lan_ip = false;
         shared.update_connect_ip_if_unspecified(lan_ip);
 
         let std_sock = match bind_mdns_multicast_socket(if shared.listen_addr.ip().is_unspecified() {
@@ -265,7 +281,7 @@ async fn run_host_mdns_loop(
                 }
                 recv = sock.recv_from(&mut buf) => {
                     match recv {
-                        Ok((n, src)) if n > 0 && n <= MAX_MDNS_PACKET_BYTES => {
+                        Ok((n, src)) if n > 0 && n <= MAX_MDNS_RECV_PACKET_BYTES => {
                             // Answer `_versyxdesk._tcp.local.` PTR browse queries as well as Apple
                             // Bonjour / RFC 6762 follow-up SRV/TXT/A resolution queries for this
                             // host instance, while ignoring generic DNS-SD meta-browsing.

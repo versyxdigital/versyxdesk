@@ -339,7 +339,7 @@ struct HostEditorSheet: View {
             }
         } footer: {
             if mergedNearbyHosts.isEmpty && bonjour.hasCompletedInitialSweep && bonjour.errorMessage == nil {
-                Text("Automatic discovery finds Windows PCs on the same Wi-Fi network with LAN Discovery turned on. For Tailscale or remote PCs, scan the QR code or enter the address below.")
+                Text("Automatic discovery finds Windows PCs on the same Wi-Fi network when Windows is set to a Private network and LAN Discovery is enabled. For Tailscale, Public Wi-Fi, or managed networks, scan the QR code or enter the address below.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }

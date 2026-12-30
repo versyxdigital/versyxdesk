@@ -23,12 +23,13 @@ use windows::Win32::UI::HiDpi::{
 };
 #[cfg(target_os = "windows")]
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-    KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE,
-    MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
-    MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
-    MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
-    SendInput, VIRTUAL_KEY,
+    GetKeyState, GetKeyboardLayout, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE,
+    MAPVK_VK_TO_CHAR, MAPVK_VK_TO_VSC_EX, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
+    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
+    MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, MapVirtualKeyExW, SendInput,
+    VIRTUAL_KEY, VK_CAPITAL, VkKeyScanExW,
 };
 #[cfg(target_os = "windows")]
 use windows::Win32::UI::Input::Pointer::{
@@ -38,7 +39,8 @@ use windows::Win32::UI::Input::Pointer::{
 };
 #[cfg(target_os = "windows")]
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, PEN_FLAG_BARREL as WIN_PEN_FLAG_BARREL, PEN_FLAG_ERASER as WIN_PEN_FLAG_ERASER,
+    GetForegroundWindow, GetSystemMetrics, GetWindowThreadProcessId,
+    PEN_FLAG_BARREL as WIN_PEN_FLAG_BARREL, PEN_FLAG_ERASER as WIN_PEN_FLAG_ERASER,
     PEN_FLAG_INVERTED as WIN_PEN_FLAG_INVERTED, PEN_MASK_PRESSURE, PEN_MASK_ROTATION,
     PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PT_PEN, PT_TOUCH, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
     SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, TOUCH_MASK_CONTACTAREA, TOUCH_MASK_PRESSURE, XBUTTON1,
@@ -532,7 +534,7 @@ pub fn enable_per_monitor_dpi_awareness() {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InjectedKeyMode {
     Scancode(bool, u8),
     Unicode(char),
@@ -1399,42 +1401,50 @@ impl InputInjector {
     pub fn inject_key(&mut self, keysym: u32, pressed: bool) {
         let mode = if pressed {
             // Compute injection mode BEFORE inserting so we know current modifier chord accurately.
-            let modifier_chord = self.has_ctrl() || self.has_alt() || self.has_win();
-            let is_special = (0xFE00..=0xFFFF).contains(&keysym);
-            let is_shift_space = keysym == 0x0020 && self.has_shift();
+            let chosen = choose_key_injection_mode(
+                keysym,
+                self.has_ctrl(),
+                self.has_alt(),
+                self.has_win(),
+                self.has_shift(),
+                is_host_caps_lock_on(),
+                resolve_foreground_layout_scancode,
+            );
 
-            let chosen = if (is_special || modifier_chord || is_shift_space)
-                && let Some((extended, scancode)) = keysym_to_rdp_scancode(keysym)
-            {
-                Some(InjectedKeyMode::Scancode(extended, scancode))
-            } else if let Some(ch) = keysym_to_printable_char(keysym) {
-                Some(InjectedKeyMode::Unicode(ch))
-            } else {
-                keysym_to_rdp_scancode(keysym).map(|(ext, sc)| InjectedKeyMode::Scancode(ext, sc))
-            };
-
-            if let Some(m) = chosen
-                && (self.active_keys.contains_key(&keysym) || self.active_keys.len() < MAX_ACTIVE_KEYS)
-            {
-                self.active_keys.insert(keysym, m);
+            if let Some(m) = chosen {
+                // If Shift toggled while a physical letter key stayed held (e.g. 'w' -> 'W' repeat),
+                // replace the opposite-case entry in place so `active_keys` never holds duplicates
+                // for the same physical key.
+                if let Some(alt) = opposite_ascii_letter_keysym(keysym)
+                    && self.active_keys.get(&alt).copied() == Some(m)
+                {
+                    self.active_keys.remove(&alt);
+                }
+                if self.active_keys.contains_key(&keysym) || self.active_keys.len() < MAX_ACTIVE_KEYS {
+                    self.active_keys.insert(keysym, m);
+                }
             }
             chosen
-        } else if let Some(recorded) = self.active_keys.remove(&keysym) {
+        } else if let Some(recorded) = self.active_keys.remove(&keysym).or_else(|| {
+            // Handle Shift pressed/released mid-hold: pressing 'w' then holding Shift then releasing
+            // sends key-up for 'W' (0x0057) instead of 'w' (0x0077) — release the matching active key
+            // so WASD / sprint combos never get stuck.
+            opposite_ascii_letter_keysym(keysym).and_then(|alt| self.active_keys.remove(&alt))
+        }) {
             // Release using the EXACT mode (Scancode vs Unicode) used on press, even if
             // Ctrl/Alt/Win/Shift was released first.
             Some(recorded)
         } else {
-            // Unpaired key-up fallback
-            let is_special = (0xFE00..=0xFFFF).contains(&keysym);
-            if is_special
-                && let Some((extended, scancode)) = keysym_to_rdp_scancode(keysym)
-            {
-                Some(InjectedKeyMode::Scancode(extended, scancode))
-            } else if let Some(ch) = keysym_to_printable_char(keysym) {
-                Some(InjectedKeyMode::Unicode(ch))
-            } else {
-                keysym_to_rdp_scancode(keysym).map(|(ext, sc)| InjectedKeyMode::Scancode(ext, sc))
-            }
+            // Unpaired key-up fallback uses the same layout-aware scancode classifier.
+            choose_key_injection_mode(
+                keysym,
+                self.has_ctrl(),
+                self.has_alt(),
+                self.has_win(),
+                self.has_shift(),
+                is_host_caps_lock_on(),
+                resolve_foreground_layout_scancode,
+            )
         };
 
         if !pressed && (keysym == 0xFFE3 || keysym == 0xFFE4) {
@@ -1537,6 +1547,173 @@ fn send_key_mode(mode: InjectedKeyMode, pressed: bool) {
     {
         let _ = (mode, pressed);
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LayoutScancodeMapping {
+    extended: bool,
+    scancode: u8,
+    needs_shift: bool,
+    needs_ctrl_or_alt: bool,
+}
+
+fn opposite_ascii_letter_keysym(keysym: u32) -> Option<u32> {
+    match keysym {
+        0x0041..=0x005A | 0x0061..=0x007A => Some(keysym ^ 0x20),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn is_host_caps_lock_on() -> bool {
+    unsafe { (GetKeyState(i32::from(VK_CAPITAL.0)) & 1) != 0 }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn is_host_caps_lock_on() -> bool {
+    false
+}
+
+/// Resolves an ASCII graphic character (`0x21..=0x7E`) to the active foreground window's
+/// hardware scan code via `VkKeyScanExW` + `MapVirtualKeyExW(MAPVK_VK_TO_VSC_EX)`.
+/// Skips dead keys (`MAPVK_VK_TO_CHAR` bit 31) so international dead-key accents fall back to
+/// exact `KEYEVENTF_UNICODE` without swallowing the next typed character.
+#[cfg(target_os = "windows")]
+fn resolve_foreground_layout_scancode(ch: char) -> Option<LayoutScancodeMapping> {
+    if !ch.is_ascii_graphic() {
+        return None;
+    }
+    let hwnd = unsafe { GetForegroundWindow() };
+    let thread_id = if !hwnd.0.is_null() {
+        unsafe { GetWindowThreadProcessId(hwnd, None) }
+    } else {
+        0
+    };
+    let mut hkl = unsafe { GetKeyboardLayout(thread_id) };
+    if hkl.is_invalid() {
+        // UWP/ApplicationFrameHost, conhost, and cross-privilege foreground windows can return
+        // a null HKL; fall back to the host input thread's active layout instead of degrading
+        // WASD/ASCII keys to VK_PACKET.
+        hkl = unsafe { GetKeyboardLayout(0) };
+    }
+    let vk_scan = unsafe { VkKeyScanExW(ch as u16, hkl) };
+    if vk_scan == -1 {
+        return None;
+    }
+    let raw = vk_scan as u16;
+    let vk = u32::from(raw & 0xFF);
+    let shift_state = (raw >> 8) & 0xFF;
+
+    // Never inject a layout dead key as a raw scancode — it would wait for a second keystroke.
+    let mapped_char = unsafe { MapVirtualKeyExW(vk, MAPVK_VK_TO_CHAR, Some(hkl)) };
+    if (mapped_char & 0x8000_0000) != 0 {
+        return None;
+    }
+
+    let vsc = unsafe { MapVirtualKeyExW(vk, MAPVK_VK_TO_VSC_EX, Some(hkl)) };
+    let low = (vsc & 0xFF) as u8;
+    if vsc == 0 || low == 0 {
+        return None;
+    }
+    let prefix = (vsc >> 8) & 0xFF;
+    let extended = prefix == 0xE0 || prefix == 0xE1;
+    Some(LayoutScancodeMapping {
+        extended,
+        scancode: low,
+        needs_shift: (shift_state & 0x01) != 0,
+        // Route any non-Shift modifier (Ctrl, Alt/AltGr, Hankaku, layout-specific bits) through
+        // exact Unicode injection instead of a bare scancode.
+        needs_ctrl_or_alt: (shift_state & !0x01) != 0,
+    })
+}
+
+#[cfg(not(target_os = "windows"))]
+fn resolve_foreground_layout_scancode(ch: char) -> Option<LayoutScancodeMapping> {
+    if !ch.is_ascii_graphic() {
+        return None;
+    }
+    let (extended, scancode) = keysym_to_rdp_scancode(ch as u32)?;
+    Some(LayoutScancodeMapping {
+        extended,
+        scancode,
+        needs_shift: ch.is_ascii_uppercase(),
+        needs_ctrl_or_alt: false,
+    })
+}
+
+/// Chooses between hardware scan codes (`KEYEVENTF_SCANCODE`) and exact Unicode text injection
+/// (`KEYEVENTF_UNICODE`).
+///
+/// Games (WebGL/three.js `KeyboardEvent.code`, DirectInput, Raw Input, SDL, Unreal/Unity) read
+/// hardware scan codes and ignore `VK_PACKET` (`KEYEVENTF_UNICODE`, scan code `0x00`). We therefore
+/// inject `Space`, special keys, modifier chords, and layout-verified ASCII keys (`w`/`a`/`s`/`d`,
+/// digits, matching punctuation, and shifted uppercase) as real hardware scan codes while keeping
+/// `KEYEVENTF_UNICODE` for non-ASCII characters, AltGr symbols, dead keys, and unshifted uppercase
+/// text sent by mobile auto-capitalization or text paste.
+fn choose_key_injection_mode<F>(
+    keysym: u32,
+    has_ctrl: bool,
+    has_alt: bool,
+    has_win: bool,
+    has_shift: bool,
+    caps_lock_on: bool,
+    mut resolve_layout: F,
+) -> Option<InjectedKeyMode>
+where
+    F: FnMut(char) -> Option<LayoutScancodeMapping>,
+{
+    let is_special = (0xFE00..=0xFFFF).contains(&keysym);
+    let modifier_chord = has_ctrl || has_alt || has_win;
+
+    if (is_special || keysym == 0x0020)
+        && let Some((extended, scancode)) = keysym_to_rdp_scancode(keysym)
+    {
+        return Some(InjectedKeyMode::Scancode(extended, scancode));
+    }
+
+    if modifier_chord {
+        if let Some(ch) = keysym_to_printable_char(keysym)
+            && ch.is_ascii_graphic()
+            && let Some(m) = resolve_layout(ch.to_ascii_lowercase())
+            && !m.needs_ctrl_or_alt
+        {
+            return Some(InjectedKeyMode::Scancode(m.extended, m.scancode));
+        }
+        if let Some((extended, scancode)) = keysym_to_rdp_scancode(keysym) {
+            return Some(InjectedKeyMode::Scancode(extended, scancode));
+        }
+    }
+
+    if let Some(ch) = keysym_to_printable_char(keysym) {
+        if ch.is_ascii_graphic()
+            && let Some(m) = resolve_layout(ch)
+            && !m.needs_ctrl_or_alt
+        {
+            let use_scancode = if ch.is_ascii_lowercase() {
+                // Always prefer hardware scancode for lowercase letters even if Shift is currently
+                // held (e.g. mobile Gaming Keymap holding Shift for sprint while sending 'w').
+                !m.needs_shift
+            } else if ch.is_ascii_uppercase() {
+                // Desktop Shift+W or CapsLock uses hardware scancode; unshifted 'W' (mobile
+                // auto-capitalization / send_text) stays Unicode so case is never lost.
+                has_shift || caps_lock_on
+            } else if ch.is_ascii_digit() {
+                // Hardware Digit0-Digit9 on QWERTY/UK/DE/ES/IT/JP; falls back to Unicode on
+                // unshifted AZERTY where digits require Shift.
+                !m.needs_shift || has_shift
+            } else {
+                // Punctuation uses hardware scancode only when host layout Shift state matches.
+                m.needs_shift == has_shift
+            };
+
+            if use_scancode {
+                return Some(InjectedKeyMode::Scancode(m.extended, m.scancode));
+            }
+        }
+        return Some(InjectedKeyMode::Unicode(ch));
+    }
+
+    keysym_to_rdp_scancode(keysym).map(|(ext, sc)| InjectedKeyMode::Scancode(ext, sc))
 }
 
 fn keysym_to_printable_char(keysym: u32) -> Option<char> {
@@ -2615,5 +2792,127 @@ mod tests {
         assert!(!inj.multitouch_fallback_down);
         assert_eq!(inj.held_buttons, 0x04);
         assert!(!inj.take_multitouch_fallback_left_release());
+    }
+
+    #[test]
+    fn gaming_wasd_space_digits_and_shift_combos_use_hardware_scancodes_while_unicode_stays_accurate()
+    {
+        let qwerty = |ch: char| -> Option<LayoutScancodeMapping> {
+            let (sc, needs_shift) = match ch {
+                'w' => (0x11, false),
+                'W' => (0x11, true),
+                'a' => (0x1E, false),
+                's' => (0x1F, false),
+                'd' => (0x20, false),
+                '1' => (0x02, false),
+                '!' => (0x02, true),
+                '/' => (0x35, false),
+                _ => return None,
+            };
+            Some(LayoutScancodeMapping {
+                extended: false,
+                scancode: sc,
+                needs_shift,
+                needs_ctrl_or_alt: false,
+            })
+        };
+
+        // WASD + Space + digits -> hardware scancodes so browser games (`KeyboardEvent.code`)
+        // and native DirectInput/RawInput games receive physical keys instead of VK_PACKET.
+        assert_eq!(
+            choose_key_injection_mode(b'w' as u32, false, false, false, false, false, qwerty),
+            Some(InjectedKeyMode::Scancode(false, 0x11))
+        );
+        assert_eq!(
+            choose_key_injection_mode(b'a' as u32, false, false, false, false, false, qwerty),
+            Some(InjectedKeyMode::Scancode(false, 0x1E))
+        );
+        assert_eq!(
+            choose_key_injection_mode(b's' as u32, false, false, false, false, false, qwerty),
+            Some(InjectedKeyMode::Scancode(false, 0x1F))
+        );
+        assert_eq!(
+            choose_key_injection_mode(b'd' as u32, false, false, false, false, false, qwerty),
+            Some(InjectedKeyMode::Scancode(false, 0x20))
+        );
+        assert_eq!(
+            choose_key_injection_mode(0x0020, false, false, false, false, false, qwerty),
+            Some(InjectedKeyMode::Scancode(false, 0x39))
+        );
+        assert_eq!(
+            choose_key_injection_mode(b'1' as u32, false, false, false, false, false, qwerty),
+            Some(InjectedKeyMode::Scancode(false, 0x02))
+        );
+
+        // Sprint combos: mobile overlay holding Shift + sending lowercase 'w', AND desktop
+        // holding Shift + sending uppercase 'W', BOTH emit hardware KeyW scancode 0x11.
+        assert_eq!(
+            choose_key_injection_mode(b'w' as u32, false, false, false, true, false, qwerty),
+            Some(InjectedKeyMode::Scancode(false, 0x11))
+        );
+        assert_eq!(
+            choose_key_injection_mode(b'W' as u32, false, false, false, true, false, qwerty),
+            Some(InjectedKeyMode::Scancode(false, 0x11))
+        );
+        // CapsLock on host + 'W' also emits hardware scancode.
+        assert_eq!(
+            choose_key_injection_mode(b'W' as u32, false, false, false, false, true, qwerty),
+            Some(InjectedKeyMode::Scancode(false, 0x11))
+        );
+
+        // Unshifted uppercase (mobile auto-cap / send_text without Shift) stays Unicode.
+        assert_eq!(
+            choose_key_injection_mode(b'W' as u32, false, false, false, false, false, qwerty),
+            Some(InjectedKeyMode::Unicode('W'))
+        );
+
+        // Punctuation matches host Shift state; mismatched Shift falls back to Unicode.
+        assert_eq!(
+            choose_key_injection_mode(b'/' as u32, false, false, false, false, false, qwerty),
+            Some(InjectedKeyMode::Scancode(false, 0x35))
+        );
+        assert_eq!(
+            choose_key_injection_mode(b'!' as u32, false, false, false, true, false, qwerty),
+            Some(InjectedKeyMode::Scancode(false, 0x02))
+        );
+        assert_eq!(
+            choose_key_injection_mode(b'!' as u32, false, false, false, false, false, qwerty),
+            Some(InjectedKeyMode::Unicode('!'))
+        );
+
+        // Non-ASCII characters & AltGr/AZERTY unshifted digits stay exact Unicode.
+        assert_eq!(
+            choose_key_injection_mode('é' as u32, false, false, false, false, false, qwerty),
+            Some(InjectedKeyMode::Unicode('é'))
+        );
+        let azerty_digit = |_ch: char| {
+            Some(LayoutScancodeMapping {
+                extended: false,
+                scancode: 0x02,
+                needs_shift: true,
+                needs_ctrl_or_alt: false,
+            })
+        };
+        assert_eq!(
+            choose_key_injection_mode(b'1' as u32, false, false, false, false, false, azerty_digit),
+            Some(InjectedKeyMode::Unicode('1'))
+        );
+        let altgr_sym = |_ch: char| {
+            Some(LayoutScancodeMapping {
+                extended: false,
+                scancode: 0x03,
+                needs_shift: false,
+                needs_ctrl_or_alt: true,
+            })
+        };
+        assert_eq!(
+            choose_key_injection_mode(b'@' as u32, false, false, false, false, false, altgr_sym),
+            Some(InjectedKeyMode::Unicode('@'))
+        );
+
+        // Opposite-case keysym helper clears Shift-toggled releases cleanly.
+        assert_eq!(opposite_ascii_letter_keysym(b'w' as u32), Some(b'W' as u32));
+        assert_eq!(opposite_ascii_letter_keysym(b'W' as u32), Some(b'w' as u32));
+        assert_eq!(opposite_ascii_letter_keysym(0x0020), None);
     }
 }

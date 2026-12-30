@@ -140,7 +140,7 @@ struct SessionControlsSheet: View {
             }
             .pickerStyle(.menu)
             .tint(.secondary)
-            .frame(minHeight: 34)
+            .controlRowSeparator()
 
             Button {
                 let opening = (viewModel.keyboardBarMode == nil)
@@ -157,12 +157,12 @@ struct SessionControlsSheet: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .frame(minHeight: 34)
+            .controlRowSeparator()
 
             Toggle(isOn: $viewModel.showVirtualMouse) {
                 controlRowLabel(l10n.tr(.inputVirtualMouse, fallback: "Virtual mouse"), systemImage: "computermouse")
             }
-            .frame(minHeight: 34)
+            .controlRowSeparator()
 
             Toggle(isOn: Binding(
                 get: { !viewModel.audioMuted },
@@ -174,7 +174,7 @@ struct SessionControlsSheet: View {
             )) {
                 controlRowLabel("Audio", systemImage: viewModel.audioMuted ? "speaker.slash" : "speaker.wave.2")
             }
-            .frame(minHeight: 34)
+            .controlRowSeparator()
 
             if !viewModel.capabilities.isViewOnly {
                 Toggle(isOn: Binding(
@@ -187,7 +187,7 @@ struct SessionControlsSheet: View {
                 )) {
                     controlRowLabel(l10n.tr(.keymapTitle, fallback: "Gaming keymap"), systemImage: "gamecontroller")
                 }
-                .frame(minHeight: 34)
+                .controlRowSeparator()
 
                 Button {
                     viewModel.setKeymapEditMode(true)
@@ -206,7 +206,7 @@ struct SessionControlsSheet: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .frame(minHeight: 34)
+                .controlRowSeparator()
 
                 if viewModel.hardwareMouseConnected || viewModel.capabilities.relativeMouseSupported {
                     Toggle(isOn: Binding(
@@ -222,7 +222,7 @@ struct SessionControlsSheet: View {
                             systemImage: viewModel.isPointerLocked ? "lock.fill" : "cursorarrow.click.2"
                         )
                     }
-                    .frame(minHeight: 34)
+                    .controlRowSeparator()
                 }
             }
         } header: {
@@ -247,7 +247,7 @@ struct SessionControlsSheet: View {
             }
             .pickerStyle(.menu)
             .tint(.secondary)
-            .frame(minHeight: 34)
+            .controlRowSeparator()
 
             Button {
                 viewModel.resetZoom()
@@ -260,7 +260,7 @@ struct SessionControlsSheet: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .frame(minHeight: 34)
+            .controlRowSeparator()
 
             Button {
                 viewModel.requestSheetTransition(to: .displaySettings)
@@ -278,7 +278,7 @@ struct SessionControlsSheet: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .frame(minHeight: 34)
+            .controlRowSeparator()
         } header: {
             sectionTitle("Display")
         }
@@ -304,7 +304,7 @@ struct SessionControlsSheet: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .frame(minHeight: 34)
+                .controlRowSeparator()
             }
 
             if viewModel.capabilities.filesAllowed {
@@ -329,7 +329,7 @@ struct SessionControlsSheet: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .frame(minHeight: 34)
+                .controlRowSeparator()
             }
 
             if viewModel.capabilities.remoteShellAllowed && viewModel.capabilities.isOwnerScope {
@@ -350,7 +350,7 @@ struct SessionControlsSheet: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .frame(minHeight: 34)
+                .controlRowSeparator()
             }
 
             if viewModel.capabilities.annotationsAllowed {
@@ -363,7 +363,7 @@ struct SessionControlsSheet: View {
                 }
                 .pickerStyle(.menu)
                 .tint(.secondary)
-                .frame(minHeight: 34)
+                .controlRowSeparator()
             }
 
             if viewModel.capabilities.supportChatAllowed {
@@ -385,7 +385,7 @@ struct SessionControlsSheet: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .frame(minHeight: 34)
+                .controlRowSeparator()
             }
 
             if viewModel.capabilities.privacyCurtainAllowed && viewModel.capabilities.isOwnerScope {
@@ -402,7 +402,7 @@ struct SessionControlsSheet: View {
                         systemImage: viewModel.privacyCurtainActive ? "eye.slash.fill" : "eye.slash"
                     )
                 }
-                .frame(minHeight: 34)
+                .controlRowSeparator()
             }
 
             if viewModel.capabilities.powerActionsAllowed && viewModel.capabilities.isOwnerScope {
@@ -419,7 +419,7 @@ struct SessionControlsSheet: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .frame(minHeight: 34)
+                .controlRowSeparator()
             }
         } header: {
             sectionTitle("Tools")
@@ -442,7 +442,7 @@ struct SessionControlsSheet: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .frame(minHeight: 34)
+            .controlRowSeparator()
 
             Button(role: .destructive) {
                 dismiss()
@@ -460,7 +460,7 @@ struct SessionControlsSheet: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .frame(minHeight: 34)
+            .controlRowSeparator()
         } footer: {
             Text("\(viewModel.host.endpointDisplay) · \(viewModel.capabilities.activeTransport.badge)")
                 .font(.footnote)
@@ -469,8 +469,9 @@ struct SessionControlsSheet: View {
         .listRowBackground(VersyxTheme.groupedBackground)
     }
 
-    /// Uniform row label pinning the inset hairline separator strictly to the leading edge of the
-    /// title text across `Picker`, `Toggle`, and `Button` rows so separators never jog under icons.
+    /// Uniform row label (24pt icon frame + 12pt spacing = 36pt text offset). Separator inset is
+    /// applied directly on each top-level row root via `.controlRowSeparator()` so `Picker`,
+    /// `Toggle`, and `Button` rows never drift or flicker during `UICollectionView` cell reuse.
     private func controlRowLabel(
         _ title: String,
         systemImage: String,
@@ -485,7 +486,6 @@ struct SessionControlsSheet: View {
             Text(title)
                 .font(.body)
                 .foregroundStyle(titleColor)
-                .alignmentGuide(.listRowSeparatorLeading) { d in d[.leading] }
         }
     }
 
@@ -502,5 +502,16 @@ struct SessionControlsSheet: View {
         case .fill: return l10n.tr(.sessionScaleFill, fallback: mode.label)
         case .oneToOne: return mode.label
         }
+    }
+}
+
+private extension View {
+    /// Aligns the native `List` inset hairline separator directly to the leading edge of the row
+    /// title (24pt icon frame + 12pt spacing = 36pt) at the row root so `Picker`, `Toggle`, and
+    /// `Button` rows match identically without `UICollectionView` cell-reuse flicker on scroll.
+    func controlRowSeparator() -> some View {
+        self
+            .frame(minHeight: 34)
+            .alignmentGuide(.listRowSeparatorLeading) { d in d[.leading] + 36 }
     }
 }

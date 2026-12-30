@@ -14,6 +14,7 @@ struct RemoteShellDrawer: View {
 
     @State private var commandInput: String = ""
     @State private var lastGridDims: TerminalGridLayout.GridDimensions = .init(cols: 80, rows: 24)
+    @FocusState private var isCommandFocused: Bool
 
     var body: some View {
         VStack(spacing: 0) {
@@ -63,6 +64,7 @@ struct RemoteShellDrawer: View {
                 .accessibilityLabel("Copy shell output")
 
                 Button {
+                    isCommandFocused = false
                     viewModel.closeRemoteShell()
                 } label: {
                     Image(systemName: "xmark")
@@ -106,6 +108,7 @@ struct RemoteShellDrawer: View {
                     )
                 }
                 .background(VersyxTheme.stage)
+                .scrollDismissesKeyboard(.interactively)
                 .onAppear {
                     updateGrid(for: geo.size, openIfNeeded: true)
                 }
@@ -117,24 +120,49 @@ struct RemoteShellDrawer: View {
 
             Divider()
 
-            // Tactile terminal accessory bar
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    shellChip("Ctrl+C") { viewModel.sendShellKeystroke(key: "c", keyChar: "c", ctrl: true) }
-                    shellChip("Tab") { viewModel.sendShellKeystroke(key: "tab") }
-                    shellChip("Esc") { viewModel.sendShellKeystroke(key: "escape") }
-                    shellChip("↑") { viewModel.sendShellKeystroke(key: "up") }
-                    shellChip("↓") { viewModel.sendShellKeystroke(key: "down") }
-                    shellChip("←") { viewModel.sendShellKeystroke(key: "left") }
-                    shellChip("→") { viewModel.sendShellKeystroke(key: "right") }
-                    shellChip("Paste") {
-                        if let str = UIPasteboard.general.string, !str.isEmpty {
-                            viewModel.sendShellText(str)
+            // Tactile terminal accessory bar + pinned keyboard dismiss control
+            HStack(spacing: 0) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        shellChip("Ctrl+C") { viewModel.sendShellKeystroke(key: "c", keyChar: "c", ctrl: true) }
+                        shellChip("Tab") { viewModel.sendShellKeystroke(key: "tab") }
+                        shellChip("Esc") { viewModel.sendShellKeystroke(key: "escape") }
+                        shellChip("↑") { viewModel.sendShellKeystroke(key: "up") }
+                        shellChip("↓") { viewModel.sendShellKeystroke(key: "down") }
+                        shellChip("←") { viewModel.sendShellKeystroke(key: "left") }
+                        shellChip("→") { viewModel.sendShellKeystroke(key: "right") }
+                        shellChip("Paste") {
+                            if let str = UIPasteboard.general.string, !str.isEmpty {
+                                viewModel.sendShellText(str)
+                            }
                         }
                     }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
+
+                if isCommandFocused {
+                    Rectangle()
+                        .fill(Color.white.opacity(0.14))
+                        .frame(width: 0.5, height: 22)
+
+                    Button {
+                        isCommandFocused = false
+                    } label: {
+                        Image(systemName: "keyboard.chevron.compact.down")
+                            .font(.system(size: 16, weight: .medium))
+                            .foregroundStyle(.primary)
+                            .frame(width: 40, height: 30)
+                            .background(
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .fill(VersyxTheme.groupedElevated)
+                            )
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.horizontal, 10)
+                    .accessibilityLabel("Dismiss keyboard")
+                }
             }
             .background(VersyxTheme.groupedBackground)
 
@@ -146,6 +174,7 @@ struct RemoteShellDrawer: View {
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .submitLabel(.send)
+                    .focused($isCommandFocused)
                     .onSubmit(submitCommand)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 9)

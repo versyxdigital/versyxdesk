@@ -2947,6 +2947,7 @@
   "host.card.settings.vdd_copy_guide": "Anleitung kopieren",
   "host.card.settings.discovery": "LAN-Erkennung (mDNS)",
   "host.card.settings.discovery_loopback": "Bei Loopback-Bindung inaktiv",
+  "host.card.settings.discovery_non_lan": "Bei Nicht-LAN-Bindung inaktiv (0.0.0.0 verwenden)",
   "host.card.settings.install_service": "SYSTEM-Dienst installieren…",
   "host.card.settings.start_service": "SYSTEM-Dienst starten",
   "host.card.settings.uninstall_service": "SYSTEM-Dienst deinstallieren…",

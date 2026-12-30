@@ -11248,6 +11248,22 @@ impl HostCardView {
                                             .child(i18n::t(resolved_lang, MsgKey::HostCardSettingsDiscoveryLoopback).into_owned()),
                                     )
                                 },
+                            )
+                            .when(
+                                !m4_ipc_unsupported
+                                    && !unreachable
+                                    && !self.snapshot.listen_is_loopback
+                                    && self.snapshot.listen_is_non_lan,
+                                |c| {
+                                    c.child(
+                                        div()
+                                            .w_full()
+                                            .truncate()
+                                            .text_size(px(10.5))
+                                            .text_color(amber_text())
+                                            .child(i18n::t(resolved_lang, MsgKey::HostCardSettingsDiscoveryNonLan).into_owned()),
+                                    )
+                                },
                             ),
                     )
                     .child(toggle_switch(

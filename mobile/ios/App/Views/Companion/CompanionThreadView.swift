@@ -264,10 +264,14 @@ struct CompanionThreadView: View {
 
             VStack(alignment: .leading, spacing: 8) {
                 if !trimmedContent.isEmpty {
-                    markdownText(trimmedContent)
-                        .font(.subheadline)
-                        .foregroundStyle(.primary)
-                        .textSelection(.enabled)
+                    if isUser {
+                        markdownText(trimmedContent)
+                            .font(.subheadline)
+                            .foregroundStyle(.primary)
+                            .textSelection(.enabled)
+                    } else {
+                        MarkdownMessageView(markdown: trimmedContent)
+                    }
                 }
 
                 if isRunning {

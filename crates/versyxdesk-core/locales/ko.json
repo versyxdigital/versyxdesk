@@ -2852,6 +2852,7 @@
   "host.card.settings.vdd_copy_guide": "설정 가이드 복사",
   "host.card.settings.discovery": "LAN 검색 (mDNS)",
   "host.card.settings.discovery_loopback": "루프백 바인딩에서 비활성",
+  "host.card.settings.discovery_non_lan": "비-LAN 바인딩에서 비활성 (0.0.0.0 사용)",
   "host.card.settings.install_service": "SYSTEM 서비스 설치…",
   "host.card.settings.start_service": "SYSTEM 서비스 시작",
   "host.card.settings.uninstall_service": "SYSTEM 서비스 제거…",

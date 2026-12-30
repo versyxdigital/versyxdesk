@@ -3137,6 +3137,7 @@
   "host.card.settings.vdd_copy_guide": "Скопировать инструкцию",
   "host.card.settings.discovery": "Обнаружение в LAN (mDNS)",
   "host.card.settings.discovery_loopback": "Неактивно при привязке к loopback",
+  "host.card.settings.discovery_non_lan": "Неактивно вне LAN (используйте 0.0.0.0)",
   "host.card.settings.install_service": "Установить службу SYSTEM…",
   "host.card.settings.start_service": "Запустить службу SYSTEM",
   "host.card.settings.uninstall_service": "Удалить службу SYSTEM…",

@@ -1,17 +1,17 @@
 <#
 .SYNOPSIS
-    Deterministically generates Swift and Kotlin UniFFI bindings from `versyxdesk-mobile-core`.
+    Deterministically generates Swift and/or Kotlin UniFFI bindings from `versyxdesk-mobile-core`.
 
 .DESCRIPTION
     Builds the host `versyxdesk-mobile-core` cdylib (unless `-SkipBuild` is passed) and invokes
     `uniffi-bindgen` (`--features cli`) to emit fresh Swift bindings (`versyxdesk_mobile_core.swift`,
-    `versyxdesk_mobile_coreFFI.h`, `versyxdesk_mobile_coreFFI.modulemap`) and Kotlin bindings
+    `versyxdesk_mobile_coreFFI.h`, `versyxdesk_mobile_coreFFI.modulemap`) and/or Kotlin bindings
     (`uniffi/versyxdesk_mobile_core/versyxdesk_mobile_core.kt`).
 
 .EXAMPLE
     pwsh -File scripts/generate-mobile-bindings.ps1
-    pwsh -File scripts/generate-mobile-bindings.ps1 -Profile release
-    pwsh -File scripts/generate-mobile-bindings.ps1 -SwiftOut "$env:TEMP\vxd-swift" -KotlinOut "$env:TEMP\vxd-kotlin"
+    pwsh -File scripts/generate-mobile-bindings.ps1 -Profile release -SwiftOnly
+    pwsh -File scripts/generate-mobile-bindings.ps1 -KotlinOnly -KotlinOut "$env:TEMP/vxd-kotlin"
 #>
 [CmdletBinding()]
 param(
@@ -19,18 +19,27 @@ param(
     [string]$Profile = "debug",
     [string]$SwiftOut = "",
     [string]$KotlinOut = "",
+    [switch]$SwiftOnly,
+    [switch]$KotlinOnly,
     [switch]$SkipBuild
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
+if ($SwiftOnly -and $KotlinOnly) {
+    throw "Cannot pass both -SwiftOnly and -KotlinOnly."
+}
+
+$genSwift = -not $KotlinOnly
+$genKotlin = -not $SwiftOnly
+
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 if ([string]::IsNullOrWhiteSpace($SwiftOut)) {
-    $SwiftOut = Join-Path $repoRoot "mobile\ios\Generated"
+    $SwiftOut = Join-Path $repoRoot "mobile/ios/Generated"
 }
 if ([string]::IsNullOrWhiteSpace($KotlinOut)) {
-    $KotlinOut = Join-Path $repoRoot "mobile\android\app\src\main\java"
+    $KotlinOut = Join-Path $repoRoot "mobile/android/app/src/main/java"
 }
 
 $env:CARGO_INCREMENTAL = "0"
@@ -49,7 +58,7 @@ try {
         }
     }
 
-    $targetDir = Join-Path $repoRoot "target\$Profile"
+    $targetDir = Join-Path $repoRoot "target/$Profile"
     $candidates = @(
         (Join-Path $targetDir "versyxdesk_mobile_core.dll"),
         (Join-Path $targetDir "libversyxdesk_mobile_core.dylib"),
@@ -60,43 +69,52 @@ try {
         throw "Could not locate built versyxdesk_mobile_core shared library in $targetDir"
     }
 
-    # Clear stale generated files without touching sibling hand-written Java/Kotlin packages.
-    if (Test-Path $SwiftOut) {
-        Get-ChildItem -Path $SwiftOut -Filter "versyxdesk_mobile_core*" -File -ErrorAction SilentlyContinue | Remove-Item -Force
-    } else {
-        New-Item -ItemType Directory -Path $SwiftOut -Force | Out-Null
+    $summaryParts = [System.Collections.Generic.List[string]]::new()
+
+    if ($genSwift) {
+        # Clear stale generated files without touching unrelated Swift files.
+        if (Test-Path $SwiftOut) {
+            Get-ChildItem -Path $SwiftOut -Filter "versyxdesk_mobile_core*" -File -ErrorAction SilentlyContinue | Remove-Item -Force
+        } else {
+            New-Item -ItemType Directory -Path $SwiftOut -Force | Out-Null
+        }
+
+        Write-Host "[uniffi] Generating Swift bindings -> $SwiftOut" -ForegroundColor Cyan
+        & cargo run --locked -p versyxdesk-mobile-core --features cli --bin uniffi-bindgen -- `
+            generate --library $libPath --language swift --out-dir $SwiftOut
+        if ($LASTEXITCODE -ne 0) {
+            throw "uniffi-bindgen swift failed with exit code $LASTEXITCODE"
+        }
+
+        $swiftFile = Join-Path $SwiftOut "versyxdesk_mobile_core.swift"
+        if (-not (Test-Path $swiftFile)) {
+            throw "Expected Swift bindings file was not generated: $swiftFile"
+        }
+        $summaryParts.Add("Swift ($(Get-Item $swiftFile | ForEach-Object Length) bytes)")
     }
 
-    $kotlinPkgDir = Join-Path $KotlinOut "uniffi\versyxdesk_mobile_core"
-    if (Test-Path $kotlinPkgDir) {
-        Remove-Item -Path $kotlinPkgDir -Recurse -Force
-    }
-    New-Item -ItemType Directory -Path $KotlinOut -Force | Out-Null
+    if ($genKotlin) {
+        $kotlinPkgDir = Join-Path $KotlinOut "uniffi/versyxdesk_mobile_core"
+        if (Test-Path $kotlinPkgDir) {
+            Remove-Item -Path $kotlinPkgDir -Recurse -Force
+        }
+        New-Item -ItemType Directory -Path $KotlinOut -Force | Out-Null
 
-    Write-Host "[uniffi] Generating Swift bindings -> $SwiftOut" -ForegroundColor Cyan
-    & cargo run --locked -p versyxdesk-mobile-core --features cli --bin uniffi-bindgen -- `
-        generate --library $libPath --language swift --out-dir $SwiftOut
-    if ($LASTEXITCODE -ne 0) {
-        throw "uniffi-bindgen swift failed with exit code $LASTEXITCODE"
-    }
+        Write-Host "[uniffi] Generating Kotlin bindings -> $KotlinOut" -ForegroundColor Cyan
+        & cargo run --locked -p versyxdesk-mobile-core --features cli --bin uniffi-bindgen -- `
+            generate --library $libPath --language kotlin --out-dir $KotlinOut
+        if ($LASTEXITCODE -ne 0) {
+            throw "uniffi-bindgen kotlin failed with exit code $LASTEXITCODE"
+        }
 
-    Write-Host "[uniffi] Generating Kotlin bindings -> $KotlinOut" -ForegroundColor Cyan
-    & cargo run --locked -p versyxdesk-mobile-core --features cli --bin uniffi-bindgen -- `
-        generate --library $libPath --language kotlin --out-dir $KotlinOut
-    if ($LASTEXITCODE -ne 0) {
-        throw "uniffi-bindgen kotlin failed with exit code $LASTEXITCODE"
-    }
-
-    $swiftFile = Join-Path $SwiftOut "versyxdesk_mobile_core.swift"
-    $kotlinFile = Join-Path $kotlinPkgDir "versyxdesk_mobile_core.kt"
-    if (-not (Test-Path $swiftFile)) {
-        throw "Expected Swift bindings file was not generated: $swiftFile"
-    }
-    if (-not (Test-Path $kotlinFile)) {
-        throw "Expected Kotlin bindings file was not generated: $kotlinFile"
+        $kotlinFile = Join-Path $kotlinPkgDir "versyxdesk_mobile_core.kt"
+        if (-not (Test-Path $kotlinFile)) {
+            throw "Expected Kotlin bindings file was not generated: $kotlinFile"
+        }
+        $summaryParts.Add("Kotlin ($(Get-Item $kotlinFile | ForEach-Object Length) bytes)")
     }
 
-    Write-Host "[uniffi] Generated Swift ($(Get-Item $swiftFile | ForEach-Object Length) bytes) and Kotlin ($(Get-Item $kotlinFile | ForEach-Object Length) bytes) bindings." -ForegroundColor Green
+    Write-Host "[uniffi] Generated $($summaryParts -join ' and ') bindings." -ForegroundColor Green
 } finally {
     Pop-Location
 }

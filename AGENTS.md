@@ -23,22 +23,30 @@ VersyxDesk is a 4-crate Cargo workspace (Rust 2024 edition; Windows 10/11 MSVC d
 │   ├── project-skills/                # Repo-specific overlays (config, review, plan, release)
 │   └── skills/                        # Companion & standalone skills (QA smoke, host debug, security, screenshots)
 ├── .github/workflows/
-│   ├── ci.yml                         # PR checks: cargo clippy (-D warnings) + cargo test
-│   └── release.yml                    # Main push: release builds, SHA256SUMS, GitHub Release
+│   ├── ci.yml                         # PR & develop checks: cross-platform core + workspace Clippy (-D warnings), license audit, workspace tests
+│   ├── mobile-ci.yml                  # Mobile CI matrix: Rust loopback soak (Windows), SwiftPM/XCFramework/Simulator XCTest (macOS), cargo-ndk/Gradle/16 KB/API 34 Emulator (Linux)
+│   ├── release.yml                    # Main push: Windows x64 EXEs + optional signed Android APKs, unified SHA256SUMS.txt, atomic GitHub Release
+│   └── mobile-release.yml             # Store distribution: signed iOS IPA -> TestFlight (macOS) & signed Android Play .aab -> Play Console (Linux)
 ├── scripts/
-│   ├── audit-licenses.ps1             # Desktop + mobile SPDX license & THIRD_PARTY_LICENSES.txt audit
-│   └── generate-mobile-bindings.{ps1,sh} # Deterministic UniFFI Swift & Kotlin bindings generator (outputs gitignored)
+│   ├── audit-licenses.ps1             # Cross-platform Rust (Windows/iOS/Android), Swift & Gradle SPDX license audit + THIRD_PARTY_LICENSES{_MOBILE}.txt sync
+│   ├── generate-mobile-bindings.{ps1,sh} # Deterministic UniFFI Swift & Kotlin bindings generator (--swift-only / --kotlin-only; outputs gitignored)
+│   ├── build-ios-xcframework.sh       # Deterministic static-lib-only VersyxDeskMobileCore.xcframework builder (aarch64-apple-ios + sim)
+│   ├── verify-android-16kb-alignment.sh # Verifies Android 16 KB ELF PT_LOAD alignment, required .so libs, and APK ZIP_STORED offset alignment
+│   └── run-android-instrumented.sh    # Single-command Android API 34 Emulator instrumentation runner for android-emulator-runner@v2
 ├── mobile/
-│   ├── ios/                           # Native iOS 17+ client (SwiftPM `VersyxDeskLogic` + XcodeGen SwiftUI/Metal/VideoToolbox/AVAudioEngine, Keymap/Peripherals, Power-User Parity, `VersyxShareExtension`, AI Companion, 12 locales)
-│   └── android/                       # Native Android client (Gradle/NDK 27/Jetpack Compose/MediaCodec SurfaceView/Oboe C++ JNI, Keymap/Peripherals, Power-User Parity, `ACTION_SEND`, AI Companion, 12 locales)
+│   ├── ios/                           # Native iOS 17+ client (SwiftPM `VersyxDeskLogic` + XcodeGen SwiftUI/Metal/VideoToolbox/AVAudioEngine, Keymap/Peripherals, Power-User Parity, `VersyxShareExtension`, AI Companion, ExportOptions, PrivacyInfo, 12 locales)
+│   └── android/                       # Native Android client (Gradle 8.11.1/NDK 27/Jetpack Compose/MediaCodec SurfaceView/Oboe C++ JNI, Keymap/Peripherals, Power-User Parity, `ACTION_SEND`, AI Companion, Play Data Safety CSV, 12 locales)
 ├── docs/
 │   ├── ARCHITECTURE.md                # 4-crate architecture, feature split, threading, storage, testing
 │   ├── AGENT-API.md                   # MCP server (25 tools, Prompts & Resources/SSE), REST API, Companion Bridge, AI providers
 │   ├── NATIVE-PROTOCOL.md             # Versyx Native v2 TLS 1.3 + DXGI protocol, QR pairing & host agent
-│   ├── UI-GUIDE.md                    # Versyx monochrome design system & GPUI/Taffy cookbook
+│   ├── UI-GUIDE.md                    # Versyx monochrome design system, GPUI/Taffy cookbook & mobile UX
+│   ├── MOBILE-RELEASE.md              # iOS TestFlight/App Store, Google Play .aab, signed GitHub APKs, secrets & CI guide
 │   ├── ROADMAP.md                     # Tracked feature & release roadmap (keep updated)
 │   ├── history/plans/                 # Archived finalized (accepted) implementation plans & README index
 │   └── assets/                        # Sanitized documentation screenshots & app logo
+├── THIRD_PARTY_LICENSES.txt           # Desktop Windows EXEs third-party licenses & crate inventory (verified by audit-licenses.ps1)
+├── THIRD_PARTY_LICENSES_MOBILE.txt    # Standalone iOS/Android + versyxdesk-mobile-core third-party licenses (verified by audit-licenses.ps1)
 └── crates/
     ├── versyxdesk-core/               # Pure-Rust engine (zero GUI deps; default `desktop-engine` + cross-platform `--no-default-features`) + headless server
     │   ├── src/
@@ -66,7 +74,7 @@ VersyxDesk is a 4-crate Cargo workspace (Rust 2024 edition; Windows 10/11 MSVC d
     │   └── tests/engine_tests.rs      # Unit & integration test suite
     ├── versyxdesk-mobile-core/        # Cross-platform UniFFI Swift & Kotlin FFI bridge (`versyxdesk-core` with `default-features = false`)
     │   ├── src/                       # lib, error (`detail`), types, session, keymap, audio, terminal, companion, video (Annex-B→AVCC/CSD), viewport, utils, bin/uniffi-bindgen
-    │   └── tests/mobile_core_tests.rs # Mobile SDK loopback, Companion Bridge, keymap, chunked transfers, File Browser, terminal, backup, Annex-B, viewport, reachability & 12-locale tests
+    │   └── tests/                     # mobile_core_tests.rs (SDK loopback, Companion, keymap, chunked transfers, 12-locale) & soak_tests.rs (QUIC failover, decode step-down, 600-frame zero-leak soak)
     ├── versyxdesk-host/               # Zero-config Windows streaming agent (versyxdesk-host.exe)
     │   └── src/                       # main, annotations (layered laser/draw overlay), assets, audio (WASAPI loopback), audit (session audit ring),
     │      # capture (DXGI+GDI zero-copy GPU video), curtain (WDA_EXCLUDEFROMCAPTURE + LL input filter), d3d11_video (IMFDXGIDeviceManager + BGRA→NV12),
@@ -105,14 +113,16 @@ This repository integrates [`project-skills`](.agents/plugins/project-skills) wi
 cargo check --locked -p versyxdesk-core --no-default-features
 cargo check --locked --workspace
 
-# Run full unit & integration test suite
+# Run full unit, integration & mobile loopback soak suites
 cargo test --locked --workspace
+cargo test --locked -p versyxdesk-mobile-core --test soak_tests
 
 # Run strict linter (matches CI — must pass with 0 warnings)
 cargo clippy --locked -p versyxdesk-core --no-default-features -- -D warnings
 cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo clippy --locked -p versyxdesk-mobile-core --features cli --all-targets -- -D warnings
 
-# Verify dependency license compliance & THIRD_PARTY_LICENSES.txt sync (matches CI)
+# Verify cross-platform Rust/Swift/Gradle license compliance & THIRD_PARTY_LICENSES{_MOBILE}.txt sync (matches CI)
 pwsh -File scripts/audit-licenses.ps1 -Check   # Use -Update after dependency changes
 
 # Build optimized release binaries (target\release\versyxdesk*.exe)
@@ -192,7 +202,7 @@ These invariants were established from real bugs discovered during live Windows 
 12. **Cross-Platform Core, Secrets, Vault, SSH Tunnels, ACLs & Config Hygiene:**
     - Never commit `.versyxdesk/`, API keys, OAuth tokens, access tokens, VNC/RDP/SSH passwords, or real private IPs/hostnames.
     - Keep `versyxdesk-core` cleanly compilable under `--no-default-features` (gating desktop server/MCP/agent/DVR/updater modules behind `default = ["desktop-engine"]`, target-gating non-Windows `ironrdp-tls` on `rustls-ring` and `reqwest` on `rustls-no-provider`, and keeping Windows DPAPI/WinRT/Media Foundation strictly under `#[cfg(windows)]`) so `versyxdesk-mobile-core` cross-compiles to iOS/Android with zero OpenSSL/CMake.
-    - **UniFFI Mobile FFI Hygiene (`versyxdesk-mobile-core`):** Never name a `#[derive(uniffi::Error)]` variant field `message` — UniFFI `0.29.5` Kotlin bindings emit both `val message` and `override val message` on `kotlin.Exception` subclasses (a hard `kotlinc` redeclaration error); always use `detail: String`. Keep generated UniFFI bindings (`mobile/ios/Generated/`, `mobile/android/app/src/main/java/uniffi/`) and prebuilt mobile libraries (`mobile/ios/Frameworks/*.xcframework/`, `mobile/android/app/src/main/jniLibs/`) gitignored and regenerated deterministically via `scripts/generate-mobile-bindings.{ps1,sh}`.
+    - **UniFFI Mobile FFI & Store Packaging Hygiene (`versyxdesk-mobile-core`, `mobile/ios/`, `mobile/android/`):** Never name a `#[derive(uniffi::Error)]` variant field `message` — UniFFI `0.29.5` Kotlin bindings emit both `val message` and `override val message` on `kotlin.Exception` subclasses (a hard `kotlinc` redeclaration error); always use `detail: String`. Keep generated UniFFI bindings (`mobile/ios/Generated/`, `mobile/android/app/src/main/java/uniffi/`) and prebuilt mobile libraries (`mobile/ios/Frameworks/*.xcframework/`, `mobile/android/app/src/main/jniLibs/`) gitignored and regenerated deterministically via `scripts/generate-mobile-bindings.{ps1,sh}`. Keep Android native builds 16 KB ELF page-size aligned (`-C link-arg=-Wl,-z,max-page-size=16384`, NDK `27.2.12479018`, JNA `>= 5.17.0`, verified by `scripts/verify-android-16kb-alignment.sh`) and free of Google Play Services / ML Kit. Keep iOS signing strictly per-target (`VERSYX_APP_PROVISIONING_PROFILE` / `VERSYX_SHARE_EXT_PROVISIONING_PROFILE` via `.xcconfig` — never a global `PROVISIONING_PROFILE_SPECIFIER` override) and zero hardcoded Team IDs, Apple IDs, or certificates in tracked files.
     - Keep transparent Windows DPAPI (`vxd-dpapi-v1:`) / Passphrase (`vxd-pass-v1:` Argon2id + XChaCha20-Poly1305) at-rest encryption active for all saved secrets in `config.json` and `host.json` (including `companionBridge.devices[].token`), always mask secrets in `ConfigStore::get_sanitized_config()` and host public views, and keep `russh` strictly on `ring` (zero `aws-lc-rs`/OpenSSL/CMake, zero local listening TCP ports, fail-closed host key verification, `MAX_SSH_PRIVATE_KEY_BYTES = 1 MiB` + `Zeroizing` on in-memory `private_key_pem`).
     - Keep `restrict_path_to_owner(...)` on host and client data directories and use atomic temp-file + rename writes for configs.
     - Use RFC-5737 documentation IPs (`192.0.2.x`, `198.51.100.x`, `203.0.113.x`) and placeholder tokens (`VXD-DEMO-...`, `VXDC-DEMO-...`) in tests, docs, and screenshots.
@@ -213,10 +223,10 @@ These invariants were established from real bugs discovered during live Windows 
 
 ## 5. Verification Checklist Before Opening or Merging a PR
 
-- [ ] `cargo check --locked --workspace` passes cleanly.
-- [ ] `cargo test --locked --workspace` passes all unit and integration tests (add tests in `crates/versyxdesk-core/tests/engine_tests.rs` or unit modules for new behavior).
-- [ ] `cargo clippy --locked --workspace --all-targets -- -D warnings` passes with **0 warnings**.
-- [ ] `pwsh -File scripts/audit-licenses.ps1 -Check` passes (run `-Update` whenever dependencies or bundled assets change so `THIRD_PARTY_LICENSES.txt` stays in sync).
+- [ ] `cargo check --locked -p versyxdesk-core --no-default-features` and `cargo check --locked --workspace` pass cleanly.
+- [ ] `cargo test --locked --workspace` (including `versyxdesk-mobile-core --test soak_tests`) passes all unit, integration, and loopback soak tests.
+- [ ] `cargo clippy --locked -p versyxdesk-core --no-default-features -- -D warnings`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, and `cargo clippy --locked -p versyxdesk-mobile-core --features cli --all-targets -- -D warnings` pass with **0 warnings**.
+- [ ] `pwsh -File scripts/audit-licenses.ps1 -Check` passes across desktop Rust, multi-target mobile Rust, Swift, and Gradle graphs (run `-Update` whenever dependencies or bundled assets change so `THIRD_PARTY_LICENSES.txt` and `THIRD_PARTY_LICENSES_MOBILE.txt` stay in sync).
 - [ ] If touching GPUI UI, scaling, keyboard focus, Markdown/Mermaid rendering, or host card: launch `versyxdesk` / `versyxdesk-host` in an isolated temp data dir and visually verify against the built-in Windows 11 Sandbox (check `Fit`/`Fill`/`1:1`, zero console/RefCell errors, and responsive layout).
 - [ ] If touching `mcp/mod.rs` or `server/`: verify `/api/health` and `POST /mcp` (`initialize`, `tools/list`, `tools/call`).
 - [ ] **Roadmap & plan archive:** Update `docs/ROADMAP.md` checkboxes (`[ ]` → `[~]` → `[x]` with target/shipped version), copy the finalized (accepted) plan to `docs/history/plans/` (sanitized, relative links), and update `docs/history/plans/README.md`.

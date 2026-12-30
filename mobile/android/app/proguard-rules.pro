@@ -9,6 +9,9 @@
 -keep class uniffi.versyxdesk_mobile_core.** { *; }
 -dontwarn java.awt.**
 -dontwarn javax.swing.**
+-dontwarn org.codehaus.mojo.animal_sniffer.**
+-dontwarn javax.annotation.**
+-dontwarn java.lang.invoke.**
 
 # Preserve native Oboe JNI bridge entry points.
 -keep class digital.versyx.versyxdesk.audio.OboeNativeBridge {

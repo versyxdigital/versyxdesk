@@ -1,0 +1,23 @@
+Question ID (machine readable),Response ID (machine readable),Response value,Answer requirement,Human-friendly question label
+PSL_DATA_COLLECTION_COLLECTS_PERSONAL_DATA,,FALSE,REQUIRED,Does your app collect or share any of the required user data types?
+PSL_DATA_COLLECTION_ENCRYPTED_IN_TRANSIT,,,MAYBE_REQUIRED,Is all of the user data collected by your app encrypted in transit?
+PSL_DATA_COLLECTION_USER_REQUEST_DELETE,,,MAYBE_REQUIRED,Do you provide a way for users to request that their data is deleted?
+PSL_DATA_COLLECTION_USER_REQUEST_DELETE_URL,,,MAYBE_REQUIRED,Delete account URL
+PSL_SUPPORTED_ACCOUNT_CREATION_METHODS,,,MAYBE_REQUIRED,Which of the following methods of account creation does your app support?
+PSL_DATA_TYPES_LOCATION,,,MAYBE_REQUIRED,Location data types
+PSL_DATA_TYPES_PERSONAL,,,MAYBE_REQUIRED,Personal info data types
+PSL_DATA_TYPES_FINANCIAL,,,MAYBE_REQUIRED,Financial info data types
+PSL_DATA_TYPES_HEALTH_AND_FITNESS,,,MAYBE_REQUIRED,Health and fitness data types
+PSL_DATA_TYPES_MESSAGES,,,MAYBE_REQUIRED,Messages data types
+PSL_DATA_TYPES_PHOTOS_AND_VIDEOS,,,MAYBE_REQUIRED,Photos and videos data types
+PSL_DATA_TYPES_AUDIO_FILES,,,MAYBE_REQUIRED,Audio files data types
+PSL_DATA_TYPES_FILES_AND_DOCS,,,MAYBE_REQUIRED,Files and docs data types
+PSL_DATA_TYPES_CALENDAR,,,MAYBE_REQUIRED,Calendar data types
+PSL_DATA_TYPES_CONTACTS,,,MAYBE_REQUIRED,Contacts data types
+PSL_DATA_TYPES_APP_ACTIVITY,,,MAYBE_REQUIRED,App activity data types
+PSL_DATA_TYPES_WEB_BROWSING,,,MAYBE_REQUIRED,Web browsing data types
+PSL_DATA_TYPES_APP_INFO_AND_PERFORMANCE,,,MAYBE_REQUIRED,App info and performance data types
+PSL_DATA_TYPES_IDENTIFIERS,,,MAYBE_REQUIRED,Device or other IDs data types
+PSL_DATA_USAGE_RESPONSES,,,MAYBE_REQUIRED,Data usage and handling responses
+PSL_INDEPENDENT_SECURITY_REVIEW,,,OPTIONAL,Has your app been independently validated against a global security standard?
+PSL_UNIFIED_PAYMENTS_INTERFACE,,,OPTIONAL,Does your app support Unified Payments Interface (UPI)?

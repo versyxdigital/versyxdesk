@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Deterministically generates Swift and Kotlin UniFFI bindings from `versyxdesk-mobile-core`.
+# Deterministically generates Swift and/or Kotlin UniFFI bindings from `versyxdesk-mobile-core`.
 # Usage:
-#   scripts/generate-mobile-bindings.sh [--profile debug|release] [--swift-out DIR] [--kotlin-out DIR] [--skip-build]
+#   scripts/generate-mobile-bindings.sh [--profile debug|release] [--swift-out DIR] [--kotlin-out DIR] [--swift-only|--kotlin-only] [--skip-build]
 
 set -euo pipefail
 
@@ -9,6 +9,10 @@ PROFILE="debug"
 SWIFT_OUT=""
 KOTLIN_OUT=""
 SKIP_BUILD=0
+GEN_SWIFT=1
+GEN_KOTLIN=1
+SWIFT_ONLY=0
+KOTLIN_ONLY=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -24,6 +28,14 @@ while [[ $# -gt 0 ]]; do
       KOTLIN_OUT="${2:?--kotlin-out requires a directory path}"
       shift 2
       ;;
+    --swift-only)
+      SWIFT_ONLY=1
+      shift
+      ;;
+    --kotlin-only)
+      KOTLIN_ONLY=1
+      shift
+      ;;
     --skip-build)
       SKIP_BUILD=1
       shift
@@ -38,6 +50,18 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+if [[ "$SWIFT_ONLY" -eq 1 && "$KOTLIN_ONLY" -eq 1 ]]; then
+  echo "Cannot pass both --swift-only and --kotlin-only." >&2
+  exit 2
+fi
+if [[ "$SWIFT_ONLY" -eq 1 ]]; then
+  GEN_SWIFT=1
+  GEN_KOTLIN=0
+elif [[ "$KOTLIN_ONLY" -eq 1 ]]; then
+  GEN_SWIFT=0
+  GEN_KOTLIN=1
+fi
 
 if [[ "$PROFILE" != "debug" && "$PROFILE" != "release" ]]; then
   echo "Invalid --profile '$PROFILE' (expected 'debug' or 'release')." >&2
@@ -83,23 +107,30 @@ if [[ -z "$LIB_PATH" ]]; then
   exit 1
 fi
 
-mkdir -p "$SWIFT_OUT" "$KOTLIN_OUT"
-rm -f "$SWIFT_OUT"/versyxdesk_mobile_core*
-rm -rf "$KOTLIN_OUT/uniffi/versyxdesk_mobile_core"
-
-echo "[uniffi] Generating Swift bindings -> $SWIFT_OUT"
-cargo run --locked -p versyxdesk-mobile-core --features cli --bin uniffi-bindgen -- \
-  generate --library "$LIB_PATH" --language swift --out-dir "$SWIFT_OUT"
-
-echo "[uniffi] Generating Kotlin bindings -> $KOTLIN_OUT"
-cargo run --locked -p versyxdesk-mobile-core --features cli --bin uniffi-bindgen -- \
-  generate --library "$LIB_PATH" --language kotlin --out-dir "$KOTLIN_OUT"
-
-SWIFT_FILE="$SWIFT_OUT/versyxdesk_mobile_core.swift"
-KOTLIN_FILE="$KOTLIN_OUT/uniffi/versyxdesk_mobile_core/versyxdesk_mobile_core.kt"
-if [[ ! -f "$SWIFT_FILE" || ! -f "$KOTLIN_FILE" ]]; then
-  echo "Expected Swift or Kotlin generated binding file is missing." >&2
-  exit 1
+if [[ "$GEN_SWIFT" -eq 1 ]]; then
+  mkdir -p "$SWIFT_OUT"
+  rm -f "$SWIFT_OUT"/versyxdesk_mobile_core*
+  echo "[uniffi] Generating Swift bindings -> $SWIFT_OUT"
+  cargo run --locked -p versyxdesk-mobile-core --features cli --bin uniffi-bindgen -- \
+    generate --library "$LIB_PATH" --language swift --out-dir "$SWIFT_OUT"
+  SWIFT_FILE="$SWIFT_OUT/versyxdesk_mobile_core.swift"
+  if [[ ! -f "$SWIFT_FILE" ]]; then
+    echo "Expected Swift generated binding file is missing: $SWIFT_FILE" >&2
+    exit 1
+  fi
 fi
 
-echo "[uniffi] Generated Swift and Kotlin bindings successfully."
+if [[ "$GEN_KOTLIN" -eq 1 ]]; then
+  mkdir -p "$KOTLIN_OUT"
+  rm -rf "$KOTLIN_OUT/uniffi/versyxdesk_mobile_core"
+  echo "[uniffi] Generating Kotlin bindings -> $KOTLIN_OUT"
+  cargo run --locked -p versyxdesk-mobile-core --features cli --bin uniffi-bindgen -- \
+    generate --library "$LIB_PATH" --language kotlin --out-dir "$KOTLIN_OUT"
+  KOTLIN_FILE="$KOTLIN_OUT/uniffi/versyxdesk_mobile_core/versyxdesk_mobile_core.kt"
+  if [[ ! -f "$KOTLIN_FILE" ]]; then
+    echo "Expected Kotlin generated binding file is missing: $KOTLIN_FILE" >&2
+    exit 1
+  fi
+fi
+
+echo "[uniffi] Generated requested UniFFI bindings successfully."

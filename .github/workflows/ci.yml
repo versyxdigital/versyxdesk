@@ -1,6 +1,9 @@
 name: CI
 
 on:
+  push:
+    branches:
+      - develop
   pull_request:
   workflow_dispatch:
 
@@ -13,10 +16,11 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
 
 jobs:
   lint:
-    name: Lint (Clippy)
+    name: Lint (Clippy & Licenses)
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -31,6 +35,10 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           key: ci-lint
+
+      - name: Run Clippy on cross-platform core (--no-default-features)
+        shell: pwsh
+        run: cargo clippy --locked -p versyxdesk-core --no-default-features -- -D warnings
 
       - name: Run Clippy across all workspace targets
         shell: pwsh
@@ -57,4 +65,4 @@ jobs:
 
       - name: Run workspace unit & integration tests
         shell: pwsh
-        run: cargo test --locked --workspace
+        run: cargo test --locked --workspace -j 2

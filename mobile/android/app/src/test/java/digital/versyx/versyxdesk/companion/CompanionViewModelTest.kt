@@ -33,8 +33,8 @@ class CompanionViewModelTest {
     private val testDispatcher = StandardTestDispatcher()
 
     private class PassthroughTestCrypto : VaultCryptoEngine {
-        override fun encrypt(plaintext: ByteArray): ByteArray = plaintext.copyOf()
-        override fun decrypt(blob: ByteArray): ByteArray = blob.copyOf()
+        override fun encrypt(plaintext: ByteArray, associatedData: ByteArray): ByteArray = plaintext.copyOf()
+        override fun decrypt(envelope: ByteArray, associatedData: ByteArray): ByteArray = envelope.copyOf()
         override fun resetKey() {}
     }
 

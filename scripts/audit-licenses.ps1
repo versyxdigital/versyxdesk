@@ -1,16 +1,19 @@
 <#
 .SYNOPSIS
-    Audits VersyxDesk dependency licenses for Apache-2.0 compatibility and generates or verifies
-    THIRD_PARTY_LICENSES.txt against the locked Windows target Cargo dependency graph.
+    Audits VersyxDesk desktop & mobile dependency licenses for Apache-2.0 compatibility and
+    generates or verifies THIRD_PARTY_LICENSES.txt and THIRD_PARTY_LICENSES_MOBILE.txt.
 
 .PARAMETER Update
-    Regenerates THIRD_PARTY_LICENSES.txt from the locked x86_64-pc-windows-msvc Cargo dependency graph
-    and local Cargo registry license files, then runs the full compliance check.
+    Regenerates THIRD_PARTY_LICENSES.txt (desktop Windows EXEs) and THIRD_PARTY_LICENSES_MOBILE.txt
+    (iOS & Android mobile clients + versyxdesk-mobile-core) from Cargo.lock and mobile manifests,
+    then runs the full cross-platform compliance check.
 
 .PARAMETER Check
-    Verifies workspace license metadata, SPDX license compatibility across all active compiled
-    normal and build dependencies, presence of mandatory legal files, and exact sync between
-    Cargo.lock and THIRD_PARTY_LICENSES.txt. (Default mode when neither -Update nor -Check is passed.)
+    Verifies workspace license metadata, SPDX license compatibility across Windows desktop crates,
+    multi-target mobile Rust SDK crates (Windows, iOS, Android), Swift manifests (Package.swift,
+    project.yml, PrivacyInfo.xcprivacy, OFL.txt), Android Gradle manifests (libs.versions.toml,
+    build.gradle.kts, OFL.txt), presence of mandatory legal files, and exact sync of both
+    THIRD_PARTY_LICENSES.txt and THIRD_PARTY_LICENSES_MOBILE.txt. (Default when neither flag is set.)
 #>
 [CmdletBinding()]
 param(
@@ -27,9 +30,78 @@ if (-not $Update -and -not $Check) {
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $TargetTriple = 'x86_64-pc-windows-msvc'
+$MobileTargetTriples = @('x86_64-pc-windows-msvc', 'aarch64-apple-ios', 'aarch64-linux-android')
+$MobileShippingTriples = @('aarch64-apple-ios', 'aarch64-linux-android')
 $WorkspacePackages = @('versyxdesk-core', 'versyxdesk-host', 'versyxdesk-app')
 $MobileWorkspacePackages = @('versyxdesk-mobile-core')
 $ExpectedWorkspaceLicense = 'Apache-2.0'
+
+# Explicit allowlist for external SwiftPM package dependencies in mobile/ios/Package.swift.
+# Intentionally empty: VersyxDesk iOS uses 100% Apple SDK frameworks + VersyxAtomics + versyxdesk-mobile-core.
+$AllowedSwiftPackages = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+
+# Explicit forbidden Android Gradle group prefixes (proprietary SDKs or non-Apache mobile services).
+$ForbiddenAndroidGroupPrefixes = @(
+    'com.google.mlkit',
+    'com.google.android.gms',
+    'com.google.firebase',
+    'com.google.android.play',
+    'com.huawei.hms'
+)
+
+# Explicit allowlist of Android Gradle plugins (all Apache-2.0).
+$AllowedAndroidPlugins = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+foreach ($plug in @(
+    'com.android.application',
+    'com.android.library',
+    'org.jetbrains.kotlin.android',
+    'org.jetbrains.kotlin.plugin.compose',
+    'org.jetbrains.kotlin.plugin.serialization'
+)) {
+    [void]$AllowedAndroidPlugins.Add($plug)
+}
+
+function Test-AndroidMavenCoord {
+    param([string]$Coord)
+    $clean = ($Coord -replace '@.*$', '').Trim()
+    $parts = $clean -split ':'
+    if ($parts.Length -lt 2) {
+        return @{ Allowed = $false; Forbidden = $false; TestOnly = $false; License = ''; Reason = "Malformed Maven coordinate '$Coord'" }
+    }
+    $group = $parts[0]
+    $artifact = $parts[1]
+    $ga = "$group`:$artifact"
+
+    foreach ($prefix in $ForbiddenAndroidGroupPrefixes) {
+        if ($group -eq $prefix -or $group.StartsWith("$prefix.")) {
+            return @{ Allowed = $false; Forbidden = $true; TestOnly = $false; License = ''; Reason = "Forbidden proprietary/Google-Play Android dependency '$ga' (matched '$prefix')" }
+        }
+    }
+
+    if ($group -match '^androidx(\.[A-Za-z0-9_-]+)+$') {
+        return @{ Allowed = $true; Forbidden = $false; TestOnly = $false; License = 'Apache-2.0'; Coord = $ga }
+    }
+    if ($group -eq 'org.jetbrains.kotlinx') {
+        return @{ Allowed = $true; Forbidden = $false; TestOnly = $false; License = 'Apache-2.0'; Coord = $ga }
+    }
+    if ($ga -eq 'com.google.zxing:core') {
+        return @{ Allowed = $true; Forbidden = $false; TestOnly = $false; License = 'Apache-2.0'; Coord = $ga }
+    }
+    if ($ga -eq 'com.google.oboe:oboe') {
+        return @{ Allowed = $true; Forbidden = $false; TestOnly = $false; License = 'Apache-2.0'; Coord = $ga }
+    }
+    if ($ga -eq 'net.java.dev.jna:jna') {
+        return @{ Allowed = $true; Forbidden = $false; TestOnly = $false; License = 'Apache-2.0 (dual Apache-2.0 OR LGPL-2.1-or-later; used under Apache-2.0)'; Coord = $ga }
+    }
+    if ($ga -eq 'org.robolectric:robolectric') {
+        return @{ Allowed = $true; Forbidden = $false; TestOnly = $true; License = 'MIT (test-only)'; Coord = $ga }
+    }
+    if ($ga -eq 'junit:junit') {
+        return @{ Allowed = $true; Forbidden = $false; TestOnly = $true; License = 'EPL-1.0 (test-only)'; Coord = $ga }
+    }
+
+    return @{ Allowed = $false; Forbidden = $false; TestOnly = $false; License = ''; Reason = "Unapproved Android Gradle dependency '$ga'. Verify Apache-2.0/MIT/BSD compatibility and add to Test-AndroidMavenCoord in scripts/audit-licenses.ps1." }
+}
 
 # Explicit allowlist of SPDX license IDs compatible with VersyxDesk's Apache-2.0 license.
 # Any crate whose SPDX expression cannot be satisfied purely using this set fails the audit.
@@ -239,12 +311,13 @@ function Get-CargoTreeCrates {
     param(
         [string]$Package,
         [string]$Edges,
+        [string]$Target = $TargetTriple,
         [string[]]$ExtraArgs = @()
     )
-    $treeArgs = @('tree', '--locked', '-p', $Package, '--target', $TargetTriple, '--edges', $Edges, '--prefix', 'none', '--format', '{p}') + $ExtraArgs
+    $treeArgs = @('tree', '--locked', '-p', $Package, '--target', $Target, '--edges', $Edges, '--prefix', 'none', '--format', '{p}') + $ExtraArgs
     $raw = & cargo @treeArgs 2>&1
     if ($LASTEXITCODE -ne 0) {
-        throw "cargo tree failed for $Package ($Edges): $($raw -join "`n")"
+        throw "cargo tree failed for $Package ($Target, $Edges): $($raw -join "`n")"
     }
     $set = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
     foreach ($line in $raw) {
@@ -313,9 +386,9 @@ function Extract-CrateCopyrights {
 
 Push-Location $RepoRoot
 try {
-    Write-Host "Running VersyxDesk license audit (target: $TargetTriple)..."
+    Write-Host "Running VersyxDesk license audit (desktop: $TargetTriple; mobile: $($MobileTargetTriples -join ', '))..."
 
-    $metaJson = & cargo metadata --locked --format-version 1 --filter-platform $TargetTriple --all-features
+    $metaJson = & cargo metadata --locked --format-version 1 --all-features
     if ($LASTEXITCODE -ne 0) {
         throw "cargo metadata failed (exit code $LASTEXITCODE)"
     }
@@ -393,24 +466,32 @@ try {
 
     Write-Host "Checked $($normalCrates.Count) active compiled crates + $($buildOnlyCrates.Count) build-only crates."
 
-    # 2b. Audit cross-platform mobile SDK crates (default normal+build + optional --features cli)
+    # 2b. Audit cross-platform mobile SDK crates across Windows, iOS, and Android targets (+ --features cli on host)
     $mobileNormalKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    $mobileShippingNormalKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
     $mobileAllKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
     foreach ($mobPkg in $MobileWorkspacePackages) {
-        foreach ($k in (Get-CargoTreeCrates -Package $mobPkg -Edges 'normal')) {
-            [void]$mobileNormalKeys.Add($k)
-            [void]$mobileAllKeys.Add($k)
+        foreach ($mobTarget in $MobileTargetTriples) {
+            $isShipping = $MobileShippingTriples -contains $mobTarget
+            foreach ($k in (Get-CargoTreeCrates -Package $mobPkg -Target $mobTarget -Edges 'normal')) {
+                [void]$mobileNormalKeys.Add($k)
+                [void]$mobileAllKeys.Add($k)
+                if ($isShipping) {
+                    [void]$mobileShippingNormalKeys.Add($k)
+                }
+            }
+            foreach ($k in (Get-CargoTreeCrates -Package $mobPkg -Target $mobTarget -Edges 'normal,build')) {
+                [void]$mobileAllKeys.Add($k)
+            }
         }
-        foreach ($k in (Get-CargoTreeCrates -Package $mobPkg -Edges 'normal,build')) {
-            [void]$mobileAllKeys.Add($k)
-        }
-        foreach ($k in (Get-CargoTreeCrates -Package $mobPkg -Edges 'normal,build' -ExtraArgs @('--features', 'cli'))) {
+        foreach ($k in (Get-CargoTreeCrates -Package $mobPkg -Target $TargetTriple -Edges 'normal,build' -ExtraArgs @('--features', 'cli'))) {
             [void]$mobileAllKeys.Add($k)
         }
     }
 
     $mobileAuditedCount = 0
     $uniffiPkg = $null
+    $mobileShippingNormalCrates = [System.Collections.Generic.List[psobject]]::new()
     foreach ($k in ($mobileAllKeys | Sort-Object)) {
         $p = $pkgMap[$k]
         if ($null -eq $p) {
@@ -420,6 +501,9 @@ try {
         if ($wsSet.Contains($p.id)) { continue }
         $mobileAuditedCount++
         if ($p.name -eq 'uniffi') { $uniffiPkg = $p }
+        if ($mobileShippingNormalKeys.Contains($k)) {
+            $mobileShippingNormalCrates.Add($p)
+        }
 
         if ($mobileNormalKeys.Contains($k) -and $ForbiddenMobileNormalCrates.Contains($p.name)) {
             $errors.Add("Forbidden desktop/native-TLS dependency '$($p.name) $($p.version)' leaked into versyxdesk-mobile-core normal dependencies.")
@@ -444,7 +528,252 @@ try {
             }
         }
     }
-    Write-Host "Checked $mobileAuditedCount mobile SDK crates (default + cli)."
+    $mobileShippingNormalCrates = @($mobileShippingNormalCrates | Sort-Object { $_.name.ToLowerInvariant() }, version)
+    Write-Host "Checked $mobileAuditedCount unique mobile SDK crates across $($MobileTargetTriples -join ', ') (+ cli); $($mobileShippingNormalCrates.Count) shipping iOS/Android normal crates."
+
+    # 2c. Static audit of iOS SwiftPM & XcodeGen dependency graph + PrivacyInfo + Geist OFL parity
+    $iosPackagePath = Join-Path $RepoRoot 'mobile/ios/Package.swift'
+    $iosProjectPath = Join-Path $RepoRoot 'mobile/ios/project.yml'
+    $iosOflPath = Join-Path $RepoRoot 'mobile/ios/App/Resources/Fonts/OFL.txt'
+    $iosPrivacyPaths = @(
+        'mobile/ios/App/PrivacyInfo.xcprivacy',
+        'mobile/ios/ShareExtension/PrivacyInfo.xcprivacy'
+    )
+    $desktopOflPath = Join-Path $RepoRoot 'crates/versyxdesk-app/assets/fonts/OFL.txt'
+
+    foreach ($iosReq in @(
+        'mobile/ios/Package.swift',
+        'mobile/ios/project.yml',
+        'mobile/ios/App/Resources/Fonts/OFL.txt',
+        'mobile/ios/App/PrivacyInfo.xcprivacy',
+        'mobile/ios/ShareExtension/PrivacyInfo.xcprivacy'
+    )) {
+        if (-not (Test-Path (Join-Path $RepoRoot $iosReq))) {
+            $errors.Add("Missing required iOS compliance file: $iosReq")
+        }
+    }
+
+    if (Test-Path $iosPackagePath) {
+        $swiftRaw = Get-Content -Path $iosPackagePath -Raw -Encoding utf8
+        $swiftNoComments = [regex]::Replace($swiftRaw, '/\*[\s\S]*?\*/', '')
+        $swiftNoComments = [regex]::Replace($swiftNoComments, '//[^\r\n]*', '')
+        $pkgMatches = [regex]::Matches($swiftNoComments, '\.package\s*\(([^)]*)\)')
+        foreach ($m in $pkgMatches) {
+            $spec = ($m.Groups[1].Value -replace '\s+', ' ').Trim()
+            if (-not $AllowedSwiftPackages.Contains($spec)) {
+                $errors.Add("Unapproved third-party SwiftPM dependency in mobile/ios/Package.swift: '.package($spec)'. Verify Apache-2.0/MIT/BSD compatibility and register in `$AllowedSwiftPackages.")
+            }
+        }
+    }
+
+    if (Test-Path $iosProjectPath) {
+        $projRaw = Get-Content -Path $iosProjectPath -Raw -Encoding utf8
+        if ($projRaw -match '(?m)^packages\s*:') {
+            $errors.Add("Unapproved top-level 'packages:' block in mobile/ios/project.yml. Verify Apache-2.0/MIT/BSD license and update scripts/audit-licenses.ps1.")
+        }
+        foreach ($line in ($projRaw -split "`r?`n")) {
+            $trimmed = $line.Trim()
+            if ($trimmed.StartsWith('#')) { continue }
+            if ($trimmed -match '^-\s*package\s*:\s*(.+)$') {
+                $errors.Add("Unapproved Swift package target dependency in mobile/ios/project.yml: '$($Matches[1].Trim())'")
+            }
+            if ($trimmed -match '^-\s*framework\s*:\s*(.+)$') {
+                $fw = $Matches[1].Trim().Trim('"', "'")
+                if ($fw -ne 'Frameworks/VersyxDeskMobileCore.xcframework') {
+                    $errors.Add("Unapproved third-party iOS framework in mobile/ios/project.yml: '$fw'")
+                }
+            }
+        }
+    }
+
+    if ((Test-Path $desktopOflPath) -and (Test-Path $iosOflPath)) {
+        $deskOflNorm = Normalize-Lf (Get-Content -Path $desktopOflPath -Raw -Encoding utf8)
+        $iosOflNorm = Normalize-Lf (Get-Content -Path $iosOflPath -Raw -Encoding utf8)
+        if ($deskOflNorm -cne $iosOflNorm) {
+            $errors.Add('mobile/ios/App/Resources/Fonts/OFL.txt differs from crates/versyxdesk-app/assets/fonts/OFL.txt; keep verbatim identical.')
+        }
+    }
+
+    foreach ($privRel in $iosPrivacyPaths) {
+        $privFull = Join-Path $RepoRoot $privRel
+        if (Test-Path $privFull) {
+            $privText = Get-Content -Path $privFull -Raw -Encoding utf8
+            if ($privText -notmatch '<key>NSPrivacyTracking</key>\s*<false\s*/>') {
+                $errors.Add("$privRel must declare <key>NSPrivacyTracking</key><false/>.")
+            }
+        }
+    }
+    Write-Host 'Checked iOS SwiftPM/XcodeGen dependency graph, App & ShareExtension PrivacyInfo.xcprivacy, and Geist OFL.txt.'
+
+    # 2d. Static audit of Android Gradle dependency graph + Geist OFL parity
+    $gradleTomlPath = Join-Path $RepoRoot 'mobile/android/gradle/libs.versions.toml'
+    $gradleAppBuildPath = Join-Path $RepoRoot 'mobile/android/app/build.gradle.kts'
+    $gradleRootBuildPath = Join-Path $RepoRoot 'mobile/android/build.gradle.kts'
+    $gradleSettingsPath = Join-Path $RepoRoot 'mobile/android/settings.gradle.kts'
+    $androidOflPath = Join-Path $RepoRoot 'mobile/android/app/src/main/assets/licenses/OFL.txt'
+
+    foreach ($andReq in @(
+        'mobile/android/gradle/libs.versions.toml',
+        'mobile/android/app/build.gradle.kts',
+        'mobile/android/build.gradle.kts',
+        'mobile/android/settings.gradle.kts',
+        'mobile/android/app/src/main/assets/licenses/OFL.txt'
+    )) {
+        if (-not (Test-Path (Join-Path $RepoRoot $andReq))) {
+            $errors.Add("Missing required Android compliance file: $andReq")
+        }
+    }
+
+    if ((Test-Path $desktopOflPath) -and (Test-Path $androidOflPath)) {
+        $deskOflNorm = Normalize-Lf (Get-Content -Path $desktopOflPath -Raw -Encoding utf8)
+        $andOflNorm = Normalize-Lf (Get-Content -Path $androidOflPath -Raw -Encoding utf8)
+        if ($deskOflNorm -cne $andOflNorm) {
+            $errors.Add('mobile/android/app/src/main/assets/licenses/OFL.txt differs from crates/versyxdesk-app/assets/fonts/OFL.txt; keep verbatim identical.')
+        }
+    }
+
+    $gradleLibCatalog = @{}
+    $gradlePluginCatalog = @{}
+    $gradleAuditedCount = 0
+    $androidRuntimeMap = @{}
+
+    if (Test-Path $gradleTomlPath) {
+        $section = ''
+        foreach ($rawLine in (Get-Content -Path $gradleTomlPath -Encoding utf8)) {
+            $line = ($rawLine -replace '#.*$', '').Trim()
+            if ([string]::IsNullOrWhiteSpace($line)) { continue }
+            if ($line -match '^\[([A-Za-z0-9_-]+)\]$') {
+                $section = $Matches[1]
+                continue
+            }
+            if ($section -eq 'libraries' -and $line -match '^([A-Za-z0-9_-]+)\s*=\s*\{(.+)\}$') {
+                $alias = $Matches[1]
+                $body = $Matches[2]
+                $coord = $null
+                if ($body -match 'module\s*=\s*"([^"]+)"') {
+                    $coord = $Matches[1]
+                } elseif ($body -match 'group\s*=\s*"([^"]+)"' -and $body -match 'name\s*=\s*"([^"]+)"') {
+                    $g = [regex]::Match($body, 'group\s*=\s*"([^"]+)"').Groups[1].Value
+                    $n = [regex]::Match($body, 'name\s*=\s*"([^"]+)"').Groups[1].Value
+                    $coord = "$g`:$n"
+                }
+                if ([string]::IsNullOrWhiteSpace($coord)) {
+                    $errors.Add("Could not parse Gradle library alias '$alias' in mobile/android/gradle/libs.versions.toml.")
+                    continue
+                }
+                $coordCheck = Test-AndroidMavenCoord -Coord $coord
+                $gradleAuditedCount++
+                if (-not $coordCheck.Allowed) {
+                    $errors.Add("Android catalog ($alias): $($coordCheck.Reason)")
+                } else {
+                    $gradleLibCatalog[$alias] = $coordCheck
+                }
+            } elseif ($section -eq 'plugins' -and $line -match '^([A-Za-z0-9_-]+)\s*=\s*\{(.+)\}$') {
+                $alias = $Matches[1]
+                $body = $Matches[2]
+                if ($body -match 'id\s*=\s*"([^"]+)"') {
+                    $pluginId = $Matches[1]
+                    $gradlePluginCatalog[$alias] = $pluginId
+                    $gradleAuditedCount++
+                    if (-not $AllowedAndroidPlugins.Contains($pluginId)) {
+                        $errors.Add("Unapproved Android Gradle plugin '$pluginId' ($alias) in mobile/android/gradle/libs.versions.toml.")
+                    }
+                }
+            }
+        }
+    }
+
+    if (Test-Path $gradleAppBuildPath) {
+        $appBuildText = Get-Content -Path $gradleAppBuildPath -Raw -Encoding utf8
+        if ($appBuildText -notmatch 'LGPL2\.1') {
+            $errors.Add('mobile/android/app/build.gradle.kts must exclude /META-INF/LGPL2.1 when shipping JNA strictly under Apache-2.0.')
+        }
+
+        $depLines = $appBuildText -split "`r?`n"
+        foreach ($rawLine in $depLines) {
+            $line = ($rawLine -replace '//.*$', '').Trim()
+            if ([string]::IsNullOrWhiteSpace($line)) { continue }
+            if ($line -match '^(implementation|api|runtimeOnly|compileOnly|releaseImplementation|debugImplementation|testImplementation|androidTestImplementation|kapt|ksp)\s*\(') {
+                $cfg = $Matches[1]
+                $openIdx = $line.IndexOf('(')
+                $depth = 0
+                $inQuotes = $false
+                $closeIdx = -1
+                for ($ci = $openIdx; $ci -lt $line.Length; $ci++) {
+                    $ch = $line[$ci]
+                    if ($ch -eq '"' -and ($ci -eq 0 -or $line[$ci - 1] -ne '\')) {
+                        $inQuotes = -not $inQuotes
+                        continue
+                    }
+                    if ($inQuotes) { continue }
+                    if ($ch -eq '(') {
+                        $depth++
+                    } elseif ($ch -eq ')') {
+                        $depth--
+                        if ($depth -eq 0) {
+                            $closeIdx = $ci
+                            break
+                        }
+                    }
+                }
+                if ($closeIdx -le $openIdx) { continue }
+                $expr = $line.Substring($openIdx + 1, $closeIdx - $openIdx - 1).Trim()
+                $isRuntimeCfg = $cfg -in @('implementation', 'api', 'runtimeOnly', 'compileOnly', 'releaseImplementation')
+                $isTestCfg = $cfg -in @('testImplementation', 'androidTestImplementation')
+
+                # Unwrap platform(...)
+                $inner = $expr
+                if ($inner -match '^platform\s*\((.+)\)$') {
+                    $inner = $Matches[1].Trim()
+                }
+
+                if ($inner -match '^libs\.([A-Za-z0-9_.]+)$') {
+                    $alias = ($Matches[1] -replace '\.', '-')
+                    if (-not $gradleLibCatalog.ContainsKey($alias)) {
+                        $errors.Add("mobile/android/app/build.gradle.kts references unknown catalog alias 'libs.$($Matches[1])' ($alias).")
+                        continue
+                    }
+                    $info = $gradleLibCatalog[$alias]
+                    if ($info.TestOnly -and -not $isTestCfg) {
+                        $errors.Add("Test-only Android dependency '$($info.Coord)' ($($info.License)) must NEVER be declared in '$cfg' (use testImplementation/androidTestImplementation only).")
+                    }
+                    if ($isRuntimeCfg) {
+                        $androidRuntimeMap[$info.Coord] = $info.License
+                    }
+                } elseif ($inner -match '^"([^"]+)"$') {
+                    $rawCoord = $Matches[1]
+                    $coordCheck = Test-AndroidMavenCoord -Coord $rawCoord
+                    $gradleAuditedCount++
+                    if (-not $coordCheck.Allowed) {
+                        $errors.Add("mobile/android/app/build.gradle.kts ($cfg): $($coordCheck.Reason)")
+                    } else {
+                        if ($coordCheck.TestOnly -and -not $isTestCfg) {
+                            $errors.Add("Test-only inline Android dependency '$($coordCheck.Coord)' must NEVER be declared in '$cfg'.")
+                        }
+                        if ($isRuntimeCfg) {
+                            $androidRuntimeMap[$coordCheck.Coord] = $coordCheck.License
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    # Raw inline Maven coordinate scan across all Gradle build/settings scripts so multi-line calls
+    # or trailing closure blocks can never slip past Test-AndroidMavenCoord.
+    foreach ($extraGradle in @($gradleAppBuildPath, $gradleRootBuildPath, $gradleSettingsPath)) {
+        if (-not (Test-Path $extraGradle)) { continue }
+        $extraText = Get-Content -Path $extraGradle -Raw -Encoding utf8
+        foreach ($m in [regex]::Matches($extraText, '"([a-z][a-z0-9._-]+:[a-z][a-z0-9._-]+:[^"]+)"')) {
+            $coordCheck = Test-AndroidMavenCoord -Coord $m.Groups[1].Value
+            if (-not $coordCheck.Allowed) {
+                $errors.Add("${extraGradle}: $($coordCheck.Reason)")
+            }
+        }
+    }
+
+    $androidRuntimeEntries = @($androidRuntimeMap.Keys | Sort-Object | ForEach-Object { "$_ | $($androidRuntimeMap[$_])" })
+    Write-Host "Checked $gradleAuditedCount Android Gradle library/plugin declarations ($($androidRuntimeEntries.Count) shipped runtime libraries) and Geist OFL.txt."
 
     if ($Update) {
         Write-Host "Generating THIRD_PARTY_LICENSES.txt..."
@@ -483,7 +812,7 @@ try {
         & $appendLine '  - Geist Mono (Regular, Medium, SemiBold -- v1.701)'
         & $appendLine 'Source: https://github.com/vercel/geist-font'
         & $appendLine ''
-        $oflPath = Join-Path $RepoRoot 'crates\versyxdesk-app\assets\fonts\OFL.txt'
+        $oflPath = Join-Path $RepoRoot 'crates/versyxdesk-app/assets/fonts/OFL.txt'
         if (-not (Test-Path $oflPath)) { throw "Missing $oflPath" }
         & $appendLine (Normalize-Lf (Get-Content -Path $oflPath -Raw -Encoding utf8))
 
@@ -492,7 +821,7 @@ try {
         & $appendLine 'Bundled in VersyxDesk.exe, VersyxDesk-Host.exe, and gpui-kit-assets.'
         & $appendLine 'Source: https://lucide.dev / https://github.com/lucide-icons/lucide'
         & $appendLine ''
-        $lucidePath = Join-Path $RepoRoot 'crates\versyxdesk-app\assets\icons\LICENSE-LUCIDE.txt'
+        $lucidePath = Join-Path $RepoRoot 'crates/versyxdesk-app/assets/icons/LICENSE-LUCIDE.txt'
         if (-not (Test-Path $lucidePath)) { throw "Missing $lucidePath" }
         & $appendLine (Normalize-Lf (Get-Content -Path $lucidePath -Raw -Encoding utf8))
 
@@ -543,7 +872,7 @@ try {
             & $appendLine "$($pkg.name) $($pkg.version) ($($pkg.license)) -- $($pkg.repository)"
             & $appendLine ('-' * 80)
             foreach ($rel in $spec.Files) {
-                $full = Join-Path $mdir $rel
+                $full = Join-Path $mdir ($rel -replace '\\', '/')
                 if (Test-Path $full) {
                     & $appendLine "[$rel]"
                     & $appendLine (Normalize-Lf (Get-Content -Path $full -Raw -Encoding utf8))
@@ -786,16 +1115,181 @@ PERFORMANCE OF THIS SOFTWARE.
         $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
         [System.IO.File]::WriteAllText($outPath, $sb.ToString(), $utf8NoBom)
         Write-Host "Wrote $outPath ($([math]::Round((Get-Item $outPath).Length / 1KB, 1)) KB)"
+
+        # Also generate THIRD_PARTY_LICENSES_MOBILE.txt for iOS / Android store & GitHub APK distributions.
+        Write-Host "Generating THIRD_PARTY_LICENSES_MOBILE.txt..."
+        $msb = [System.Text.StringBuilder]::new(65536)
+        $mLine = {
+            param([string]$s = '')
+            [void]$msb.Append($s).Append("`n")
+        }
+        $mSep = {
+            param([string]$title)
+            & $mLine ''
+            & $mLine ('=' * 80)
+            & $mLine $title
+            & $mLine ('=' * 80)
+            & $mLine ''
+        }
+
+        & $mLine 'VersyxDesk Mobile (iOS, iPadOS & Android) -- Third-Party Open Source Licenses'
+        & $mLine '================================================================================'
+        & $mLine ''
+        & $mLine 'VersyxDesk is Copyright 2026 Versyx Digital and licensed under the'
+        & $mLine 'Apache License, Version 2.0 (see the root LICENSE and NOTICE files).'
+        & $mLine ''
+        & $mLine 'This file contains third-party attribution notices, source-code availability'
+        & $mLine 'notices, and dependency inventories for the native iOS/iPadOS and Android apps'
+        & $mLine 'and the shared Rust FFI library `versyxdesk-mobile-core`.'
+        & $mLine ''
+        & $mLine 'Regenerate or verify with: pwsh -File scripts/audit-licenses.ps1 -Check'
+
+        # Mobile Section 1: Bundled Fonts (OFL-1.1)
+        & $mSep '1. BUNDLED FONTS -- GEIST & GEIST MONO (SIL OPEN FONT LICENSE 1.1)'
+        & $mLine 'Bundled unmodified in VersyxDesk for iOS/iPadOS and VersyxDesk for Android:'
+        & $mLine '  - Geist (Regular, Medium, SemiBold, Bold -- v1.800)'
+        & $mLine '  - Geist Mono (Regular, Medium, SemiBold -- v1.701)'
+        & $mLine 'Source: https://github.com/vercel/geist-font'
+        & $mLine ''
+        & $mLine (Normalize-Lf (Get-Content -Path $oflPath -Raw -Encoding utf8))
+
+        # Mobile Section 2: Weak Copyleft Components (MPL-2.0)
+        $uniffiVer = if ($null -ne $uniffiPkg) { $uniffiPkg.version } else { '0.29.5' }
+        $mobOptExt = $mobileShippingNormalCrates | Where-Object { $_.name -eq 'option-ext' } | Select-Object -First 1
+        & $mSep "2. WEAK COPYLEFT COMPONENTS -- MOZILLA UNIFFI $uniffiVer & option-ext (MPL-2.0)"
+        & $mLine "Component 1: Mozilla UniFFI $uniffiVer (uniffi, uniffi_core, uniffi_macros, uniffi_meta, uniffi_internal_macros, uniffi_pipeline)"
+        & $mLine 'License:     Mozilla Public License Version 2.0 (MPL-2.0)'
+        & $mLine 'Status:      Unmodified Covered Software combined into an Apache-2.0 Larger Work'
+        & $mLine '             pursuant to MPL-2.0 Section 3.3.'
+        & $mLine 'Source Code Availability (MPL-2.0 Section 3.2):'
+        & $mLine '  - https://github.com/mozilla/uniffi-rs'
+        & $mLine "  - https://crates.io/crates/uniffi/$uniffiVer"
+        & $mLine ''
+        if ($null -ne $mobOptExt) {
+            & $mLine "Component 2: option-ext $($mobOptExt.version) (transitive dependency of dirs -> dirs-sys)"
+            & $mLine 'License:     Mozilla Public License Version 2.0 (MPL-2.0)'
+            & $mLine 'Source Code Availability (MPL-2.0 Section 3.2):'
+            & $mLine '  - https://github.com/soc/option-ext'
+            & $mLine "  - https://crates.io/crates/option-ext/$($mobOptExt.version)"
+            & $mLine ''
+        }
+        & $mLine (Normalize-Lf (Get-Content -Path $optExtLic -Raw -Encoding utf8))
+
+        # Mobile Section 3: Verbatim Upstream Notices & Multi-Party Licenses (shared specs filtered to mobile SDK)
+        & $mSep '3. VERBATIM UPSTREAM NOTICES & MULTI-PARTY LICENSE DISCLOSURES'
+        foreach ($spec in $specialSpecs) {
+            $pkg = $mobileShippingNormalCrates | Where-Object { $_.name -eq $spec.Name } | Select-Object -First 1
+            if ($null -eq $pkg) { continue }
+            $mdir = Split-Path -Parent $pkg.manifest_path
+            & $mLine ('-' * 80)
+            & $mLine "$($pkg.name) $($pkg.version) ($($pkg.license)) -- $($pkg.repository)"
+            & $mLine ('-' * 80)
+            foreach ($rel in $spec.Files) {
+                $full = Join-Path $mdir ($rel -replace '\\', '/')
+                if (Test-Path $full) {
+                    & $mLine "[$rel]"
+                    & $mLine (Normalize-Lf (Get-Content -Path $full -Raw -Encoding utf8))
+                    & $mLine ''
+                }
+            }
+            if ($spec.Name -eq 'ring') {
+                & $mLine '[Additional ring component attribution]'
+                & $mLine 'Portions of *ring* are sourced from BoringSSL under the Apache License 2.0'
+                & $mLine '(see root LICENSE) and ISC License, and from once_cell under MIT OR Apache-2.0.'
+                & $mLine ''
+            }
+        }
+
+        $mobNormpathPkg = $mobileShippingNormalCrates | Where-Object { $_.name -eq 'normpath' } | Select-Object -First 1
+        if ($null -ne $mobNormpathPkg) {
+            & $mLine ('-' * 80)
+            & $mLine "normpath $($mobNormpathPkg.version) ($($mobNormpathPkg.license)) -- $($mobNormpathPkg.repository)"
+            & $mLine ('-' * 80)
+            & $mLine 'Copyright (c) 2020 dylni (https://github.com/dylni)'
+            & $mLine 'Portions derived from The Rust Programming Language (https://github.com/rust-lang/rust)'
+            & $mLine 'licensed under MIT OR Apache-2.0.'
+            & $mLine ''
+        }
+
+        # Mobile Section 4: Copyright Notices for Mandatory-Notice Permissive Mobile Crates
+        & $mSep '4. COPYRIGHT NOTICES FOR THIRD-PARTY MOBILE CRATES (BSD, ISC, MIT, UNICODE, BSL, ZLIB)'
+        & $mLine 'All crates dual-licensed under "MIT OR Apache-2.0" (or variants) are used under'
+        & $mLine 'the Apache License, Version 2.0 (see root LICENSE) and listed in Section 7.'
+        & $mLine 'The following mobile SDK crates require or benefit from explicit copyright notice'
+        & $mLine 'preservation under BSD, ISC, MIT, Unicode-3.0, BSL-1.0, or Zlib licenses:'
+        & $mLine ''
+        $apacheCoveredLicenses = @(
+            'Apache-2.0', 'MIT OR Apache-2.0', 'Apache-2.0 OR MIT', 'MIT/Apache-2.0', 'Apache-2.0/MIT',
+            'MIT / Apache-2.0', 'Apache-2.0 / MIT', 'MIT OR Apache-2.0 OR Zlib', 'Zlib OR Apache-2.0 OR MIT',
+            'MIT OR Zlib OR Apache-2.0', 'Apache-2.0 OR ISC OR MIT',
+            'Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT', 'Apache-2.0 OR BSL-1.0',
+            'BSD-2-Clause OR Apache-2.0 OR MIT', 'BSD-3-Clause OR Apache-2.0', '0BSD OR MIT OR Apache-2.0',
+            'CC0-1.0 OR MIT-0 OR Apache-2.0', '0BSD', 'CC0-1.0', 'MPL-2.0'
+        )
+        foreach ($p in $mobileShippingNormalCrates) {
+            $lic = "$($p.license)"
+            if ($lic -in $apacheCoveredLicenses) { continue }
+            $cps = Extract-CrateCopyrights -Pkg $p
+            & $mLine "* $($p.name) $($p.version) [$lic]"
+            if (-not [string]::IsNullOrWhiteSpace($p.repository)) {
+                & $mLine "  Repository: $($p.repository)"
+            }
+            foreach ($cp in $cps) {
+                & $mLine "  $cp"
+            }
+        }
+
+        # Mobile Section 5: Android Runtime Libraries (Apache-2.0; zero Google Play Services / ML Kit)
+        & $mSep "5. ANDROID RUNTIME OPEN SOURCE LIBRARIES ($($androidRuntimeEntries.Count) LIBRARIES)"
+        & $mLine 'VersyxDesk for Android ships zero proprietary Google Play Services or ML Kit'
+        & $mLine 'dependencies. JNA (dual-licensed Apache-2.0 OR LGPL-2.1-or-later) is used'
+        & $mLine 'strictly under Apache-2.0 with /META-INF/LGPL2.1 excluded at packaging time.'
+        & $mLine ''
+        foreach ($entry in $androidRuntimeEntries) {
+            & $mLine "ANDROID_RUNTIME | $entry"
+        }
+
+        # Mobile Section 6: iOS & iPadOS Runtime Dependencies
+        & $mSep '6. IOS & IPADOS RUNTIME DEPENDENCIES'
+        & $mLine 'VersyxDesk for iOS and iPadOS uses zero third-party SwiftPM packages or'
+        & $mLine 'external CocoaPods/Carthage frameworks. Runtime dependencies consist strictly'
+        & $mLine 'of Apple system SDK frameworks, internal C11 `VersyxAtomics`, bundled Geist'
+        & $mLine 'fonts (OFL-1.1), and the shared `versyxdesk-mobile-core` static XCFramework.'
+
+        # Mobile Section 7: Complete versyxdesk-mobile-core Rust Inventory (iOS U Android)
+        & $mSep "7. COMPLETE MOBILE SDK RUST DEPENDENCY INVENTORY ($($mobileShippingNormalCrates.Count) CRATES)"
+        & $mLine "Targets: $($MobileShippingTriples -join ', ') (versyxdesk-mobile-core normal dependencies)"
+        & $mLine ''
+        foreach ($p in $mobileShippingNormalCrates) {
+            $repo = if ([string]::IsNullOrWhiteSpace($p.repository)) { '(no repository specified)' } else { $p.repository }
+            & $mLine "$($p.name) $($p.version) | $($p.license) | $repo"
+        }
+
+        # Mobile Section 8: Standard Permissive License Texts (reused verbatim from desktop Section 7)
+        $desktopText = $sb.ToString()
+        $sec7Marker = ('=' * 80) + "`n7. STANDARD PERMISSIVE LICENSE TEXTS`n" + ('=' * 80)
+        $sec7Idx = $desktopText.IndexOf($sec7Marker, [System.StringComparison]::Ordinal)
+        if ($sec7Idx -lt 0) {
+            throw 'Internal error: could not locate Section 7 standard license texts in desktop output.'
+        }
+        $sec7Body = $desktopText.Substring($sec7Idx + $sec7Marker.Length).TrimStart("`n").TrimEnd("`n")
+        & $mSep '8. STANDARD PERMISSIVE LICENSE TEXTS'
+        & $mLine $sec7Body
+
+        $mobOutPath = Join-Path $RepoRoot 'THIRD_PARTY_LICENSES_MOBILE.txt'
+        [System.IO.File]::WriteAllText($mobOutPath, $msb.ToString(), $utf8NoBom)
+        Write-Host "Wrote $mobOutPath ($([math]::Round((Get-Item $mobOutPath).Length / 1KB, 1)) KB)"
     }
 
-    # 3. Verify required legal files & sync with THIRD_PARTY_LICENSES.txt
+    # 3. Verify required legal files & sync with THIRD_PARTY_LICENSES.txt and THIRD_PARTY_LICENSES_MOBILE.txt
     $requiredFiles = @(
         'LICENSE',
         'NOTICE',
         'THIRD_PARTY_LICENSES.txt',
-        'crates\versyxdesk-app\assets\fonts\OFL.txt',
-        'crates\versyxdesk-app\assets\icons\LICENSE-LUCIDE.txt',
-        'crates\versyxdesk-host\assets\icons\LICENSE-LUCIDE.txt'
+        'THIRD_PARTY_LICENSES_MOBILE.txt',
+        'crates/versyxdesk-app/assets/fonts/OFL.txt',
+        'crates/versyxdesk-app/assets/icons/LICENSE-LUCIDE.txt',
+        'crates/versyxdesk-host/assets/icons/LICENSE-LUCIDE.txt'
     )
     foreach ($rel in $requiredFiles) {
         $p = Join-Path $RepoRoot $rel
@@ -804,21 +1298,21 @@ PERFORMANCE OF THIS SOFTWARE.
         }
     }
 
-    $appLucidePath = Join-Path $RepoRoot 'crates\versyxdesk-app\assets\icons\LICENSE-LUCIDE.txt'
-    $hostLucidePath = Join-Path $RepoRoot 'crates\versyxdesk-host\assets\icons\LICENSE-LUCIDE.txt'
+    $appLucidePath = Join-Path $RepoRoot 'crates/versyxdesk-app/assets/icons/LICENSE-LUCIDE.txt'
+    $hostLucidePath = Join-Path $RepoRoot 'crates/versyxdesk-host/assets/icons/LICENSE-LUCIDE.txt'
     if ((Test-Path $appLucidePath) -and (Test-Path $hostLucidePath)) {
         $appLucideNorm = Normalize-Lf (Get-Content -Path $appLucidePath -Raw -Encoding utf8)
         $hostLucideNorm = Normalize-Lf (Get-Content -Path $hostLucidePath -Raw -Encoding utf8)
         if ($appLucideNorm -cne $hostLucideNorm) {
-            $errors.Add('crates\versyxdesk-app\assets\icons\LICENSE-LUCIDE.txt and crates\versyxdesk-host\assets\icons\LICENSE-LUCIDE.txt differ; keep both identical.')
+            $errors.Add('crates/versyxdesk-app/assets/icons/LICENSE-LUCIDE.txt and crates/versyxdesk-host/assets/icons/LICENSE-LUCIDE.txt differ; keep both identical.')
         }
     }
 
-    $oflCheckPath = Join-Path $RepoRoot 'crates\versyxdesk-app\assets\fonts\OFL.txt'
+    $oflCheckPath = Join-Path $RepoRoot 'crates/versyxdesk-app/assets/fonts/OFL.txt'
     if (Test-Path $oflCheckPath) {
         $oflText = Get-Content -Path $oflCheckPath -Raw -Encoding utf8
         if (-not $oflText.Contains('INCLUDING ANY GENERAL, SPECIAL, INDIRECT, INCIDENTAL, OR CONSEQUENTIAL')) {
-            $errors.Add('crates\versyxdesk-app\assets\fonts\OFL.txt does not match verbatim SIL OFL 1.1 DISCLAIMER wording.')
+            $errors.Add('crates/versyxdesk-app/assets/fonts/OFL.txt does not match verbatim SIL OFL 1.1 DISCLAIMER wording.')
         }
     }
 
@@ -898,6 +1392,77 @@ PERFORMANCE OF THIS SOFTWARE.
         }
     }
 
+    # Verify THIRD_PARTY_LICENSES_MOBILE.txt mandatory notices, Android runtime sync, and mobile Rust crate sync
+    $mobTpPath = Join-Path $RepoRoot 'THIRD_PARTY_LICENSES_MOBILE.txt'
+    if (Test-Path $mobTpPath) {
+        $mobTpText = Get-Content -Path $mobTpPath -Raw -Encoding utf8
+        $mobMandatorySnippets = @(
+            'SIL OPEN FONT LICENSE Version 1.1',
+            'The Geist Project Authors',
+            'Mozilla Public License Version 2.0',
+            'https://github.com/mozilla/uniffi-rs',
+            'https://github.com/soc/option-ext',
+            'Xiph.Org, Skype Limited',
+            'https://datatracker.ietf.org/ipr/1524/',
+            'Brian Smith',
+            'UNICODE LICENSE V3',
+            'International Business Machines Corporation',
+            'MIT License (MIT)',
+            'BSD 3-Clause License (BSD-3-Clause)',
+            'BSD 2-Clause License (BSD-2-Clause)',
+            'ISC License (ISC)',
+            'zlib License (Zlib)',
+            'com.google.oboe:oboe',
+            'com.google.zxing:core',
+            'net.java.dev.jna:jna'
+        )
+        if ($null -ne $uniffiPkg) {
+            $mobMandatorySnippets += "Mozilla UniFFI $($uniffiPkg.version)"
+        }
+        foreach ($snip in $mobMandatorySnippets) {
+            if (-not $mobTpText.Contains($snip)) {
+                $errors.Add("THIRD_PARTY_LICENSES_MOBILE.txt is missing mandatory notice text: '$snip'")
+            }
+        }
+
+        $listedAndroid = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+        $listedMobCrates = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+        foreach ($line in ($mobTpText -split "`r?`n")) {
+            if ($line -match '^ANDROID_RUNTIME \| (.+)$') {
+                [void]$listedAndroid.Add($Matches[1].Trim())
+            } elseif ($line -match '^([A-Za-z0-9_-]+) ([0-9][^ ]*) \| ([^|]+) \| ') {
+                [void]$listedMobCrates.Add("$($Matches[1]) $($Matches[2]) | $($Matches[3].Trim())")
+            }
+        }
+
+        $expectedAndroid = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+        foreach ($entry in $androidRuntimeEntries) {
+            [void]$expectedAndroid.Add($entry)
+            if (-not $listedAndroid.Contains($entry)) {
+                $errors.Add("THIRD_PARTY_LICENSES_MOBILE.txt is missing Android runtime entry: '$entry' (run: pwsh -File scripts/audit-licenses.ps1 -Update)")
+            }
+        }
+        foreach ($entry in $listedAndroid) {
+            if (-not $expectedAndroid.Contains($entry)) {
+                $errors.Add("THIRD_PARTY_LICENSES_MOBILE.txt contains stale Android runtime entry: '$entry' (run: pwsh -File scripts/audit-licenses.ps1 -Update)")
+            }
+        }
+
+        $expectedMobCrates = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+        foreach ($p in $mobileShippingNormalCrates) {
+            $entry = "$($p.name) $($p.version) | $($p.license)"
+            [void]$expectedMobCrates.Add($entry)
+            if (-not $listedMobCrates.Contains($entry)) {
+                $errors.Add("THIRD_PARTY_LICENSES_MOBILE.txt is missing mobile Rust crate entry: '$entry' (run: pwsh -File scripts/audit-licenses.ps1 -Update)")
+            }
+        }
+        foreach ($entry in $listedMobCrates) {
+            if (-not $expectedMobCrates.Contains($entry)) {
+                $errors.Add("THIRD_PARTY_LICENSES_MOBILE.txt contains stale mobile Rust crate entry: '$entry' (run: pwsh -File scripts/audit-licenses.ps1 -Update)")
+            }
+        }
+    }
+
     if ($errors.Count -gt 0) {
         Write-Host ''
         Write-Host "LICENSE AUDIT FAILED ($($errors.Count) issue(s)):" -ForegroundColor Red
@@ -907,7 +1472,7 @@ PERFORMANCE OF THIS SOFTWARE.
         exit 1
     }
 
-    Write-Host "LICENSE AUDIT PASSED: All workspace manifests, $($normalCrates.Count) compiled crates, $($buildOnlyCrates.Count) build crates, $mobileAuditedCount mobile SDK crates, bundled fonts/icons, and THIRD_PARTY_LICENSES.txt are compliant." -ForegroundColor Green
+    Write-Host "LICENSE AUDIT PASSED: Desktop ($($normalCrates.Count) compiled + $($buildOnlyCrates.Count) build crates), Mobile SDK ($mobileAuditedCount multi-target crates), Swift/iOS, Android Gradle ($gradleAuditedCount declarations), bundled fonts/icons, THIRD_PARTY_LICENSES.txt, and THIRD_PARTY_LICENSES_MOBILE.txt are compliant." -ForegroundColor Green
 }
 finally {
     Pop-Location

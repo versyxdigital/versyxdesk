@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-main
@@ -15,19 +15,25 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
 
 jobs:
-  build-and-release:
-    name: Build EXEs & Publish Release
-    runs-on: windows-latest
+  meta:
+    name: Read Release Metadata
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.read.outputs.version }}
+      tag: ${{ steps.read.outputs.tag }}
+      version_code: ${{ steps.read.outputs.version_code }}
+      already_released: ${{ steps.read.outputs.already_released }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Read workspace version & check release tag
-        id: meta
+      - name: Parse workspace version & check tag
+        id: read
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -37,16 +43,29 @@ jobs:
           } else {
             throw "Could not parse [workspace.package] version from Cargo.toml"
           }
+          if ($version -match '^(\d+)\.(\d+)\.(\d+)') {
+            $versionCode = ([int]$Matches[1] * 10000) + ([int]$Matches[2] * 100) + [int]$Matches[3]
+          } else {
+            throw "Unsupported SemVer format '$version' for Android versionCode computation"
+          }
           $tag = "v$version"
-
           $existingTag = git ls-remote --tags origin "refs/tags/$tag"
           $alreadyReleased = -not [string]::IsNullOrWhiteSpace($existingTag)
 
           Write-Output "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           Write-Output "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Output "version_code=$versionCode" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           Write-Output "already_released=$($alreadyReleased.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
-          Write-Host "Workspace version: $version (tag: $tag, already_released: $alreadyReleased)"
+          Write-Host "Workspace version: $version (tag: $tag, version_code: $versionCode, already_released: $alreadyReleased)"
+
+  build-windows:
+    name: Build Windows x64 EXEs
+    runs-on: windows-latest
+    needs: [meta]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -64,61 +83,263 @@ jobs:
         shell: pwsh
         run: cargo build --locked --release --workspace
 
-      - name: Package release binaries & SHA-256 checksums
+      - name: Stage Windows release binaries & legal notices
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $dist = Join-Path $PWD 'dist'
+          $dist = Join-Path $PWD 'dist-windows'
           if (Test-Path $dist) { Remove-Item -Recurse -Force $dist }
           New-Item -ItemType Directory -Force -Path $dist | Out-Null
 
           $artifacts = @(
-            @{ Src = 'target\release\versyxdesk.exe';        Dst = 'VersyxDesk.exe' },
-            @{ Src = 'target\release\versyxdesk-host.exe';   Dst = 'VersyxDesk-Host.exe' },
-            @{ Src = 'target\release\versyxdesk-server.exe'; Dst = 'VersyxDesk-Server.exe' },
+            @{ Src = 'target/release/versyxdesk.exe';        Dst = 'VersyxDesk.exe' },
+            @{ Src = 'target/release/versyxdesk-host.exe';   Dst = 'VersyxDesk-Host.exe' },
+            @{ Src = 'target/release/versyxdesk-server.exe'; Dst = 'VersyxDesk-Server.exe' },
             @{ Src = 'LICENSE';                              Dst = 'LICENSE' },
             @{ Src = 'NOTICE';                               Dst = 'NOTICE' },
-            @{ Src = 'THIRD_PARTY_LICENSES.txt';             Dst = 'THIRD_PARTY_LICENSES.txt' }
+            @{ Src = 'THIRD_PARTY_LICENSES.txt';             Dst = 'THIRD_PARTY_LICENSES.txt' },
+            @{ Src = 'THIRD_PARTY_LICENSES_MOBILE.txt';      Dst = 'THIRD_PARTY_LICENSES_MOBILE.txt' }
           )
 
-          $checksumLines = @()
           foreach ($a in $artifacts) {
             if (-not (Test-Path $a.Src)) {
               throw "Expected release artifact missing: $($a.Src)"
             }
-            $dstPath = Join-Path $dist $a.Dst
-            Copy-Item -Path $a.Src -Destination $dstPath -Force
-            $hash = (Get-FileHash -Path $dstPath -Algorithm SHA256).Hash.ToLowerInvariant()
-            $sizeBytes = (Get-Item $dstPath).Length
+            Copy-Item -Path $a.Src -Destination (Join-Path $dist $a.Dst) -Force
+          }
+
+      - name: Upload Windows build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: versyxdesk-windows-x64-${{ needs.meta.outputs.tag }}
+          path: dist-windows/
+          retention-days: 30
+
+  build-android-apks:
+    name: Build Signed Android APKs
+    runs-on: ubuntu-latest
+    needs: [meta]
+    timeout-minutes: 40
+    outputs:
+      apks_built: ${{ steps.signing_gate.outputs.has_signing }}
+    env:
+      CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS: -C link-arg=-Wl,-z,max-page-size=16384
+      CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS: -C link-arg=-Wl,-z,max-page-size=16384
+    steps:
+      - name: Check Android signing secret availability
+        id: signing_gate
+        env:
+          KS_B64: ${{ secrets.VERSYX_ANDROID_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.VERSYX_ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.VERSYX_ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.VERSYX_ANDROID_KEY_PASSWORD }}
+        run: |
+          if [[ -n "$KS_B64" && -n "$KS_PASS" && -n "$KEY_ALIAS" && -n "$KEY_PASS" ]]; then
+            echo "has_signing=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_signing=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "## Signed Android APKs Skipped"
+              echo ""
+              echo "Android signing secrets (\`VERSYX_ANDROID_KEYSTORE_BASE64\`, \`VERSYX_ANDROID_KEYSTORE_PASSWORD\`, \`VERSYX_ANDROID_KEY_ALIAS\`, \`VERSYX_ANDROID_KEY_PASSWORD\`) are not configured; continuing with Windows desktop release."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Checkout repository
+        if: steps.signing_gate.outputs.has_signing == 'true'
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        if: steps.signing_gate.outputs.has_signing == 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Set up Android SDK, NDK 27 & CMake
+        if: steps.signing_gate.outputs.has_signing == 'true'
+        uses: android-actions/setup-android@v3
+
+      - name: Install required Android SDK packages
+        if: steps.signing_gate.outputs.has_signing == 'true'
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;27.2.12479018" \
+            "cmake;3.22.1"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - name: Install Rust stable toolchain with Android targets
+        if: steps.signing_gate.outputs.has_signing == 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - name: Restore Cargo cache
+        if: steps.signing_gate.outputs.has_signing == 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-android-apks
+
+      - name: Install cargo-ndk
+        if: steps.signing_gate.outputs.has_signing == 'true'
+        uses: taiki-e/install-action@cargo-ndk
+
+      - name: Set up Gradle 8.11.1
+        if: steps.signing_gate.outputs.has_signing == 'true'
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.11.1
+
+      - name: Generate Kotlin UniFFI bindings (release)
+        if: steps.signing_gate.outputs.has_signing == 'true'
+        run: bash scripts/generate-mobile-bindings.sh --profile release --kotlin-only
+
+      - name: Cross-compile versyxdesk-mobile-core for Android ABIs (release, 16 KB aligned)
+        if: steps.signing_gate.outputs.has_signing == 'true'
+        run: |
+          cargo ndk --platform 26 -t arm64-v8a -t x86_64 \
+            -o mobile/android/app/src/main/jniLibs \
+            build --locked --release -p versyxdesk-mobile-core
+
+      - name: Assemble signed universal and ABI-split release APKs
+        if: steps.signing_gate.outputs.has_signing == 'true'
+        env:
+          KS_B64: ${{ secrets.VERSYX_ANDROID_KEYSTORE_BASE64 }}
+          VERSYX_KEYSTORE_PASSWORD: ${{ secrets.VERSYX_ANDROID_KEYSTORE_PASSWORD }}
+          VERSYX_KEY_ALIAS: ${{ secrets.VERSYX_ANDROID_KEY_ALIAS }}
+          VERSYX_KEY_PASSWORD: ${{ secrets.VERSYX_ANDROID_KEY_PASSWORD }}
+          RELEASE_VERSION: ${{ needs.meta.outputs.version }}
+          RELEASE_VERSION_CODE: ${{ needs.meta.outputs.version_code }}
+        run: |
+          set -euo pipefail
+          KS_PATH="$RUNNER_TEMP/versyx-release.jks"
+          printf '%s' "$KS_B64" | tr -d '[:space:]' | base64 --decode > "$KS_PATH"
+          chmod 600 "$KS_PATH"
+          export VERSYX_KEYSTORE_PATH="$KS_PATH"
+
+          gradle -p mobile/android :app:assembleRelease \
+            -PversyxVersionName="$RELEASE_VERSION" \
+            -PversyxVersionCode="$RELEASE_VERSION_CODE" \
+            --stacktrace
+
+          mkdir -p dist-android
+          cp mobile/android/app/build/outputs/apk/release/app-universal-release.apk \
+            dist-android/VersyxDesk-Android-universal.apk
+          cp mobile/android/app/build/outputs/apk/release/app-arm64-v8a-release.apk \
+            dist-android/VersyxDesk-Android-arm64-v8a.apk
+          cp mobile/android/app/build/outputs/apk/release/app-x86_64-release.apk \
+            dist-android/VersyxDesk-Android-x86_64.apk
+
+      - name: Verify APK signatures and 16 KB ELF page alignment
+        if: steps.signing_gate.outputs.has_signing == 'true'
+        run: |
+          set -euo pipefail
+          APKSIGNER="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          for apk in dist-android/*.apk; do
+            "$APKSIGNER" verify --verbose --print-certs "$apk"
+          done
+          bash scripts/verify-android-16kb-alignment.sh dist-android/*.apk
+
+      - name: Upload signed Android APKs artifact
+        if: steps.signing_gate.outputs.has_signing == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: versyxdesk-android-apks-${{ needs.meta.outputs.tag }}
+          path: dist-android/
+          retention-days: 30
+
+      - name: Shred temporary Android signing keystore
+        if: always()
+        run: |
+          if [[ -f "$RUNNER_TEMP/versyx-release.jks" ]]; then
+            shred -u "$RUNNER_TEMP/versyx-release.jks" || rm -f "$RUNNER_TEMP/versyx-release.jks"
+          fi
+
+  publish-release:
+    name: Compute SHA256SUMS & Publish Release
+    runs-on: ubuntu-latest
+    needs: [meta, build-windows, build-android-apks]
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository (shallow for gh release context)
+        uses: actions/checkout@v4
+
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: versyxdesk-windows-x64-${{ needs.meta.outputs.tag }}
+          path: dist
+
+      - name: Download signed Android APKs (if built)
+        if: needs.build-android-apks.outputs.apks_built == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: versyxdesk-android-apks-${{ needs.meta.outputs.tag }}
+          path: dist
+
+      - name: Generate unified SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dist = Join-Path $PWD 'dist'
+          $ordered = @(
+            'VersyxDesk.exe',
+            'VersyxDesk-Host.exe',
+            'VersyxDesk-Server.exe',
+            'VersyxDesk-Android-universal.apk',
+            'VersyxDesk-Android-arm64-v8a.apk',
+            'VersyxDesk-Android-x86_64.apk',
+            'LICENSE',
+            'NOTICE',
+            'THIRD_PARTY_LICENSES.txt',
+            'THIRD_PARTY_LICENSES_MOBILE.txt'
+          )
+          $checksumLines = @()
+          foreach ($name in $ordered) {
+            $path = Join-Path $dist $name
+            if (-not (Test-Path $path)) { continue }
+            $hash = (Get-FileHash -Path $path -Algorithm SHA256).Hash.ToLowerInvariant()
+            $sizeBytes = (Get-Item $path).Length
             $sizeLabel = if ($sizeBytes -ge 1MB) {
               "$([math]::Round($sizeBytes / 1MB, 2)) MB"
             } else {
               "$([math]::Round($sizeBytes / 1KB, 1)) KB"
             }
-            $checksumLines += "$hash  $($a.Dst)"
-            Write-Host "Packaged $($a.Dst) ($sizeLabel) SHA256=$hash"
+            $checksumLines += "$hash  $name"
+            Write-Host "Packaged $name ($sizeLabel) SHA256=$hash"
           }
-
           $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
           [System.IO.File]::WriteAllLines((Join-Path $dist 'SHA256SUMS.txt'), $checksumLines, $utf8NoBom)
 
-      - name: Upload workflow build artifacts
+      - name: Upload unified release bundle artifact
         uses: actions/upload-artifact@v4
         with:
-          name: versyxdesk-windows-x64-${{ steps.meta.outputs.tag }}
+          name: versyxdesk-release-${{ needs.meta.outputs.tag }}
           path: dist/
           retention-days: 30
 
       - name: Publish GitHub Release
-        if: steps.meta.outputs.already_released == 'false'
+        if: needs.meta.outputs.already_released == 'false'
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.meta.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.meta.outputs.version }}
+          APKS_BUILT: ${{ needs.build-android-apks.outputs.apks_built }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $repo = "${{ github.repository }}"
-          $tag = "${{ steps.meta.outputs.tag }}"
-          $version = "${{ steps.meta.outputs.version }}"
+          $repo = $env:GITHUB_REPOSITORY
+          $sha = $env:GITHUB_SHA
+          $tag = $env:RELEASE_TAG
+          $version = $env:RELEASE_VERSION
+          $apksBuilt = ($env:APKS_BUILT -eq 'true')
 
           function Remove-StaleDraftReleases {
             param(
@@ -147,23 +368,30 @@ jobs:
             }
           }
 
-          $headerLines = @(
-            '### Quick Install (Windows 10 / 11 x64)',
-            '',
-            '- **Host PC (PC you want to control):** Download **`VersyxDesk-Host.exe`**, place it in a permanent folder, and double-click to start. Allow **Private networks** when Windows Firewall prompts.',
-            '- **Client PC (PC you connect from):** Download **`VersyxDesk.exe`**, launch it, click **Add Windows PC -> Versyx Native**, and enter your host IP, port `4685`, and the Access Token shown by the host.',
-            '- **Headless API / MCP Server (optional):** `VersyxDesk-Server.exe` runs the local HTTP/MCP engine without the desktop UI.',
-            '- **Licenses & Notices:** VersyxDesk is licensed under Apache-2.0 (`LICENSE`). Attribution notices and third-party open-source licenses are included in `NOTICE`, `THIRD_PARTY_LICENSES.txt`, and embedded inside each executable.',
-            '',
-            'Verify download integrity against `SHA256SUMS.txt`.'
-          )
+          $headerLines = [System.Collections.Generic.List[string]]::new()
+          $headerLines.Add('### Quick Install (Windows 10 / 11 x64)')
+          $headerLines.Add('')
+          $headerLines.Add('- **Host PC (PC you want to control):** Download **`VersyxDesk-Host.exe`**, place it in a permanent folder, and double-click to start. Allow **Private networks** when Windows Firewall prompts.')
+          $headerLines.Add('- **Client PC (PC you connect from):** Download **`VersyxDesk.exe`**, launch it, click **Add Windows PC -> Versyx Native**, and enter your host IP, port `4685`, and the Access Token shown by the host.')
+          $headerLines.Add('- **Headless API / MCP Server (optional):** `VersyxDesk-Server.exe` runs the local HTTP/MCP engine without the desktop UI.')
+          if ($apksBuilt) {
+            $headerLines.Add('')
+            $headerLines.Add('### Quick Install (Android 8.0+ Direct APK)')
+            $headerLines.Add('')
+            $headerLines.Add('- **Modern Android phones & tablets (recommended):** Download **`VersyxDesk-Android-arm64-v8a.apk`** (or **`VersyxDesk-Android-universal.apk`** if unsure; `x86_64` is included for emulators/Chromebooks).')
+            $headerLines.Add('- Scan the Host Card QR code (`Show QR Code`) to pair over direct TLS 1.3.')
+          }
+          $headerLines.Add('')
+          $headerLines.Add('- **Licenses & Notices:** VersyxDesk is licensed under Apache-2.0 (`LICENSE`). Attribution notices and third-party open-source licenses are included in `NOTICE`, `THIRD_PARTY_LICENSES.txt`, and `THIRD_PARTY_LICENSES_MOBILE.txt`.')
+          $headerLines.Add('')
+          $headerLines.Add('Verify download integrity against `SHA256SUMS.txt`.')
           $body = $headerLines -join "`n"
 
           $autoNotes = ''
           try {
             $autoNotes = (gh api "repos/$repo/releases/generate-notes" `
               -f "tag_name=$tag" `
-              -f "target_commitish=${{ github.sha }}" `
+              -f "target_commitish=$sha" `
               --jq '.body') -join "`n"
           } catch {
             Write-Host "Note: auto-generated notes skipped ($($_.Exception.Message))"
@@ -176,22 +404,31 @@ jobs:
           $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
           [System.IO.File]::WriteAllText($notesFile, $body, $utf8NoBom)
 
+          $assetOrder = @(
+            'dist/VersyxDesk.exe',
+            'dist/VersyxDesk-Host.exe',
+            'dist/VersyxDesk-Server.exe',
+            'dist/VersyxDesk-Android-universal.apk',
+            'dist/VersyxDesk-Android-arm64-v8a.apk',
+            'dist/VersyxDesk-Android-x86_64.apk',
+            'dist/LICENSE',
+            'dist/NOTICE',
+            'dist/THIRD_PARTY_LICENSES.txt',
+            'dist/THIRD_PARTY_LICENSES_MOBILE.txt',
+            'dist/SHA256SUMS.txt'
+          )
+          $uploadAssets = @($assetOrder | Where-Object { Test-Path $_ })
+
           # Clean up any stale draft for $tag from an earlier interrupted run so retries
           # never leave duplicate drafts or publish an incomplete release.
           Remove-StaleDraftReleases -RepoName $repo -ReleaseTag $tag
 
           # Create as a draft while uploading all assets, then publish atomically so
           # existing clients never observe a release before assets and SHA256SUMS.txt attach.
-          gh release create $tag `
-            dist/VersyxDesk.exe `
-            dist/VersyxDesk-Host.exe `
-            dist/VersyxDesk-Server.exe `
-            dist/LICENSE `
-            dist/NOTICE `
-            dist/THIRD_PARTY_LICENSES.txt `
-            dist/SHA256SUMS.txt `
+          & gh release create $tag @uploadAssets `
+            --repo $repo `
             --draft `
-            --target "${{ github.sha }}" `
+            --target "$sha" `
             --title "VersyxDesk $tag" `
             --notes-file $notesFile
           if ($LASTEXITCODE -ne 0) {
@@ -205,7 +442,7 @@ jobs:
             throw "Failed to create draft release $tag (exit code $createExit)"
           }
 
-          gh release edit $tag --draft=false --latest
+          gh release edit $tag --repo $repo --draft=false --latest
           if ($LASTEXITCODE -ne 0) {
             $publishExit = $LASTEXITCODE
             Write-Host "Release publish failed (exit code $publishExit); cleaning up unpublished draft..."
@@ -217,23 +454,26 @@ jobs:
             throw "Failed to publish release $tag (exit code $publishExit)"
           }
 
+          $assetNames = ($uploadAssets | ForEach-Object { "``$(Split-Path -Leaf $_)``" }) -join ', '
           @(
             "## Published VersyxDesk $tag",
             '',
             "- Version: ``$version``",
-            "- Commit: ``${{ github.sha }}``",
-            '- Assets: `VersyxDesk.exe`, `VersyxDesk-Host.exe`, `VersyxDesk-Server.exe`, `LICENSE`, `NOTICE`, `THIRD_PARTY_LICENSES.txt`, `SHA256SUMS.txt`'
+            "- Commit: ``$sha``",
+            "- Assets: $assetNames"
           ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
       - name: Skip duplicate release notice
-        if: steps.meta.outputs.already_released == 'true'
+        if: needs.meta.outputs.already_released == 'true'
         shell: pwsh
+        env:
+          RELEASE_TAG: ${{ needs.meta.outputs.tag }}
         run: |
-          $tag = "${{ steps.meta.outputs.tag }}"
+          $tag = $env:RELEASE_TAG
           Write-Host "Release $tag already exists. Release binaries were built and uploaded as workflow artifacts."
           @(
             "## Build Succeeded (Release $tag Already Published)",
             '',
-            'The release executables were compiled and uploaded as workflow artifacts.',
+            'The release binaries were compiled and uploaded as workflow artifacts.',
             'Bump `version` under `[workspace.package]` in `Cargo.toml` before merging to `main` to publish a new GitHub Release.'
           ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8

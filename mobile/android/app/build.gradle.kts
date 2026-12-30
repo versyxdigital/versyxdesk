@@ -55,11 +55,12 @@ android {
         }
     }
 
+    val releaseKeystorePath = System.getenv("VERSYX_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
+
     signingConfigs {
-        create("release") {
-            val keystorePath = System.getenv("VERSYX_KEYSTORE_PATH")
-            if (!keystorePath.isNullOrBlank()) {
-                storeFile = file(keystorePath)
+        if (releaseKeystorePath != null) {
+            create("release") {
+                storeFile = file(releaseKeystorePath)
                 storePassword = System.getenv("VERSYX_KEYSTORE_PASSWORD")
                 keyAlias = System.getenv("VERSYX_KEY_ALIAS")
                 keyPassword = System.getenv("VERSYX_KEY_PASSWORD")
@@ -80,7 +81,7 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
             )
-            if (!System.getenv("VERSYX_KEYSTORE_PATH").isNullOrBlank()) {
+            if (releaseKeystorePath != null) {
                 signingConfig = signingConfigs.getByName("release")
             }
         }
@@ -190,6 +191,8 @@ dependencies {
     testImplementation(platform(libs.androidx.compose.bom))
     testImplementation(libs.androidx.compose.ui.test.junit4)
 
+    androidTestImplementation(libs.androidx.test.runner)
+    androidTestImplementation(libs.androidx.test.rules)
     androidTestImplementation(libs.androidx.test.ext.junit)
     androidTestImplementation(libs.androidx.test.espresso.core)
     androidTestImplementation(platform(libs.androidx.compose.bom))

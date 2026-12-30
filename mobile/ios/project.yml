@@ -15,6 +15,8 @@ settings:
     CURRENT_PROJECT_VERSION: "3"
     DEVELOPMENT_TEAM: ""
     CODE_SIGN_STYLE: Automatic
+    VERSYX_APP_PROVISIONING_PROFILE: ""
+    VERSYX_SHARE_EXT_PROVISIONING_PROFILE: ""
     ENABLE_USER_SCRIPT_SANDBOXING: "YES"
     CLANG_ENABLE_MODULES: "YES"
     DEAD_CODE_STRIPPING: "YES"
@@ -59,6 +61,9 @@ targets:
         excludes:
           - Info.plist
           - "*.entitlements"
+          - PrivacyInfo.xcprivacy
+      - path: ShareExtension/PrivacyInfo.xcprivacy
+        buildPhase: resources
     dependencies:
       - sdk: UniformTypeIdentifiers.framework
     settings:
@@ -68,6 +73,7 @@ targets:
         TARGETED_DEVICE_FAMILY: "1,2"
         INFOPLIST_FILE: ShareExtension/Info.plist
         CODE_SIGN_ENTITLEMENTS: ShareExtension/VersyxShareExtension.entitlements
+        PROVISIONING_PROFILE_SPECIFIER: "$(VERSYX_SHARE_EXT_PROVISIONING_PROFILE)"
         APPLICATION_EXTENSION_API_ONLY: "YES"
         SKIP_INSTALL: "YES"
 
@@ -97,12 +103,15 @@ targets:
           - "*.h"
           - "*.modulemap"
     dependencies:
+      - target: VersyxAtomics
       - target: VersyxDeskLogic
       - target: VersyxShareExtension
         embed: true
       - framework: Frameworks/VersyxDeskMobileCore.xcframework
         embed: false
         link: true
+      - sdk: CoreFoundation.framework
+      - sdk: SystemConfiguration.framework
       - sdk: Metal.framework
       - sdk: MetalKit.framework
       - sdk: VideoToolbox.framework
@@ -128,7 +137,9 @@ targets:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         INFOPLIST_FILE: App/Info.plist
         CODE_SIGN_ENTITLEMENTS: App/VersyxDesk.entitlements
-        HEADER_SEARCH_PATHS: "$(inherited) $(SRCROOT)/Generated"
+        PROVISIONING_PROFILE_SPECIFIER: "$(VERSYX_APP_PROVISIONING_PROFILE)"
+        HEADER_SEARCH_PATHS: "$(inherited) $(SRCROOT)/Generated $(SRCROOT)/Sources/VersyxAtomics/include"
+        SWIFT_INCLUDE_PATHS: "$(inherited) $(SRCROOT)/Sources/VersyxAtomics/include $(SRCROOT)/Generated"
         OTHER_SWIFT_FLAGS: "$(inherited) -Xcc -fmodule-map-file=$(SRCROOT)/Generated/versyxdesk_mobile_coreFFI.modulemap"
         OTHER_LDFLAGS: "$(inherited) -ObjC"
         ENABLE_PREVIEWS: "YES"
@@ -155,6 +166,9 @@ targets:
         TEST_HOST: "$(BUILT_PRODUCTS_DIR)/VersyxDesk.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/VersyxDesk"
         BUNDLE_LOADER: "$(TEST_HOST)"
         GENERATE_INFOPLIST_FILE: "YES"
+        HEADER_SEARCH_PATHS: "$(inherited) $(SRCROOT)/Generated $(SRCROOT)/Sources/VersyxAtomics/include"
+        SWIFT_INCLUDE_PATHS: "$(inherited) $(SRCROOT)/Sources/VersyxAtomics/include $(SRCROOT)/Generated"
+        OTHER_SWIFT_FLAGS: "$(inherited) -Xcc -fmodule-map-file=$(SRCROOT)/Generated/versyxdesk_mobile_coreFFI.modulemap"
 
 schemes:
   VersyxDesk:
@@ -171,6 +185,6 @@ schemes:
       gatherCoverageData: true
       targets:
         - name: VersyxDeskTests
-          parallelizable: true
+          parallelizable: false
     archive:
       config: Release

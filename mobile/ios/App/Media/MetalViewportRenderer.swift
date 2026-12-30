@@ -22,6 +22,7 @@ private final class WeakDisplayLinkProxy: NSObject {
         self.target = target
     }
 
+    @MainActor
     @objc func onTick() {
         target?.displayLinkTick()
     }
@@ -416,6 +417,7 @@ final class MetalViewportRenderer: NSObject, MTKViewDelegate, @unchecked Sendabl
 
     // MARK: - DisplayLink & MTKViewDelegate
 
+    @MainActor
     fileprivate func displayLinkTick() {
         stateLock.lock()
         let shouldDraw = isDirty
@@ -426,12 +428,14 @@ final class MetalViewportRenderer: NSObject, MTKViewDelegate, @unchecked Sendabl
         }
     }
 
+    @MainActor
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
         stateLock.lock()
         isDirty = true
         stateLock.unlock()
     }
 
+    @MainActor
     func draw(in view: MTKView) {
         guard let drawable = view.currentDrawable,
               let passDesc = view.currentRenderPassDescriptor,

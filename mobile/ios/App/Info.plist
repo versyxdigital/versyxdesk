@@ -42,8 +42,12 @@
 	</array>
 	<key>GCSupportsControllerUserInteraction</key>
 	<true/>
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>VersyxDesk uses Bluetooth to connect compatible game controllers, keyboards, and mice for controlling remote Windows desktops.</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_versyxdesk._tcp</string>

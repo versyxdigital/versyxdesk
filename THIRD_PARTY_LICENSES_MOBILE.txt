@@ -722,50 +722,6 @@ Portions of ICU4X may have been adapted from ICU4C and/or ICU4J.
 ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
 
 --------------------------------------------------------------------------------
-unicode-ident 1.0.27 ((MIT OR Apache-2.0) AND Unicode-3.0) -- https://github.com/dtolnay/unicode-ident
---------------------------------------------------------------------------------
-[LICENSE-UNICODE]
-UNICODE LICENSE V3
-
-COPYRIGHT AND PERMISSION NOTICE
-
-Copyright © 1991-2023 Unicode, Inc.
-
-NOTICE TO USER: Carefully read the following legal agreement. BY
-DOWNLOADING, INSTALLING, COPYING OR OTHERWISE USING DATA FILES, AND/OR
-SOFTWARE, YOU UNEQUIVOCALLY ACCEPT, AND AGREE TO BE BOUND BY, ALL OF THE
-TERMS AND CONDITIONS OF THIS AGREEMENT. IF YOU DO NOT AGREE, DO NOT
-DOWNLOAD, INSTALL, COPY, DISTRIBUTE OR USE THE DATA FILES OR SOFTWARE.
-
-Permission is hereby granted, free of charge, to any person obtaining a
-copy of data files and any associated documentation (the "Data Files") or
-software and any associated documentation (the "Software") to deal in the
-Data Files or Software without restriction, including without limitation
-the rights to use, copy, modify, merge, publish, distribute, and/or sell
-copies of the Data Files or Software, and to permit persons to whom the
-Data Files or Software are furnished to do so, provided that either (a)
-this copyright and permission notice appear with all copies of the Data
-Files or Software, or (b) this copyright and permission notice appear in
-associated Documentation.
-
-THE DATA FILES AND SOFTWARE ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY
-KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
-MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF
-THIRD PARTY RIGHTS.
-
-IN NO EVENT SHALL THE COPYRIGHT HOLDER OR HOLDERS INCLUDED IN THIS NOTICE
-BE LIABLE FOR ANY CLAIM, OR ANY SPECIAL INDIRECT OR CONSEQUENTIAL DAMAGES,
-OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS,
-WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION,
-ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THE DATA
-FILES OR SOFTWARE.
-
-Except as contained in this notice, the name of a copyright holder shall
-not be used in advertising or otherwise to promote the sale, use or other
-dealings in these Data Files or Software without prior written
-authorization of the copyright holder.
-
---------------------------------------------------------------------------------
 atomic-waker 1.1.2 (Apache-2.0 OR MIT) -- https://github.com/smol-rs/atomic-waker
 --------------------------------------------------------------------------------
 [LICENSE-THIRD-PARTY]
@@ -974,12 +930,6 @@ preservation under BSD, ISC, MIT, Unicode-3.0, BSL-1.0, or Zlib licenses:
   Repository: https://github.com/dalek-cryptography/subtle
   Copyright (c) 2016-2017 Isis Agora Lovecruft, Henry de Valence. All rights reserved.
   Copyright (c) 2016-2024 Isis Agora Lovecruft. All rights reserved.
-* synstructure 0.13.2 [MIT]
-  Repository: https://github.com/mystor/synstructure
-  Copyright 2016 Nika Layzell
-* synstructure 0.14.0 [MIT]
-  Repository: https://github.com/mystor/synstructure
-  Copyright 2016 Nika Layzell
 * tap 1.0.1 [MIT]
   Repository: https://github.com/myrrlyn/tap
   Copyright (c) 2017 Elliot Linder <darfink@gmail.com>
@@ -990,10 +940,6 @@ preservation under BSD, ISC, MIT, Unicode-3.0, BSL-1.0, or Zlib licenses:
 * tokio 1.54.1 [MIT]
   Repository: https://github.com/tokio-rs/tokio
   Copyright (c) Tokio Contributors
-* tokio-macros 2.7.2 [MIT]
-  Repository: https://github.com/tokio-rs/tokio
-  Copyright (c) 2019 Yoshua Wuyts
-  Copyright (c) Tokio Contributors
 * tokio-tungstenite 0.29.0 [MIT]
   Repository: https://github.com/snapview/tokio-tungstenite
   Copyright (c) 2017 Daniel Abramov
@@ -1002,9 +948,6 @@ preservation under BSD, ISC, MIT, Unicode-3.0, BSL-1.0, or Zlib licenses:
   Repository: https://github.com/tower-rs/tower
   Copyright (c) 2019 Tower Contributors
 * tracing 0.1.44 [MIT]
-  Repository: https://github.com/tokio-rs/tracing
-  Copyright (c) 2019 Tokio Contributors
-* tracing-attributes 0.1.31 [MIT]
   Repository: https://github.com/tokio-rs/tracing
   Copyright (c) 2019 Tokio Contributors
 * tracing-core 0.1.36 [MIT]
@@ -1017,9 +960,6 @@ preservation under BSD, ISC, MIT, Unicode-3.0, BSL-1.0, or Zlib licenses:
 * twox-hash 2.1.5 [MIT]
   Repository: https://github.com/shepmaster/twox-hash
   Copyright (c) 2015 Jake Goulding
-* unicode-ident 1.0.27 [(MIT OR Apache-2.0) AND Unicode-3.0]
-  Repository: https://github.com/dtolnay/unicode-ident
-  Copyright © 1991-2023 Unicode, Inc.
 * untrusted 0.9.0 [ISC]
   Repository: https://github.com/briansmith/untrusted
   Copyright 2015-2016 Brian Smith.
@@ -1041,15 +981,7 @@ preservation under BSD, ISC, MIT, Unicode-3.0, BSL-1.0, or Zlib licenses:
   Repository: https://github.com/unicode-org/icu4x
   Copyright © 2020-2024 Unicode, Inc.
   ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
-* yoke-derive 0.8.4 [Unicode-3.0]
-  Repository: https://github.com/unicode-org/icu4x
-  Copyright © 2020-2024 Unicode, Inc.
-  ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
 * zerofrom 0.1.8 [Unicode-3.0]
-  Repository: https://github.com/unicode-org/icu4x
-  Copyright © 2020-2024 Unicode, Inc.
-  ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
-* zerofrom-derive 0.1.8 [Unicode-3.0]
   Repository: https://github.com/unicode-org/icu4x
   Copyright © 2020-2024 Unicode, Inc.
   ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
@@ -1058,10 +990,6 @@ preservation under BSD, ISC, MIT, Unicode-3.0, BSL-1.0, or Zlib licenses:
   Copyright © 2020-2024 Unicode, Inc.
   ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
 * zerovec 0.11.9 [Unicode-3.0]
-  Repository: https://github.com/unicode-org/icu4x
-  Copyright © 2020-2024 Unicode, Inc.
-  ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
-* zerovec-derive 0.11.7 [Unicode-3.0]
   Repository: https://github.com/unicode-org/icu4x
   Copyright © 2020-2024 Unicode, Inc.
   ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
@@ -1114,7 +1042,7 @@ of Apple system SDK frameworks, internal C11 `VersyxAtomics`, bundled Geist
 fonts (OFL-1.1), and the shared `versyxdesk-mobile-core` static XCFramework.
 
 ================================================================================
-7. COMPLETE MOBILE SDK RUST DEPENDENCY INVENTORY (364 CRATES)
+7. COMPLETE MOBILE SDK RUST DEPENDENCY INVENTORY (331 CRATES)
 ================================================================================
 
 Targets: aarch64-apple-ios, aarch64-linux-android (versyxdesk-mobile-core normal dependencies)
@@ -1130,11 +1058,8 @@ anyhow 1.0.105 | MIT OR Apache-2.0 | https://github.com/dtolnay/anyhow
 argon2 0.5.3 | MIT OR Apache-2.0 | https://github.com/RustCrypto/password-hashes/tree/master/argon2
 argon2 0.6.0 | MIT OR Apache-2.0 | https://github.com/RustCrypto/password-hashes
 asn1-rs 0.7.2 | MIT OR Apache-2.0 | https://github.com/rusticata/asn1-rs.git
-asn1-rs-derive 0.6.0 | MIT OR Apache-2.0 | https://github.com/rusticata/asn1-rs.git
-asn1-rs-impl 0.2.0 | MIT/Apache-2.0 | https://github.com/rusticata/asn1-rs.git
 async-compat 0.2.7 | Apache-2.0 OR MIT | https://github.com/smol-rs/async-compat
 async-dnssd 0.5.1 | MIT | https://github.com/stbuehler/rust-async-dnssd
-async-recursion 1.2.0 | MIT OR Apache-2.0 | https://github.com/dcchut/async-recursion
 atomic-waker 1.1.2 | Apache-2.0 OR MIT | https://github.com/smol-rs/atomic-waker
 base16ct 1.0.0 | Apache-2.0 OR MIT | https://github.com/RustCrypto/formats
 base64 0.22.1 | MIT OR Apache-2.0 | https://github.com/marshallpierce/rust-base64
@@ -1185,10 +1110,8 @@ ctr 0.10.1 | MIT OR Apache-2.0 | https://github.com/RustCrypto/block-modes
 ctutils 0.4.9 | Apache-2.0 OR MIT | https://github.com/RustCrypto/utils
 curve25519-dalek 5.1.0 | BSD-3-Clause | https://github.com/dalek-cryptography/curve25519-dalek/tree/main/curve25519-dalek
 data-encoding 2.11.1 | MIT | https://github.com/ia0/data-encoding
-delegate 0.13.5 | MIT OR Apache-2.0 | https://github.com/kobzol/rust-delegate
 der 0.7.10 | Apache-2.0 OR MIT | https://github.com/RustCrypto/formats/tree/master/der
 der 0.8.3 | Apache-2.0 OR MIT | https://github.com/RustCrypto/formats
-der_derive 0.8.0 | Apache-2.0 OR MIT | https://github.com/RustCrypto/formats
 der-parser 10.0.0 | MIT OR Apache-2.0 | https://github.com/rusticata/der-parser.git
 deranged 0.5.9 | MIT OR Apache-2.0 | https://github.com/jhpratt/deranged
 des 0.8.1 | MIT OR Apache-2.0 | https://github.com/RustCrypto/block-ciphers
@@ -1197,12 +1120,10 @@ digest 0.10.7 | MIT OR Apache-2.0 | https://github.com/RustCrypto/traits
 digest 0.11.3 | MIT OR Apache-2.0 | https://github.com/RustCrypto/traits
 dirs 6.0.0 | MIT OR Apache-2.0 | https://github.com/soc/dirs-rs
 dirs-sys 0.5.0 | MIT OR Apache-2.0 | https://github.com/dirs-dev/dirs-sys-rs
-displaydoc 0.2.7 | MIT OR Apache-2.0 | https://github.com/yaahc/displaydoc
 ecdsa 0.17.0 | Apache-2.0 OR MIT | https://github.com/RustCrypto/signatures
 ed25519 3.0.0 | Apache-2.0 OR MIT | https://github.com/RustCrypto/signatures
 ed25519-dalek 3.0.0 | BSD-3-Clause | https://github.com/dalek-cryptography/curve25519-dalek/tree/main/ed25519-dalek
 elliptic-curve 0.14.3 | Apache-2.0 OR MIT | https://github.com/RustCrypto/traits
-enum_dispatch 0.3.13 | MIT OR Apache-2.0 | https://gitlab.com/antonok/enum_dispatch
 equivalent 1.0.3 | Apache-2.0 OR MIT | https://github.com/indexmap-rs/equivalent
 errno 0.3.15 | MIT OR Apache-2.0 | https://github.com/lambda-fairy/rust-errno
 fastbloom 0.17.0 | MIT OR Apache-2.0 | https://github.com/tomtomwombat/fastbloom/
@@ -1213,14 +1134,12 @@ flagset 0.4.7 | Apache-2.0 | https://github.com/enarx/flagset
 flate2 1.1.11 | MIT OR Apache-2.0 | https://github.com/rust-lang/flate2-rs
 foldhash 0.2.0 | Zlib | https://github.com/orlp/foldhash
 form_urlencoded 1.2.3 | MIT OR Apache-2.0 | https://github.com/servo/rust-url
-fs-err 2.11.0 | MIT/Apache-2.0 | https://github.com/andrewhickman/fs-err
 funty 2.0.0 | MIT | https://github.com/myrrlyn/funty
 futures 0.3.34 | MIT OR Apache-2.0 | https://github.com/rust-lang/futures-rs
 futures-channel 0.3.34 | MIT OR Apache-2.0 | https://github.com/rust-lang/futures-rs
 futures-core 0.3.34 | MIT OR Apache-2.0 | https://github.com/rust-lang/futures-rs
 futures-executor 0.3.34 | MIT OR Apache-2.0 | https://github.com/rust-lang/futures-rs
 futures-io 0.3.34 | MIT OR Apache-2.0 | https://github.com/rust-lang/futures-rs
-futures-macro 0.3.34 | MIT OR Apache-2.0 | https://github.com/rust-lang/futures-rs
 futures-sink 0.3.34 | MIT OR Apache-2.0 | https://github.com/rust-lang/futures-rs
 futures-task 0.3.34 | MIT OR Apache-2.0 | https://github.com/rust-lang/futures-rs
 futures-util 0.3.34 | MIT OR Apache-2.0 | https://github.com/rust-lang/futures-rs
@@ -1310,7 +1229,6 @@ nom 7.1.3 | MIT | https://github.com/Geal/nom
 num-bigint 0.4.8 | MIT OR Apache-2.0 | https://github.com/rust-num/num-bigint
 num-bigint 0.5.1 | MIT OR Apache-2.0 | https://github.com/rust-num/num-bigint
 num-conv 0.2.2 | MIT OR Apache-2.0 | https://github.com/jhpratt/num-conv
-num-derive 0.5.1 | MIT OR Apache-2.0 | https://github.com/rust-num/num-derive
 num-integer 0.1.47 | MIT OR Apache-2.0 | https://github.com/rust-num/num-integer
 num-traits 0.2.19 | MIT OR Apache-2.0 | https://github.com/rust-num/num-traits
 oid 0.2.1 | MIT OR Apache-2.0 | https://github.com/UnnecessaryEngineering/oid
@@ -1349,14 +1267,12 @@ powerfmt 0.2.1 | MIT OR Apache-2.0 | https://github.com/jhpratt/powerfmt
 ppv-lite86 0.2.21 | MIT OR Apache-2.0 | https://github.com/cryptocorrosion/cryptocorrosion
 primefield 0.14.0 | Apache-2.0 OR MIT | https://github.com/RustCrypto/elliptic-curves
 primeorder 0.14.0 | Apache-2.0 OR MIT | https://github.com/RustCrypto/elliptic-curves
-proc-macro2 1.0.107 | MIT OR Apache-2.0 | https://github.com/dtolnay/proc-macro2
 pxfm 0.1.30 | BSD-3-Clause OR Apache-2.0 | https://github.com/awxkee/pxfm
 qrcodegen 1.8.0 | MIT | https://github.com/nayuki/QR-Code-generator
 quick-error 2.0.1 | MIT/Apache-2.0 | http://github.com/tailhook/quick-error
 quinn 0.11.12 | MIT OR Apache-2.0 | https://github.com/quinn-rs/quinn
 quinn-proto 0.11.19 | MIT OR Apache-2.0 | https://github.com/quinn-rs/quinn
 quinn-udp 0.5.16 | MIT OR Apache-2.0 | https://github.com/quinn-rs/quinn
-quote 1.0.47 | MIT OR Apache-2.0 | https://github.com/dtolnay/quote
 radium 0.7.0 | MIT | https://github.com/bitvecto-rs/radium
 rand 0.10.4 | MIT OR Apache-2.0 | https://github.com/rust-random/rand
 rand 0.9.5 | MIT OR Apache-2.0 | https://github.com/rust-random/rand
@@ -1391,7 +1307,6 @@ semver 1.0.28 | MIT OR Apache-2.0 | https://github.com/dtolnay/semver
 serde 1.0.230 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde
 serde_bytes 0.11.19 | MIT OR Apache-2.0 | https://github.com/serde-rs/bytes
 serde_core 1.0.230 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde
-serde_derive 1.0.230 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde
 serde_json 1.0.157 | MIT OR Apache-2.0 | https://github.com/serde-rs/json
 sha1 0.10.7 | MIT OR Apache-2.0 | https://github.com/RustCrypto/hashes
 sha1 0.11.0 | MIT OR Apache-2.0 | https://github.com/RustCrypto/hashes
@@ -1401,7 +1316,6 @@ sha3 0.12.0 | MIT OR Apache-2.0 | https://github.com/RustCrypto/hashes
 signal-hook-registry 1.4.9 | MIT OR Apache-2.0 | https://github.com/vorner/signal-hook
 signature 3.0.0 | Apache-2.0 OR MIT | https://github.com/RustCrypto/traits
 simd-adler32 0.3.10 | MIT | https://github.com/mcountryman/simd-adler32
-siphasher 0.3.11 | MIT/Apache-2.0 | https://github.com/jedisct1/rust-siphash
 siphasher 1.0.4 | MIT OR Apache-2.0 | https://github.com/jedisct1/rust-siphash
 slab 0.4.12 | MIT | https://github.com/tokio-rs/slab
 smallvec 1.16.6 | MIT OR Apache-2.0 | https://github.com/smallvec/smallvec
@@ -1410,44 +1324,31 @@ spki 0.7.3 | Apache-2.0 OR MIT | https://github.com/RustCrypto/formats/tree/mast
 spki 0.8.1 | Apache-2.0 OR MIT | https://github.com/RustCrypto/formats
 sponge-cursor 0.1.0 | MIT OR Apache-2.0 | https://github.com/RustCrypto/utils
 ssh-cipher 0.4.0 | Apache-2.0 OR MIT | https://github.com/RustCrypto/SSH
-ssh-derive 0.4.2 | Apache-2.0 OR MIT | https://github.com/RustCrypto/SSH
 ssh-encoding 0.4.3 | Apache-2.0 OR MIT | https://github.com/RustCrypto/SSH
 ssh-key 0.7.0 | Apache-2.0 OR MIT | https://github.com/RustCrypto/SSH
 sspi 0.24.0 | MIT OR Apache-2.0 | https://github.com/devolutions/sspi-rs
 stable_deref_trait 1.2.1 | MIT OR Apache-2.0 | https://github.com/storyyeller/stable_deref_trait
 static_assertions 1.1.0 | MIT OR Apache-2.0 | https://github.com/nvzqz/static-assertions-rs
 subtle 2.6.1 | BSD-3-Clause | https://github.com/dalek-cryptography/subtle
-syn 2.0.119 | MIT OR Apache-2.0 | https://github.com/dtolnay/syn
-syn 3.0.10 | MIT OR Apache-2.0 | https://github.com/dtolnay/syn
-synstructure 0.13.2 | MIT | https://github.com/mystor/synstructure
-synstructure 0.14.0 | MIT | https://github.com/mystor/synstructure
 tap 1.0.1 | MIT | https://github.com/myrrlyn/tap
 tempfile 3.27.0 | MIT OR Apache-2.0 | https://github.com/Stebalien/tempfile
 thiserror 2.0.21 | MIT OR Apache-2.0 | https://github.com/dtolnay/thiserror
-thiserror-impl 2.0.21 | MIT OR Apache-2.0 | https://github.com/dtolnay/thiserror
 time 0.3.55 | MIT OR Apache-2.0 | https://github.com/time-rs/time
 time-core 0.1.9 | MIT OR Apache-2.0 | https://github.com/time-rs/time
 tinystr 0.8.5 | Unicode-3.0 | https://github.com/unicode-org/icu4x
 tinyvec 1.13.3 | Zlib OR Apache-2.0 OR MIT | https://github.com/Lokathor/tinyvec
 tokio 1.54.1 | MIT | https://github.com/tokio-rs/tokio
-tokio-macros 2.7.2 | MIT | https://github.com/tokio-rs/tokio
 tokio-rustls 0.26.6 | MIT OR Apache-2.0 | https://github.com/rustls/tokio-rustls
 tokio-tungstenite 0.29.0 | MIT | https://github.com/snapview/tokio-tungstenite
-toml 0.5.11 | MIT/Apache-2.0 | https://github.com/toml-rs/toml
 tower-service 0.3.3 | MIT | https://github.com/tower-rs/tower
 tracing 0.1.44 | MIT | https://github.com/tokio-rs/tracing
-tracing-attributes 0.1.31 | MIT | https://github.com/tokio-rs/tracing
 tracing-core 0.1.36 | MIT | https://github.com/tokio-rs/tracing
 try-lock 0.2.5 | MIT | https://github.com/seanmonstar/try-lock
 tungstenite 0.29.0 | MIT OR Apache-2.0 | https://github.com/snapview/tungstenite-rs
 twox-hash 2.1.5 | MIT | https://github.com/shepmaster/twox-hash
 typenum 1.20.1 | MIT OR Apache-2.0 | https://github.com/paholg/typenum
-unicode-ident 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 | https://github.com/dtolnay/unicode-ident
 uniffi 0.29.5 | MPL-2.0 | https://github.com/mozilla/uniffi-rs
 uniffi_core 0.29.5 | MPL-2.0 | https://github.com/mozilla/uniffi-rs
-uniffi_internal_macros 0.29.5 | MPL-2.0 | https://github.com/mozilla/uniffi-rs
-uniffi_macros 0.29.5 | MPL-2.0 | https://github.com/mozilla/uniffi-rs
-uniffi_meta 0.29.5 | MPL-2.0 | https://github.com/mozilla/uniffi-rs
 uniffi_pipeline 0.29.5 | MPL-2.0 | https://github.com/mozilla/uniffi-rs
 universal-hash 0.5.1 | MIT OR Apache-2.0 | https://github.com/RustCrypto/traits
 universal-hash 0.6.1 | MIT OR Apache-2.0 | https://github.com/RustCrypto/traits
@@ -1460,8 +1361,6 @@ want 0.3.2 | MIT | https://github.com/seanmonstar/want
 web-time 1.1.0 | MIT OR Apache-2.0 | https://github.com/daxpedda/web-time
 wide 0.7.33 | Zlib OR Apache-2.0 OR MIT | https://github.com/Lokathor/wide
 widestring 1.2.1 | MIT OR Apache-2.0 | https://github.com/VoidStarKat/widestring-rs
-windows-link 0.2.1 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs
-windows-sys 0.61.2 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs
 winscard 0.5.0 | MIT/Apache-2.0 | https://github.com/devolutions/sspi-rs
 wnaf 0.14.1 | Apache-2.0 OR MIT | https://github.com/RustCrypto/elliptic-curves
 writeable 0.6.4 | Unicode-3.0 | https://github.com/unicode-org/icu4x
@@ -1470,16 +1369,12 @@ x25519-dalek 3.0.0 | BSD-3-Clause | https://github.com/dalek-cryptography/curve2
 x509-cert 0.3.1 | Apache-2.0 OR MIT | https://github.com/RustCrypto/formats
 yasna 0.5.2 | MIT OR Apache-2.0 | https://github.com/qnighy/yasna.rs
 yoke 0.8.4 | Unicode-3.0 | https://github.com/unicode-org/icu4x
-yoke-derive 0.8.4 | Unicode-3.0 | https://github.com/unicode-org/icu4x
 yuv 0.8.21 | BSD-3-Clause OR Apache-2.0 | https://github.com/awxkee/yuvutils-rs
 zerocopy 0.8.66 | BSD-2-Clause OR Apache-2.0 OR MIT | https://github.com/google/zerocopy
 zerofrom 0.1.8 | Unicode-3.0 | https://github.com/unicode-org/icu4x
-zerofrom-derive 0.1.8 | Unicode-3.0 | https://github.com/unicode-org/icu4x
 zeroize 1.9.2 | Apache-2.0 OR MIT | https://github.com/RustCrypto/utils
-zeroize_derive 1.5.0 | Apache-2.0 OR MIT | https://github.com/RustCrypto/utils
 zerotrie 0.2.5 | Unicode-3.0 | https://github.com/unicode-org/icu4x
 zerovec 0.11.9 | Unicode-3.0 | https://github.com/unicode-org/icu4x
-zerovec-derive 0.11.7 | Unicode-3.0 | https://github.com/unicode-org/icu4x
 zmij 1.0.23 | MIT | https://github.com/dtolnay/zmij
 zune-core 0.5.4 | MIT OR Apache-2.0 OR Zlib | https://github.com/etemesi254/zune-image
 zune-jpeg 0.5.15 | MIT OR Apache-2.0 OR Zlib | https://github.com/etemesi254/zune-image/tree/dev/crates/zune-jpeg

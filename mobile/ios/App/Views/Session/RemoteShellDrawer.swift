@@ -203,12 +203,12 @@ struct RemoteShellDrawer: View {
             guard start < end else { continue }
             let slice = String(decoding: utf8[start..<end], as: UTF8.self)
             var piece = AttributedString(slice)
-            piece.foregroundColor = Color(hex: run.fgRgb)
+            piece.swiftUI.foregroundColor = Color(hex: run.fgRgb)
             if let bg = run.bgRgb {
-                piece.backgroundColor = Color(hex: bg)
+                piece.swiftUI.backgroundColor = Color(hex: bg)
             }
             if run.underline {
-                piece.underlineStyle = .single
+                piece.swiftUI.underlineStyle = .single
             }
             result.append(piece)
         }

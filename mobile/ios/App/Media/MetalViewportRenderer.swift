@@ -101,7 +101,8 @@ final class MetalViewportRenderer: NSObject, MTKViewDelegate, @unchecked Sendabl
         guard let device, let queue = device.makeCommandQueue() else {
             return nil
         }
-        guard let library = device.makeDefaultLibrary(),
+        guard let library = device.makeDefaultLibrary()
+                ?? (try? device.makeDefaultLibrary(bundle: Bundle(for: MetalViewportRenderer.self))),
               let vertexFn = library.makeFunction(name: "versyx_quad_vertex"),
               let nv12Fn = library.makeFunction(name: "versyx_nv12_fragment"),
               let rgbaFn = library.makeFunction(name: "versyx_rgba_fragment")
@@ -652,7 +653,7 @@ final class MetalViewportRenderer: NSObject, MTKViewDelegate, @unchecked Sendabl
         let isFullRange = (format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
 
         var isBt601 = false
-        if let attachment = CVBufferCopyAttachment(pixelBuffer, kCVImageBufferYCbCrMatrixKey, nil)?.takeRetainedValue(),
+        if let attachment = CVBufferCopyAttachment(pixelBuffer, kCVImageBufferYCbCrMatrixKey, nil),
            let matrixName = attachment as? String {
             isBt601 = (matrixName == (kCVImageBufferYCbCrMatrix_ITU_R_601_4 as String))
         }

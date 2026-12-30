@@ -32,7 +32,7 @@ import digital.versyx.versyxdesk.core.OpusDecoderHandle
 import digital.versyx.versyxdesk.core.ParsedCompanionPairing
 import digital.versyx.versyxdesk.core.ParsedHostPairing
 import digital.versyx.versyxdesk.core.ParsedVersyxUri
-import digital.versyxdesk.versyxdesk.core.ParsedVideoAccessUnit
+import digital.versyx.versyxdesk.core.ParsedVideoAccessUnit
 import digital.versyx.versyxdesk.core.RemotePenEvent
 import digital.versyx.versyxdesk.core.RemotePowerActionKind
 import digital.versyx.versyxdesk.core.RemotePowerActionResult

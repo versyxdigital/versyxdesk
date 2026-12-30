@@ -3,40 +3,41 @@ package digital.versyx.versyxdesk.ui.companion
 import digital.versyx.versyxdesk.companion.CompanionAgentRunDto
 import digital.versyx.versyxdesk.companion.CompanionApprovalDto
 import digital.versyx.versyxdesk.companion.CompanionApprovalsEnvelope
-import digital.versyxdesk.versyxdesk.companion.CompanionConversationThreadDto
-import digital.versyxdesk.versyxdesk.companion.CompanionCoopBoardDto
-import digital.versyxdesk.versyxdesk.companion.CompanionCoopSnapshotDto
-import digital.versyxdesk.versyxdesk.companion.CompanionHostDto
-import digital.versyxdesk.versyxdesk.companion.CompanionJson
-import digital.versyxdesk.versyxdesk.companion.CompanionPlaybookDto
-import digital.versyxdesk.versyxdesk.companion.CompanionPlaybooksEnvelope
-import digital.versyxdesk.versyxdesk.companion.CompanionRunPlaybookRequestDto
-import digital.versyxdesk.versyxdesk.companion.CompanionSendMessageRequestDto
-import digital.versyxdesk.versyxdesk.companion.CompanionSessionDto
-import digital.versyxdesk.versyxdesk.companion.CompanionSummaryDto
-import digital.versyxdesk.versyxdesk.companion.CompanionThreadEnvelope
-import digital.versyxdesk.versyxdesk.companion.CompanionThreadSummaryDto
-import digital.versyxdesk.versyxdesk.companion.CompanionThreadsEnvelope
-import digital.versyxdesk.versyxdesk.companion.CompanionWatcherAlertDto
-import digital.versyxdesk.versyxdesk.companion.CompanionWsApprovalsDto
-import digital.versyxdesk.versyxdesk.companion.CompanionWsBoardUpdateDto
-import digital.versyxdesk.versyxdesk.companion.CompanionWsBridgeDisconnectDto
-import digital.versyxdesk.versyxdesk.companion.CompanionWsHelloDto
-import digital.versyxdesk.versyxdesk.companion.CompanionWsRunUpdateDto
-import digital.versyxdesk.versyxdesk.companion.CompanionWsThreadUpdatedDto
-import digital.versyxdesk.versyxdesk.companion.CompanionWsWatcherAlertDto
-import digital.versyxdesk.versyxdesk.core.CompanionClientHandle
+import digital.versyx.versyxdesk.companion.CompanionConversationThreadDto
+import digital.versyx.versyxdesk.companion.CompanionCoopBoardDto
+import digital.versyx.versyxdesk.companion.CompanionCoopSnapshotDto
+import digital.versyx.versyxdesk.companion.CompanionHostDto
+import digital.versyx.versyxdesk.companion.CompanionJson
+import digital.versyx.versyxdesk.companion.CompanionPlaybookDto
+import digital.versyx.versyxdesk.companion.CompanionPlaybooksEnvelope
+import digital.versyx.versyxdesk.companion.CompanionRunPlaybookRequestDto
+import digital.versyx.versyxdesk.companion.CompanionSendMessageRequestDto
+import digital.versyx.versyxdesk.companion.CompanionSessionDto
+import digital.versyx.versyxdesk.companion.CompanionSummaryDto
+import digital.versyx.versyxdesk.companion.CompanionThreadEnvelope
+import digital.versyx.versyxdesk.companion.CompanionThreadSummaryDto
+import digital.versyx.versyxdesk.companion.CompanionThreadsEnvelope
+import digital.versyx.versyxdesk.companion.CompanionWatcherAlertDto
+import digital.versyx.versyxdesk.companion.CompanionWsApprovalsDto
+import digital.versyx.versyxdesk.companion.CompanionWsBoardUpdateDto
+import digital.versyx.versyxdesk.companion.CompanionWsBridgeDisconnectDto
+import digital.versyx.versyxdesk.companion.CompanionWsHelloDto
+import digital.versyx.versyxdesk.companion.CompanionWsRunUpdateDto
+import digital.versyx.versyxdesk.companion.CompanionWsThreadUpdatedDto
+import digital.versyx.versyxdesk.companion.CompanionWsWatcherAlertDto
+import digital.versyx.versyxdesk.core.CompanionClientHandle
 import digital.versyx.versyxdesk.core.CompanionConnectConfig
 import digital.versyx.versyxdesk.core.CompanionEventCallbacks
-import digital.versyxdesk.versyxdesk.core.CompanionSessionMetaInfo
+import digital.versyx.versyxdesk.core.CompanionSessionMetaInfo
 import digital.versyx.versyxdesk.core.CompanionSnapshotResult
 import digital.versyx.versyxdesk.core.CoreBridgeException
-import digital.versyxdesk.versyxdesk.core.MobileCoreBridge
-import digital.versyxdesk.versyxdesk.core.ParsedCompanionPairing
+import digital.versyx.versyxdesk.core.MobileCoreBridge
+import digital.versyx.versyxdesk.core.ParsedCompanionPairing
 import digital.versyx.versyxdesk.core.SavedCompanionBridge
-import digital.versyxdesk.versyxdesk.notifications.CompanionNotificationManager
+import digital.versyx.versyxdesk.notifications.CompanionNotificationManager
 import digital.versyx.versyxdesk.vault.BiometricVaultManager
 import digital.versyx.versyxdesk.vault.VaultLockState
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -99,6 +100,7 @@ class CompanionViewModel(
     private val vaultManager: BiometricVaultManager,
     private val notificationManager: CompanionNotificationManager? = null,
     private val notificationsEnabledProvider: () -> Boolean = { true },
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) : Closeable {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -187,7 +189,7 @@ class CompanionViewModel(
         val client = activeClient
         activeClient = null
         scope.launch {
-            withContext(Dispatchers.IO) {
+            withContext(ioDispatcher) {
                 runCatching { client?.logout() }
                 runCatching { client?.close() }
             }
@@ -199,18 +201,18 @@ class CompanionViewModel(
         val client = activeClient ?: return
         scope.launch {
             runCompanionCall {
-                val summaryRaw = withContext(Dispatchers.IO) { client.summaryJson() }
+                val summaryRaw = withContext(ioDispatcher) { client.summaryJson() }
                 val summary = CompanionJson.decodeFromString(CompanionSummaryDto.serializer(), summaryRaw)
                 if (summary.vaultLocked) {
                     handleDesktopVaultLocked("Desktop Security Vault is locked.")
                     return@runCompanionCall
                 }
-                val threadsRaw = withContext(Dispatchers.IO) { client.listThreadsJson(null, false) }
+                val threadsRaw = withContext(ioDispatcher) { client.listThreadsJson(null, false) }
                 val threads = runCatching {
                     CompanionJson.decodeFromString(CompanionThreadsEnvelope.serializer(), threadsRaw).threads
                 }.getOrDefault(emptyList())
 
-                val playbooksRaw = withContext(Dispatchers.IO) { client.listPlaybooksJson(null) }
+                val playbooksRaw = withContext(ioDispatcher) { client.listPlaybooksJson(null) }
                 val playbooks = runCatching {
                     CompanionJson.decodeFromString(CompanionPlaybooksEnvelope.serializer(), playbooksRaw).playbooks
                 }.getOrDefault(emptyList())
@@ -238,7 +240,7 @@ class CompanionViewModel(
         val client = activeClient ?: return
         scope.launch {
             runCompanionCall {
-                val raw = withContext(Dispatchers.IO) { client.getThreadJson(threadId) }
+                val raw = withContext(ioDispatcher) { client.getThreadJson(threadId) }
                 val thread = CompanionJson.decodeFromString(CompanionThreadEnvelope.serializer(), raw).thread
                 _uiState.update { it.copy(activeThread = thread) }
                 val matchingSession = _uiState.value.sessions.firstOrNull { it.hostId == thread.hostId }
@@ -257,7 +259,7 @@ class CompanionViewModel(
         val client = activeClient ?: return
         scope.launch {
             runCompanionCall {
-                val raw = withContext(Dispatchers.IO) { client.createThreadJson(hostId, title) }
+                val raw = withContext(ioDispatcher) { client.createThreadJson(hostId, title) }
                 val thread = CompanionJson.decodeFromString(CompanionThreadEnvelope.serializer(), raw).thread
                 _uiState.update { it.copy(activeThread = thread) }
                 refreshAll()
@@ -269,7 +271,7 @@ class CompanionViewModel(
         val client = activeClient ?: return
         scope.launch {
             runCompanionCall {
-                val raw = withContext(Dispatchers.IO) { client.branchThreadJson(threadId, messageId, title) }
+                val raw = withContext(ioDispatcher) { client.branchThreadJson(threadId, messageId, title) }
                 val branched = CompanionJson.decodeFromString(CompanionThreadEnvelope.serializer(), raw).thread
                 _uiState.update {
                     it.copy(
@@ -304,7 +306,7 @@ class CompanionViewModel(
         )
         scope.launch {
             runCompanionCall {
-                withContext(Dispatchers.IO) { client.sendThreadMessageJson(threadId, reqJson) }
+                withContext(ioDispatcher) { client.sendThreadMessageJson(threadId, reqJson) }
                 openThread(threadId)
             }
         }
@@ -338,7 +340,7 @@ class CompanionViewModel(
         )
         scope.launch {
             runCompanionCall {
-                withContext(Dispatchers.IO) { client.runPlaybookJson(playbook.id, reqJson) }
+                withContext(ioDispatcher) { client.runPlaybookJson(playbook.id, reqJson) }
                 _uiState.update {
                     it.copy(
                         showPlaybooksSheet = false,
@@ -354,7 +356,7 @@ class CompanionViewModel(
         val client = activeClient ?: return
         scope.launch {
             runCompanionCall {
-                withContext(Dispatchers.IO) {
+                withContext(ioDispatcher) {
                     client.resolveApproval(
                         kind = approval.approvalKind(),
                         sessionId = approval.sessionId.takeIf { it.isNotBlank() },
@@ -377,7 +379,7 @@ class CompanionViewModel(
         val client = activeClient ?: return
         scope.launch {
             runCompanionCall {
-                withContext(Dispatchers.IO) { client.takeOverSessionJson(sessionId) }
+                withContext(ioDispatcher) { client.takeOverSessionJson(sessionId) }
                 _uiState.update { it.copy(statusBanner = "Human took over session — AI paused.") }
                 refreshAll()
             }
@@ -388,7 +390,7 @@ class CompanionViewModel(
         val client = activeClient ?: return
         scope.launch {
             runCompanionCall {
-                withContext(Dispatchers.IO) { client.stopRunsJson(sessionId = null, runId = null, all = true) }
+                withContext(ioDispatcher) { client.stopRunsJson(sessionId = null, runId = null, all = true) }
                 _uiState.update {
                     it.copy(
                         activeRuns = emptyList(),
@@ -406,7 +408,7 @@ class CompanionViewModel(
         if (trimmed.isEmpty()) return
         scope.launch {
             runCompanionCall {
-                withContext(Dispatchers.IO) {
+                withContext(ioDispatcher) {
                     client.postCoopNoteJson(sessionId, trimmed, "Human (Mobile)")
                 }
                 loadCoopBoard(sessionId)
@@ -547,7 +549,7 @@ class CompanionViewModel(
         }
         scope.launch {
             try {
-                val client = withContext(Dispatchers.IO) {
+                val client = withContext(ioDispatcher) {
                     coreBridge.connectCompanion(
                         CompanionConnectConfig(
                             host = bridge.host,
@@ -567,7 +569,7 @@ class CompanionViewModel(
                         sessionMeta = meta,
                     )
                 }
-                withContext(Dispatchers.IO) {
+                withContext(ioDispatcher) {
                     client.startEventsStream(
                         object : CompanionEventCallbacks {
                             override fun onEventJson(eventType: String, payloadJson: String) {
@@ -626,7 +628,7 @@ class CompanionViewModel(
     private suspend fun loadCoopBoard(sessionId: String) {
         val client = activeClient ?: return
         runCompanionCall {
-            val raw = withContext(Dispatchers.IO) { client.getCoopJson(sessionId) }
+            val raw = withContext(ioDispatcher) { client.getCoopJson(sessionId) }
             val snap = CompanionJson.decodeFromString(CompanionCoopSnapshotDto.serializer(), raw)
             _uiState.update { prev ->
                 prev.copy(coopBoardBySessionId = prev.coopBoardBySessionId + (sessionId to snap.board))
@@ -640,7 +642,7 @@ class CompanionViewModel(
     ) {
         for (item in approvals.take(4)) {
             if (item.sessionId.isBlank()) continue
-            val snap = withContext(Dispatchers.IO) {
+            val snap = withContext(ioDispatcher) {
                 runCatching { client.getSnapshot(item.sessionId, maxWidth = 960, format = "jpeg", withGrid = false) }
                     .getOrNull()
             }

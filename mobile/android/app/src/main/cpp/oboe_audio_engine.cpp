@@ -216,7 +216,7 @@ private:
             ->setChannelCount(oboe::ChannelCount::Stereo)
             ->setSampleRate(kSampleRate)
             ->setUsage(oboe::Usage::Media)
-            ->setContentType(oboe::ContentType::Unknown)
+            ->setContentType(oboe::ContentType::Music)
             ->setDataCallback(self)
             ->setErrorCallback(self);
 

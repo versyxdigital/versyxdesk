@@ -467,13 +467,17 @@ try {
     Write-Host "Checked $($normalCrates.Count) active compiled crates + $($buildOnlyCrates.Count) build-only crates."
 
     # 2b. Audit cross-platform mobile SDK crates across Windows, iOS, and Android targets (+ --features cli on host)
+    # Use `normal,no-proc-macro` for shipping target-linked normal crates so host-compiled proc-macro
+    # subtrees (e.g. `uniffi_macros -> tempfile -> windows-sys` on Windows) never leak host-OS crates
+    # into cross-platform `THIRD_PARTY_LICENSES_MOBILE.txt` verification on Linux/macOS CI.
+    # `$mobileAllKeys` still pulls full `normal,build` (+ `--features cli`) for complete SPDX/MPL auditing.
     $mobileNormalKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
     $mobileShippingNormalKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
     $mobileAllKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
     foreach ($mobPkg in $MobileWorkspacePackages) {
         foreach ($mobTarget in $MobileTargetTriples) {
             $isShipping = $MobileShippingTriples -contains $mobTarget
-            foreach ($k in (Get-CargoTreeCrates -Package $mobPkg -Target $mobTarget -Edges 'normal')) {
+            foreach ($k in (Get-CargoTreeCrates -Package $mobPkg -Target $mobTarget -Edges 'normal,no-proc-macro')) {
                 [void]$mobileNormalKeys.Add($k)
                 [void]$mobileAllKeys.Add($k)
                 if ($isShipping) {

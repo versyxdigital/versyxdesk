@@ -49,7 +49,7 @@ class CompanionViewModelTest {
     }
 
     @Test
-    fun pairingSealsTokenRedactsLogsExcludesFromBackupAndWipesOnVaultLock() = runTest {
+    fun pairingSealsTokenRedactsLogsExcludesFromBackupAndWipesOnVaultLock() = runTest(testDispatcher) {
         val bridge = FakeMobileCoreBridge()
         val vault = BiometricVaultManager(
             storageDir = tempFolder.newFolder("vault"),
@@ -58,7 +58,7 @@ class CompanionViewModelTest {
         )
         vault.initialize(requireBiometricUnlock = false)
 
-        val vm = CompanionViewModel(bridge, vault)
+        val vm = CompanionViewModel(bridge, vault, ioDispatcher = testDispatcher)
         advanceUntilIdle()
 
         val fp = "a".repeat(64)
@@ -67,6 +67,7 @@ class CompanionViewModelTest {
         val parsed = bridge.parseVersyxUri(uri) as ParsedVersyxUri.Companion
 
         val saved = vm.pairFromUri(parsed.pairing).getOrThrow()
+        advanceUntilIdle()
         assertFalse("Device token must NEVER appear in toString()", saved.toString().contains(demoToken))
         assertTrue(saved.toString().contains("[REDACTED]"))
         assertEquals(1, vault.currentCompanions().size)
@@ -112,10 +113,11 @@ class CompanionViewModelTest {
         bridge.nextCompanionHandle.closed = false
         vm.connectActiveBridge()
         advanceUntilIdle()
+        assertNotNull(bridge.nextCompanionHandle.streamCallbacks)
         vm.handleStreamEvent("approval_queue_update", approvalPayload)
         advanceUntilIdle()
         assertEquals(1, vm.uiState.value.pendingApprovals.size)
-        bridge.nextCompanionHandle.streamCallbacks?.onDisconnected(4401, "Mobile device access revoked")
+        bridge.nextCompanionHandle.streamCallbacks!!.onDisconnected(4401, "Mobile device access revoked")
         advanceUntilIdle()
         assertEquals(CompanionConnectionState.IDLE, vm.uiState.value.connectionState)
         assertTrue(vm.uiState.value.pendingApprovals.isEmpty())

@@ -65,7 +65,9 @@ final class MobileAudioPlayerTests: XCTestCase {
 
     func testStartWhileMutedThenUnmuteTransitionsCleanly() {
         let spy = SpyOpusDecoder()
-        let ring = AudioRingBuffer(capacitySamples: 65_536, prerollSamples: 0)
+        // Keep preroll above 1 frame so an active CoreAudio HAL render callback on the iOS Simulator
+        // cannot race-drain the single decoded packet before we assert buffered count and mute reset.
+        let ring = AudioRingBuffer(capacitySamples: 65_536, prerollSamples: AudioRingBuffer.opusFrameSamples * 2)
         let player = MobileAudioPlayer(opusDecoder: spy, ringBuffer: ring)
 
         player.setMuted(true)

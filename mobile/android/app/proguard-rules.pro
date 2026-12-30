@@ -2,16 +2,24 @@
 
 # Preserve JNA native dispatch and UniFFI callback/struct bindings.
 -keep class com.sun.jna.** { *; }
+-keep interface com.sun.jna.** { *; }
 -keep class * implements com.sun.jna.** { *; }
+-keep class * extends com.sun.jna.Structure { *; }
 -keepclassmembers class * extends com.sun.jna.Structure {
     public *;
 }
 -keep class uniffi.versyxdesk_mobile_core.** { *; }
+-dontwarn com.sun.jna.**
 -dontwarn java.awt.**
+-dontwarn java.beans.**
+-dontwarn java.lang.invoke.**
+-dontwarn java.lang.management.**
+-dontwarn javax.annotation.**
+-dontwarn javax.naming.**
 -dontwarn javax.swing.**
 -dontwarn org.codehaus.mojo.animal_sniffer.**
--dontwarn javax.annotation.**
--dontwarn java.lang.invoke.**
+-dontwarn sun.misc.**
+-dontwarn sun.nio.**
 
 # Preserve native Oboe JNI bridge entry points.
 -keep class digital.versyx.versyxdesk.audio.OboeNativeBridge {

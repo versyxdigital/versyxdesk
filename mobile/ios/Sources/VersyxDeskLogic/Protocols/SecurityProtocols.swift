@@ -1,0 +1,68 @@
+import Foundation
+
+public enum VaultError: Error, Equatable, LocalizedError, Sendable {
+    case keychainFailure(status: Int32, message: String)
+    case encodingFailed(String)
+    case biometricUnavailable(String)
+    case biometricCancelled
+    case biometricFailed(String)
+    case backupTooLarge(maxBytes: Int)
+    case vaultLocked
+
+    public var errorDescription: String? {
+        switch self {
+        case .keychainFailure(let status, let message):
+            return "Keychain error (\(status)): \(message)"
+        case .encodingFailed(let msg):
+            return "Vault serialization failed: \(msg)"
+        case .biometricUnavailable(let msg):
+            return msg
+        case .biometricCancelled:
+            return "Authentication was cancelled."
+        case .biometricFailed(let msg):
+            return msg
+        case .backupTooLarge(let maxBytes):
+            return "Backup file exceeds maximum supported size (\(maxBytes / (1024 * 1024)) MiB)."
+        case .vaultLocked:
+            return "Security Vault is locked."
+        }
+    }
+}
+
+public enum BiometryKind: String, Equatable, Sendable {
+    case none
+    case faceID
+    case touchID
+    case opticID
+
+    public var displayName: String {
+        switch self {
+        case .none: return "Device Passcode"
+        case .faceID: return "Face ID"
+        case .touchID: return "Touch ID"
+        case .opticID: return "Optic ID"
+        }
+    }
+}
+
+/// Hardware-backed secret storage abstraction.
+/// Live implementation (`KeychainVaultStore`) writes exclusively with
+/// `kSecAttrAccessibleWhenUnlockedThisDeviceOnly` and `kSecAttrSynchronizable = false`.
+public protocol KeychainStoreProtocol: Sendable {
+    func saveSecrets(_ secrets: SavedHostSecrets, forHostId hostId: String) throws
+    func loadSecrets(forHostId hostId: String) throws -> SavedHostSecrets?
+    func deleteSecrets(forHostId hostId: String) throws
+    func deleteAllSecrets() throws
+}
+
+/// Biometric unlock abstraction (`LAContext` on iOS; deterministic stub in `VersyxDeskLogicTests`).
+public protocol BiometricAuthProtocol: Sendable {
+    func availableBiometry() -> BiometryKind
+    func authenticate(reason: String, allowPasscodeFallback: Bool) async throws
+}
+
+/// Non-secret catalog persistence abstraction (Application Support JSON on iOS; in-memory in tests).
+public protocol CatalogStorageProtocol: Sendable {
+    func loadCatalog() throws -> MobileCatalogDocument?
+    func saveCatalog(_ catalog: MobileCatalogDocument) throws
+}

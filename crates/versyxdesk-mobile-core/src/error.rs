@@ -1,68 +1,67 @@
 use versyxdesk_core::companion::CompanionClientError;
 
 /// Unified cross-FFI error type mapped to Swift `Error` and Kotlin `Exception`.
+///
+/// Field name intentionally uses `detail` (never `message`) so UniFFI 0.29.x Kotlin bindings do
+/// not collide with `kotlin.Exception`'s inherited `override val message: String`.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, uniffi::Error)]
 pub enum MobileError {
-    #[error("Invalid argument: {message}")]
-    InvalidArgument { message: String },
-    #[error("Network error: {message}")]
-    Network { message: String },
-    #[error("TLS certificate pin mismatch: {message}")]
-    TlsCertPinMismatch { message: String },
-    #[error("Authentication failed: {message}")]
-    AuthFailed { message: String },
-    #[error("Desktop Security Vault is locked: {message}")]
-    VaultLocked { message: String },
-    #[error("Rate limited (retry after {retry_after_secs}s): {message}")]
+    #[error("Invalid argument: {detail}")]
+    InvalidArgument { detail: String },
+    #[error("Network error: {detail}")]
+    Network { detail: String },
+    #[error("TLS certificate pin mismatch: {detail}")]
+    TlsCertPinMismatch { detail: String },
+    #[error("Authentication failed: {detail}")]
+    AuthFailed { detail: String },
+    #[error("Desktop Security Vault is locked: {detail}")]
+    VaultLocked { detail: String },
+    #[error("Rate limited (retry after {retry_after_secs}s): {detail}")]
     RateLimited {
         retry_after_secs: u64,
-        message: String,
+        detail: String,
     },
-    #[error("Unsupported by remote host: {message}")]
-    UnsupportedByHost { message: String },
-    #[error("Permission denied: {message}")]
-    PermissionDenied { message: String },
-    #[error("Not found: {message}")]
-    NotFound { message: String },
-    #[error("Conflict: {message}")]
-    Conflict { message: String },
-    #[error("Timed out: {message}")]
-    Timeout { message: String },
-    #[error("Session disconnected: {message}")]
-    Disconnected { message: String },
-    #[error("Codec error: {message}")]
-    Codec { message: String },
-    #[error("Backup error: {message}")]
-    Backup { message: String },
-    #[error("Internal error: {message}")]
-    Internal { message: String },
+    #[error("Unsupported by remote host: {detail}")]
+    UnsupportedByHost { detail: String },
+    #[error("Permission denied: {detail}")]
+    PermissionDenied { detail: String },
+    #[error("Not found: {detail}")]
+    NotFound { detail: String },
+    #[error("Conflict: {detail}")]
+    Conflict { detail: String },
+    #[error("Timed out: {detail}")]
+    Timeout { detail: String },
+    #[error("Session disconnected: {detail}")]
+    Disconnected { detail: String },
+    #[error("Codec error: {detail}")]
+    Codec { detail: String },
+    #[error("Backup error: {detail}")]
+    Backup { detail: String },
+    #[error("Internal error: {detail}")]
+    Internal { detail: String },
 }
 
 impl MobileError {
     pub fn invalid(msg: impl Into<String>) -> Self {
-        Self::InvalidArgument {
-            message: msg.into(),
-        }
+        Self::InvalidArgument { detail: msg.into() }
     }
 
     pub fn disconnected(msg: impl Into<String>) -> Self {
-        Self::Disconnected {
-            message: msg.into(),
-        }
+        Self::Disconnected { detail: msg.into() }
     }
 
     pub fn from_native_err(msg: String) -> Self {
         let lower = msg.to_ascii_lowercase();
         if lower.contains("does not support") || lower.contains("upgrade versyxdesk") {
-            Self::UnsupportedByHost { message: msg }
+            Self::UnsupportedByHost { detail: msg }
         } else if lower.contains("closed") || lower.contains("disconnected") {
-            Self::Disconnected { message: msg }
+            Self::Disconnected { detail: msg }
         } else if lower.contains("timed out") {
-            Self::Timeout { message: msg }
+            Self::Timeout { detail: msg }
         } else if lower.contains("denied") || lower.contains("owner token") {
-            Self::PermissionDenied { message: msg }
+            Self::PermissionDenied { detail: msg }
         } else {
-            Self::InvalidArgument { message: msg }
+            Self::InvalidArgument { detail: msg }
         }
     }
 }
@@ -70,26 +69,24 @@ impl MobileError {
 impl From<CompanionClientError> for MobileError {
     fn from(err: CompanionClientError) -> Self {
         match err {
-            CompanionClientError::CertPinMismatch(message) => {
-                Self::TlsCertPinMismatch { message }
-            }
-            CompanionClientError::VaultLocked(message) => Self::VaultLocked { message },
-            CompanionClientError::Unauthorized(message) => Self::AuthFailed { message },
+            CompanionClientError::CertPinMismatch(detail) => Self::TlsCertPinMismatch { detail },
+            CompanionClientError::VaultLocked(detail) => Self::VaultLocked { detail },
+            CompanionClientError::Unauthorized(detail) => Self::AuthFailed { detail },
             CompanionClientError::RateLimited {
                 retry_after_secs,
-                message,
+                message: detail,
             } => Self::RateLimited {
                 retry_after_secs,
-                message,
+                detail,
             },
-            CompanionClientError::Forbidden(message) => Self::PermissionDenied { message },
-            CompanionClientError::NotFound(message) => Self::NotFound { message },
-            CompanionClientError::Conflict(message) => Self::Conflict { message },
-            CompanionClientError::BadRequest(message) => Self::InvalidArgument { message },
-            CompanionClientError::Network(message) => Self::Network { message },
-            CompanionClientError::Protocol(message) => Self::Internal { message },
+            CompanionClientError::Forbidden(detail) => Self::PermissionDenied { detail },
+            CompanionClientError::NotFound(detail) => Self::NotFound { detail },
+            CompanionClientError::Conflict(detail) => Self::Conflict { detail },
+            CompanionClientError::BadRequest(detail) => Self::InvalidArgument { detail },
+            CompanionClientError::Network(detail) => Self::Network { detail },
+            CompanionClientError::Protocol(detail) => Self::Internal { detail },
             CompanionClientError::ServerError { status, message } => Self::Internal {
-                message: format!("HTTP {status}: {message}"),
+                detail: format!("HTTP {status}: {message}"),
             },
         }
     }

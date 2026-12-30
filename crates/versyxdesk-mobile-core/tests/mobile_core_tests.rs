@@ -10,6 +10,7 @@ use versyxdesk_core::desktop::audio::{
     AUDIO_FRAME_INTERLEAVED_SAMPLES, AUDIO_SAMPLE_RATE, NativeAudioEncoder,
 };
 use versyxdesk_core::desktop::direct_vnc::vnc_auth_encrypt_challenge;
+use versyxdesk_core::desktop::keysyms::{resolve_keysym, text_to_key_events};
 use versyxdesk_core::desktop::native_proto::{
     ActiveVideoCodec, AudioCodec, AuthResultPayload, CursorBitmapEncoding, GamepadDriverState,
     GamepadStatusKind, GamepadStatusPayload, NativeAudioFrame, NativeCursorShapeUpdate,
@@ -23,25 +24,33 @@ use versyxdesk_core::desktop::quic_transport::{
     write_lane_header,
 };
 use versyxdesk_core::server::companion::{CompanionConfigHandle, start_companion_bridge_server};
-use versyxdesk_core::store::backup::{BackupExportOptions, export_backup_bytes};
+use versyxdesk_core::store::backup::{
+    BackupExportOptions, BackupImportMode, decrypt_and_preview_backup, export_backup_bytes,
+};
 use versyxdesk_core::store::config::{ConfigStore, UpsertHostInput};
-use versyxdesk_core::types::{HostProtocol, SshAuthMethod, SshTunnelConfig};
+use versyxdesk_core::types::{HostProtocol, KeyDeckEntry, NewlineMode, SshAuthMethod, SshTunnelConfig};
 use versyxdesk_mobile_core::{
     MobileActiveTransport, MobileActiveVideoCodec, MobileAnnotationStatus, MobileAudioPacket,
-    MobileAudioStatus, MobileBackupPreview, MobileCompanionClient, MobileCompanionConfig,
-    MobileCompanionObserver, MobileCompanionPairingUri, MobileCursorShape, MobileDesktopSession,
-    MobileDisplayModeResponse, MobileError, MobileFileTransferAck, MobileGamepadReport,
-    MobileGamepadStatus, MobileGamepadStatusKind, MobileHdrToneMap, MobileHostConfig, MobileKeyValueArg, MobileMonitorInfo,
-    MobileOpusDecoder, MobilePairingUri, MobilePrivacyCurtainStatus, MobileProtocol,
-    MobileRdpSecurity, MobileRgbaFrame, MobileSessionCapabilities, MobileSessionObserver,
-    MobileSessionState, MobileShellEvent, MobileSshAuthMethod, MobileSshTunnelConfig,
+    MobileAudioStatus, MobileBackupExportRequest, MobileBackupPreview,
+    MobileCompanionClient, MobileCompanionConfig, MobileCompanionObserver,
+    MobileCompanionPairingUri, MobileCursorShape, MobileDesktopSession, MobileDisplayModeResponse,
+    MobileError, MobileFileTransferAck, MobileGamepadReport, MobileGamepadStatus,
+    MobileGamepadStatusKind, MobileHdrToneMap, MobileHostConfig, MobileHostReachabilityState,
+    MobileKeyValueArg, MobileMonitorInfo, MobileOpusDecoder, MobilePairingUri,
+    MobilePrivacyCurtainStatus, MobileProtocol, MobileRdpSecurity, MobileReachabilityTarget,
+    MobileRgbaFrame, MobileSessionCapabilities, MobileSessionObserver, MobileSessionState,
+    MobileShellEvent, MobileShortcutButton, MobileSshAuthMethod, MobileSshTunnelConfig,
     MobileSupportChatMessage, MobileTelemetry, MobileTerminalEmulator, MobileTileOverlay,
     MobileTokenRole, MobileTouchContact, MobileTouchPhase, MobileTransportMode, MobileVersyxUri,
     MobileVideoCodecConfig, MobileVideoCodecMode, MobileVideoCodecStatus, MobileVideoFrame,
-    decrypt_backup_preview, encode_terminal_keystroke, i18n_resolve_os_locale,
-    i18n_supported_locales, i18n_system_default_label, i18n_t, i18n_t_fmt, i18n_t_plural,
-    init_mobile_core, mobile_core_version, normalize_cert_fingerprint, parse_companion_pairing_uri,
-    parse_host_pairing_uri, parse_versyx_uri, send_wake_on_lan,
+    MobileViewportScaleMode, apply_pinch_zoom, compute_keyboard_safe_pan, compute_pinch_zoom_pan,
+    compute_viewport_layout, create_encrypted_backup_archive, decrypt_backup_archive,
+    decrypt_backup_preview, default_mobile_key_deck, encode_terminal_keystroke,
+    i18n_resolve_os_locale, i18n_supported_locales, i18n_system_default_label, i18n_t, i18n_t_fmt,
+    i18n_t_plural, init_mobile_core, mobile_core_version, normalize_cert_fingerprint,
+    parse_annex_b_access_unit, parse_companion_pairing_uri, parse_host_pairing_uri,
+    parse_versyx_uri, probe_hosts_reachability, send_wake_on_lan, validate_key_deck_entry,
+    viewport_point_to_desktop,
 };
 
 struct TempDirGuard(std::path::PathBuf);
@@ -1377,4 +1386,589 @@ async fn mobile_companion_client_e2e_and_vault_lock_423() {
 
     client.stop_events_stream();
     server.shutdown(CompanionDisconnectReason::BridgeDisabled);
+}
+
+// ============================================================================
+// Milestone 26 Phase 1 Foundation Tests (.vxdbackup, Annex-B, Viewport,
+// Key Deck, Unicode Input & Bounded Reachability Probing)
+// ============================================================================
+
+#[test]
+fn mobile_backup_archive_desktop_mobile_roundtrip_and_redaction() {
+    let dir = unique_temp_dir("m26-backup-roundtrip");
+    let src_store = ConfigStore::new_at(dir.0.join("src"));
+    let dst_store = ConfigStore::new_at(dir.0.join("dst"));
+
+    let demo_token = "VXD-DEMO-SECRET-9999";
+    let demo_pem = "-----BEGIN OPENSSH PRIVATE KEY-----\nDEMO-MOBILE-KEY-PAYLOAD\n-----END OPENSSH PRIVATE KEY-----";
+    let demo_key_pass = "ssh-key-passphrase-demo";
+
+    src_store.upsert_host(UpsertHostInput {
+        id: Some("studio-pc".into()),
+        name: "Studio PC".into(),
+        description: Some("Primary Windows host".into()),
+        protocol: Some(HostProtocol::Native),
+        hostname: "198.51.100.42".into(),
+        port: Some(4685),
+        password: Some(demo_token.into()),
+        pinned_cert_sha256: Some("cd".repeat(32)),
+        mac_address: Some("AA:BB:CC:DD:EE:01".into()),
+        tags: Some(vec!["studio".into(), "gpu".into()]),
+        ssh_tunnel: Some(SshTunnelConfig {
+            enabled: true,
+            jump_host: "203.0.113.10".into(),
+            jump_port: 2222,
+            username: "bastion-user".into(),
+            auth_method: SshAuthMethod::PrivateKey,
+            private_key_path: None,
+            private_key_pem: Some(demo_pem.into()),
+            key_passphrase: Some(demo_key_pass.into()),
+            password: None,
+            pinned_host_key_sha256: Some("SHA256:DemoBastionFingerprint".into()),
+            use_known_hosts: false,
+        }),
+        ..Default::default()
+    });
+    src_store
+        .set_global_key_deck(vec![KeyDeckEntry {
+            id: "studio-term".into(),
+            label: "Terminal".into(),
+            keys: vec!["Win".into(), "x".into()],
+            description: Some("Quick Power User menu".into()),
+        }])
+        .expect("set global key deck");
+    src_store.set_language(versyxdesk_core::i18n::LanguagePreference::Locale(
+        versyxdesk_core::i18n::Locale::Ja,
+    ));
+
+    // 1. Desktop -> Mobile full import
+    let passphrase = "MobileDesktopSync!2026";
+    let desktop_bytes = export_backup_bytes(
+        &src_store,
+        &BackupExportOptions {
+            include_host_secrets: true,
+            include_ai_providers: false,
+            include_playbooks: true,
+            include_preferences: true,
+        },
+        passphrase,
+    )
+    .expect("desktop export");
+
+    let imported = decrypt_backup_archive(desktop_bytes.clone(), passphrase.into())
+        .expect("mobile decrypt_backup_archive");
+    assert!(imported.hosts_count >= 1);
+    assert_eq!(imported.hosts_with_secrets, 1);
+    assert!(imported.includes_host_secrets);
+    assert_eq!(imported.skipped_sandbox_hosts, 0);
+    assert_eq!(imported.ui_language.as_deref(), Some("ja"));
+    assert_eq!(imported.key_deck.len(), 1);
+    assert_eq!(imported.key_deck[0].id, "studio-term");
+
+    let studio = imported
+        .hosts
+        .iter()
+        .find(|h| h.id == "studio-pc")
+        .expect("studio-pc present in desktop backup");
+    assert_eq!(studio.password.as_deref(), Some(demo_token));
+    let ssh = studio.ssh_tunnel.as_ref().expect("ssh tunnel imported");
+    assert_eq!(ssh.private_key_pem.as_deref(), Some(demo_pem));
+    assert_eq!(ssh.key_passphrase.as_deref(), Some(demo_key_pass));
+    assert_eq!(studio.tags, vec!["studio", "gpu"]);
+
+    // Verify redacted Debug across MobileBackupImport, MobileBackupHostEntry & MobileBackupExportRequest
+    let debug_import = format!("{imported:?}");
+    let debug_host = format!("{studio:?}");
+    for secret in [demo_token, demo_pem, demo_key_pass] {
+        assert!(!debug_import.contains(secret), "MobileBackupImport Debug leaked secret!");
+        assert!(!debug_host.contains(secret), "MobileBackupHostEntry Debug leaked secret!");
+    }
+
+    // Wrong passphrase & tampered AAD envelope both fail cleanly
+    let bad_pass = decrypt_backup_archive(desktop_bytes.clone(), "WrongPassphrase!2026".into())
+        .unwrap_err();
+    assert!(matches!(bad_pass, MobileError::Backup { .. }));
+
+    let mut tampered_env: serde_json::Value = serde_json::from_slice(&desktop_bytes).unwrap();
+    tampered_env["appVersion"] = serde_json::Value::String("9.9.9".into());
+    let tampered_err = decrypt_backup_archive(
+        serde_json::to_vec(&tampered_env).unwrap(),
+        passphrase.into(),
+    )
+    .unwrap_err();
+    assert!(matches!(tampered_err, MobileError::Backup { .. }));
+
+    // 2. Mobile -> Desktop roundtrip (both with secrets and sanitized template without secrets)
+    let export_req = MobileBackupExportRequest {
+        include_host_secrets: true,
+        hosts: vec![studio.clone()],
+        key_deck: imported.key_deck.clone(),
+        ui_language: Some("de".into()),
+    };
+    let debug_req = format!("{export_req:?}");
+    for secret in [demo_token, demo_pem, demo_key_pass] {
+        assert!(
+            !debug_req.contains(secret),
+            "MobileBackupExportRequest Debug leaked secret!"
+        );
+    }
+
+    let mobile_bytes = create_encrypted_backup_archive(export_req, passphrase.into())
+        .expect("mobile export with secrets");
+    let desktop_dec = decrypt_and_preview_backup(&dst_store, &mobile_bytes, passphrase)
+        .expect("desktop decrypts mobile archive");
+    assert_eq!(desktop_dec.summary.hosts_count, 1);
+    assert_eq!(desktop_dec.summary.hosts_with_secrets, 1);
+    assert_eq!(
+        desktop_dec.payload.hosts[0].password.as_deref(),
+        Some(demo_token)
+    );
+    assert_eq!(
+        desktop_dec
+            .payload
+            .hosts[0]
+            .ssh_tunnel
+            .as_ref()
+            .unwrap()
+            .private_key_pem
+            .as_deref(),
+        Some(demo_pem)
+    );
+    assert_eq!(
+        desktop_dec.payload.ui.as_ref().unwrap().language,
+        versyxdesk_core::i18n::LanguagePreference::Locale(versyxdesk_core::i18n::Locale::De)
+    );
+    let applied = dst_store
+        .apply_backup(desktop_dec.payload, BackupImportMode::Merge)
+        .expect("desktop apply mobile backup");
+    assert_eq!(applied.hosts_imported, 1);
+
+    // Sanitized mobile export (include_host_secrets = false) strips all credentials
+    let tpl_bytes = create_encrypted_backup_archive(
+        MobileBackupExportRequest {
+            include_host_secrets: false,
+            hosts: vec![studio.clone()],
+            key_deck: vec![],
+            ui_language: None,
+        },
+        passphrase.into(),
+    )
+    .expect("mobile sanitized export");
+    let tpl_dec = decrypt_backup_archive(tpl_bytes, passphrase.into()).expect("decrypt template");
+    assert_eq!(tpl_dec.hosts_with_secrets, 0);
+    assert!(tpl_dec.hosts[0].password.is_none());
+    let tpl_ssh = tpl_dec.hosts[0].ssh_tunnel.as_ref().unwrap();
+    assert!(tpl_ssh.private_key_pem.is_none());
+    assert!(tpl_ssh.key_passphrase.is_none());
+    assert!(tpl_ssh.password.is_none());
+
+    // 3. Oversized SSH PEM (> 1 MiB) rejected upfront with InvalidArgument
+    let mut bad_host = studio.clone();
+    bad_host.ssh_tunnel.as_mut().unwrap().private_key_pem =
+        Some("A".repeat(versyxdesk_core::desktop::ssh_tunnel::MAX_SSH_PRIVATE_KEY_BYTES as usize + 1));
+    let oversized_err = create_encrypted_backup_archive(
+        MobileBackupExportRequest {
+            include_host_secrets: true,
+            hosts: vec![bad_host],
+            key_deck: vec![],
+            ui_language: None,
+        },
+        passphrase.into(),
+    )
+    .unwrap_err();
+    assert!(matches!(oversized_err, MobileError::InvalidArgument { .. }));
+
+    // 4. Reserved `sandbox-win11` host ID is rejected cleanly during mobile export
+    let mut reserved_host = studio.clone();
+    reserved_host.id = "sandbox-win11".into();
+    let reserved_err = create_encrypted_backup_archive(
+        MobileBackupExportRequest {
+            include_host_secrets: false,
+            hosts: vec![reserved_host],
+            key_deck: vec![],
+            ui_language: None,
+        },
+        passphrase.into(),
+    )
+    .unwrap_err();
+    assert!(matches!(reserved_err, MobileError::InvalidArgument { .. }));
+}
+
+#[test]
+fn annex_b_parser_h264_and_hevc_avcc_csd_and_malformed_safety() {
+    // 1. H.264 IDR with mixed 4-byte & 3-byte start codes, AUD, SPS, PPS, SEI, extra 0x00 stuffing
+    let mut h264_idr = Vec::new();
+    h264_idr.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x09, 0x10]); // AUD (type 9)
+    h264_idr.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x28]); // SPS (type 7)
+    h264_idr.extend_from_slice(&[0x00, 0x00, 0x01, 0x68, 0xEE, 0x3C, 0x80]); // PPS (type 8, 3-byte SC)
+    h264_idr.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x01, 0x06, 0x05, 0x01]); // Extra 0x00 + SEI (type 6)
+    h264_idr.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21]); // IDR (type 5)
+
+    let parsed = parse_annex_b_access_unit(MobileActiveVideoCodec::H264, h264_idr)
+        .expect("parse H.264 IDR");
+    assert_eq!(parsed.codec, MobileActiveVideoCodec::H264);
+    assert!(parsed.vps.is_empty());
+    assert_eq!(parsed.sps, vec![vec![0x67, 0x64, 0x00, 0x28]]);
+    assert_eq!(parsed.pps, vec![vec![0x68, 0xEE, 0x3C, 0x80]]);
+    assert_eq!(
+        parsed.csd0,
+        vec![0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x28]
+    );
+    assert_eq!(
+        parsed.csd1,
+        vec![0x00, 0x00, 0x00, 0x01, 0x68, 0xEE, 0x3C, 0x80]
+    );
+    assert!(parsed.is_idr);
+    assert!(parsed.has_parameter_sets);
+    assert_eq!(parsed.vcl_nal_count, 1);
+    assert_eq!(parsed.total_nal_count, 5);
+    // AVCC sample data must contain 4-byte BE length-prefixed SEI + IDR (no AUD/SPS/PPS)
+    assert_eq!(
+        parsed.avcc_sample_data,
+        vec![
+            0x00, 0x00, 0x00, 0x03, 0x06, 0x05, 0x01, // SEI (3 bytes)
+            0x00, 0x00, 0x00, 0x04, 0x65, 0x88, 0x84, 0x21, // IDR (4 bytes)
+        ]
+    );
+
+    // 2. H.264 non-IDR P-frame
+    let h264_p = vec![0x00, 0x00, 0x01, 0x41, 0x9A, 0x22, 0x00];
+    let p_parsed =
+        parse_annex_b_access_unit(MobileActiveVideoCodec::H264, h264_p).expect("parse H.264 P");
+    assert!(!p_parsed.is_idr);
+    assert!(!p_parsed.has_parameter_sets);
+    assert!(p_parsed.csd0.is_empty());
+    assert!(p_parsed.csd1.is_empty());
+    assert_eq!(p_parsed.vcl_nal_count, 1);
+    // Trailing single 0x00 byte at EOF preserved!
+    assert_eq!(
+        p_parsed.avcc_sample_data,
+        vec![0x00, 0x00, 0x00, 0x04, 0x41, 0x9A, 0x22, 0x00]
+    );
+
+    // 3. HEVC IDR with VPS (32), SPS (33), PPS (34), AUD (35), IDR_W_RADL (19)
+    let mut hevc_idr = Vec::new();
+    hevc_idr.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x46, 0x01, 0x10]); // AUD (35 << 1 = 0x46)
+    hevc_idr.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C, 0x01]); // VPS (32 << 1 = 0x40)
+    hevc_idr.extend_from_slice(&[0x00, 0x00, 0x01, 0x42, 0x01, 0x01, 0x60]); // SPS (33 << 1 = 0x42)
+    hevc_idr.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x44, 0x01, 0xC1, 0x73]); // PPS (34 << 1 = 0x44)
+    hevc_idr.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xAF, 0x99]); // IDR_W_RADL (19 << 1 = 0x26)
+    hevc_idr.extend_from_slice(&[0x00, 0x00, 0x00]); // EOF zero-byte stuffing (>= 3 zeros trimmed)
+
+    let hevc = parse_annex_b_access_unit(MobileActiveVideoCodec::Hevc, hevc_idr)
+        .expect("parse HEVC IDR");
+    assert_eq!(hevc.vps, vec![vec![0x40, 0x01, 0x0C, 0x01]]);
+    assert_eq!(hevc.sps, vec![vec![0x42, 0x01, 0x01, 0x60]]);
+    assert_eq!(hevc.pps, vec![vec![0x44, 0x01, 0xC1, 0x73]]);
+    assert!(hevc.has_parameter_sets);
+    assert!(hevc.is_idr);
+    assert!(hevc.csd1.is_empty());
+    assert_eq!(
+        hevc.csd0,
+        vec![
+            0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C, 0x01,
+            0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x01, 0x60,
+            0x00, 0x00, 0x00, 0x01, 0x44, 0x01, 0xC1, 0x73,
+        ]
+    );
+    assert_eq!(
+        hevc.avcc_sample_data,
+        vec![0x00, 0x00, 0x00, 0x04, 0x26, 0x01, 0xAF, 0x99]
+    );
+
+    // 4. Edge & malformed inputs: Tiles rejected, truncated 1-byte HEVC & forbidden_zero_bit skipped
+    assert!(matches!(
+        parse_annex_b_access_unit(MobileActiveVideoCodec::Tiles, vec![0, 0, 1, 0x65]),
+        Err(MobileError::InvalidArgument { .. })
+    ));
+    let empty = parse_annex_b_access_unit(MobileActiveVideoCodec::H264, vec![]).unwrap();
+    assert_eq!(empty.total_nal_count, 0);
+    assert!(!empty.is_idr);
+
+    let malformed_hevc = vec![
+        0x00, 0x00, 0x01, 0x26, // truncated 1-byte HEVC NAL (must not panic)
+        0x00, 0x00, 0x01, 0xA6, 0x01, 0xFF, // forbidden_zero_bit = 1 (must be skipped)
+    ];
+    let safe = parse_annex_b_access_unit(MobileActiveVideoCodec::Hevc, malformed_hevc).unwrap();
+    assert_eq!(safe.vcl_nal_count, 0);
+    assert!(safe.avcc_sample_data.is_empty());
+
+    // Oversized frame (> 16 MiB) and > 4096 NALs rejected
+    let too_many_nals: Vec<u8> = std::iter::repeat_n([0x00u8, 0x00, 0x01, 0x41], 4097)
+        .flatten()
+        .collect();
+    assert!(matches!(
+        parse_annex_b_access_unit(MobileActiveVideoCodec::H264, too_many_nals),
+        Err(MobileError::InvalidArgument { .. })
+    ));
+}
+
+#[test]
+fn viewport_layout_pinch_zoom_and_keyboard_safe_pan() {
+    // 1. Fit mode on 800x400 landscape viewport for 1920x1080 desktop
+    let fit = compute_viewport_layout(
+        800.0,
+        400.0,
+        1920,
+        1080,
+        MobileViewportScaleMode::Fit,
+        1.0,
+        999.0,
+        -999.0,
+        0.0,
+    );
+    assert!((fit.base_scale - (400.0 / 1080.0)).abs() < 1e-4);
+    assert!((fit.rendered_h - 400.0).abs() < 1e-3);
+    assert!((fit.pan_x).abs() < 1e-4);
+    assert!((fit.pan_y).abs() < 1e-4);
+
+    // Coordinate projection: inside desktop bounds vs pillarbox outside bounds
+    let center = viewport_point_to_desktop(400.0, 200.0, fit);
+    assert!(center.in_bounds);
+    assert!((center.x - 960).abs() <= 1);
+    assert!((center.y - 540).abs() <= 1);
+    let left_margin = viewport_point_to_desktop(5.0, 200.0, fit);
+    assert!(!left_margin.in_bounds);
+    assert_eq!(left_margin.x, 0);
+
+    // 2. Fill and OneToOne modes + NaN/zero safety
+    let fill = compute_viewport_layout(
+        800.0,
+        400.0,
+        1920,
+        1080,
+        MobileViewportScaleMode::Fill,
+        f32::NAN,
+        0.0,
+        0.0,
+        0.0,
+    );
+    assert!((fill.base_scale - (800.0 / 1920.0)).abs() < 1e-4);
+    assert_eq!(fill.zoom, 1.0);
+    let one_to_one = compute_viewport_layout(
+        800.0,
+        400.0,
+        1920,
+        1080,
+        MobileViewportScaleMode::OneToOne,
+        0.5,
+        0.0,
+        0.0,
+        0.0,
+    );
+    assert_eq!(one_to_one.base_scale, 1.0);
+    assert_eq!(one_to_one.zoom, 0.5);
+
+    // 3. Pinch-zoom focal anchor preservation (zooming 1.0 -> 2.5 at off-center point)
+    let focus_x = 520.0;
+    let focus_y = 260.0;
+    let before = viewport_point_to_desktop(focus_x, focus_y, fit);
+    let zoomed = apply_pinch_zoom(fit, 2.5, focus_x, focus_y);
+    let zoomed_via_wrapper = compute_pinch_zoom_pan(
+        800.0,
+        400.0,
+        1920,
+        1080,
+        MobileViewportScaleMode::Fit,
+        1.0,
+        0.0,
+        0.0,
+        2.5,
+        focus_x,
+        focus_y,
+        0.0,
+    );
+    assert_eq!(zoomed, zoomed_via_wrapper);
+    assert_eq!(zoomed.zoom, 2.5);
+    let after_layout = compute_viewport_layout(
+        800.0,
+        400.0,
+        1920,
+        1080,
+        MobileViewportScaleMode::Fit,
+        zoomed.zoom,
+        zoomed.pan_x,
+        zoomed.pan_y,
+        0.0,
+    );
+    let after = viewport_point_to_desktop(focus_x, focus_y, after_layout);
+    assert!((before.x - after.x).abs() <= 2);
+    assert!((before.y - after.y).abs() <= 2);
+
+    // 4. Keyboard-safe panning on portrait phone (400x800, 1920x1080 Fit, keyboard 320 + toolbar 48)
+    let portrait = compute_viewport_layout(
+        400.0,
+        800.0,
+        1920,
+        1080,
+        MobileViewportScaleMode::Fit,
+        1.5,
+        0.0,
+        0.0,
+        0.0,
+    );
+    let kb_h = 320.0;
+    let bar_h = 48.0;
+    let occlusion = kb_h + bar_h;
+    // Cursor near bottom (y = 920) is occluded by soft keyboard -> must shift upward cleanly
+    let safe_tf = compute_keyboard_safe_pan(400.0, 800.0, kb_h, bar_h, 960, 920, portrait);
+    assert!(safe_tf.pan_y < portrait.pan_y);
+    let panned_layout = compute_viewport_layout(
+        400.0,
+        800.0,
+        1920,
+        1080,
+        MobileViewportScaleMode::Fit,
+        safe_tf.zoom,
+        safe_tf.pan_x,
+        safe_tf.pan_y,
+        occlusion,
+    );
+    // Fixed-point invariant: re-feeding into compute_viewport_layout with same occlusion keeps exact pan_y
+    assert!((panned_layout.pan_y - safe_tf.pan_y).abs() < 1e-4);
+    let cursor_view_y = panned_layout.offset_y + 920.0 * panned_layout.effective_scale;
+    assert!(
+        cursor_view_y <= (800.0 - occlusion - 24.0) + 0.5,
+        "cursor_view_y={cursor_view_y} did not clear keyboard + 24pt margin"
+    );
+
+    // Cursor already near top of viewport (y = 50) must not unnecessarily pan upward
+    let top_tf = compute_keyboard_safe_pan(400.0, 800.0, kb_h, bar_h, 960, 50, portrait);
+    assert!((top_tf.pan_y - portrait.pan_y).abs() < 1e-4);
+}
+
+#[test]
+fn mobile_key_deck_defaults_validation_and_unicode_keysyms() {
+    let deck = default_mobile_key_deck();
+    assert!(deck.len() >= 10 && deck.len() <= 32);
+    assert!(deck.iter().any(|b| b.id == "mobile-copy" && b.keys == vec!["ctrl", "c"]));
+    assert!(deck.iter().any(|b| b.id == "mobile-paste" && b.keys == vec!["ctrl", "v"]));
+    assert!(
+        deck.iter()
+            .any(|b| b.keys.iter().any(|k| k.eq_ignore_ascii_case("delete")))
+    );
+    for btn in &deck {
+        assert!(!btn.label.is_empty());
+        assert!(!btn.keys.is_empty());
+        for k in &btn.keys {
+            assert!(resolve_keysym(k).is_some(), "unresolvable key token {k}");
+        }
+    }
+
+    // Valid custom shortcut normalizes & generates slug ID when empty
+    let ok = validate_key_deck_entry(MobileShortcutButton {
+        id: "   ".into(),
+        label: "  Task View  ".into(),
+        keys: vec![" Win ".into(), "Tab".into()],
+        description: Some(" Open Windows Task View ".into()),
+    })
+    .expect("valid shortcut");
+    assert_eq!(ok.id, "custom-task-view");
+    assert_eq!(ok.label, "Task View");
+    assert_eq!(ok.keys, vec!["win", "tab"]);
+
+    // Reject invalid label, unknown key token, or > 6 keys
+    assert!(validate_key_deck_entry(MobileShortcutButton {
+        id: "x".into(),
+        label: "   ".into(),
+        keys: vec!["Ctrl".into(), "c".into()],
+        description: None,
+    })
+    .is_err());
+    assert!(validate_key_deck_entry(MobileShortcutButton {
+        id: "x".into(),
+        label: "Bad".into(),
+        keys: vec!["Ctrl".into(), "NonExistentKey99".into()],
+        description: None,
+    })
+    .is_err());
+    assert!(validate_key_deck_entry(MobileShortcutButton {
+        id: "x".into(),
+        label: "TooMany".into(),
+        keys: vec!["Ctrl", "Alt", "Shift", "Win", "a", "b", "c"]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+        description: None,
+    })
+    .is_err());
+
+    // Unicode European, Cyrillic & CJK IME text conversion produces exact X11 keysyms
+    let steps = text_to_key_events("éß€Ж日本語한", NewlineMode::Enter);
+    let pressed: Vec<u32> = steps
+        .iter()
+        .filter(|s| s.pressed == 1)
+        .map(|s| s.keysym)
+        .collect();
+    assert_eq!(
+        pressed,
+        vec![
+            0x00E9,                  // é (Latin-1)
+            0x00DF,                  // ß (Latin-1)
+            0x0100_0000 | ('€' as u32),
+            0x0100_0000 | ('Ж' as u32),
+            0x0100_0000 | ('日' as u32),
+            0x0100_0000 | ('本' as u32),
+            0x0100_0000 | ('語' as u32),
+            0x0100_0000 | ('한' as u32),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn mobile_probe_hosts_reachability_loopback() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let live_port = listener.local_addr().unwrap().port();
+    let accept_task = tokio::spawn(async move {
+        while let Ok((_sock, _)) = listener.accept().await {}
+    });
+
+    // Bind & immediately drop an ephemeral listener to obtain a closed loopback port
+    let closed_port = {
+        let tmp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        tmp.local_addr().unwrap().port()
+    };
+
+    let results = probe_hosts_reachability(
+        vec![
+            MobileReachabilityTarget {
+                host_id: "live-direct".into(),
+                hostname: "127.0.0.1".into(),
+                port: live_port,
+                has_wol_mac: false,
+                ssh_jump_host: None,
+                ssh_jump_port: None,
+            },
+            MobileReachabilityTarget {
+                host_id: "closed-direct".into(),
+                hostname: "127.0.0.1".into(),
+                port: closed_port,
+                has_wol_mac: false,
+                ssh_jump_host: None,
+                ssh_jump_port: None,
+            },
+            MobileReachabilityTarget {
+                host_id: "live-bastion".into(),
+                hostname: "192.0.2.99".into(),
+                port: 4685,
+                has_wol_mac: false,
+                ssh_jump_host: Some("127.0.0.1".into()),
+                ssh_jump_port: Some(live_port),
+            },
+        ],
+        Some(500),
+    )
+    .await;
+
+    accept_task.abort();
+
+    let live = results.iter().find(|r| r.host_id == "live-direct").unwrap();
+    assert_eq!(live.state, MobileHostReachabilityState::Online);
+    assert!(live.latency_ms.is_some());
+
+    let closed = results.iter().find(|r| r.host_id == "closed-direct").unwrap();
+    assert_eq!(closed.state, MobileHostReachabilityState::Offline);
+
+    let bastion = results.iter().find(|r| r.host_id == "live-bastion").unwrap();
+    assert_eq!(bastion.state, MobileHostReachabilityState::Online);
 }

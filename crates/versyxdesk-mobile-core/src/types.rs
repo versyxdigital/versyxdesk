@@ -13,9 +13,11 @@ use versyxdesk_core::desktop::native_proto::{
     VideoCodecConfigPayload, VideoCodecMode, VideoCodecStatusPayload,
 };
 use versyxdesk_core::desktop::ssh_tunnel::{MAX_SSH_PRIVATE_KEY_BYTES, SshHostKeyProbe};
+use versyxdesk_core::store::config::{SANDBOX_HOST_ID, is_valid_host_id};
 use versyxdesk_core::types::{
-    ActiveTransportKind, HostConfig, HostProtocol, MonitorInfo, NativeTransportMode, RdpSecurity,
-    SessionTelemetry, SshAuthMethod, SshTunnelConfig,
+    ActiveTransportKind, HostConfig, HostProtocol, HostReachabilityInfo, HostReachabilityState,
+    KeyDeckEntry, MonitorInfo, NativeTransportMode, RdpSecurity, SessionTelemetry, SshAuthMethod,
+    SshTunnelConfig,
 };
 
 // ============================================================================
@@ -27,6 +29,33 @@ pub enum MobileProtocol {
     Native,
     Rdp,
     Vnc,
+}
+
+impl MobileProtocol {
+    pub fn from_core(p: HostProtocol) -> Option<Self> {
+        match p {
+            HostProtocol::Native => Some(Self::Native),
+            HostProtocol::Rdp => Some(Self::Rdp),
+            HostProtocol::Vnc => Some(Self::Vnc),
+            HostProtocol::Sandbox => None,
+        }
+    }
+
+    pub fn into_core(self) -> HostProtocol {
+        match self {
+            Self::Native => HostProtocol::Native,
+            Self::Rdp => HostProtocol::Rdp,
+            Self::Vnc => HostProtocol::Vnc,
+        }
+    }
+
+    pub fn default_port(self) -> u16 {
+        match self {
+            Self::Native => versyxdesk_core::desktop::native_proto::NATIVE_DEFAULT_PORT,
+            Self::Rdp => 3389,
+            Self::Vnc => 5900,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -42,6 +71,16 @@ impl From<MobileTransportMode> for NativeTransportMode {
             MobileTransportMode::Auto => Self::Auto,
             MobileTransportMode::Quic => Self::Quic,
             MobileTransportMode::Tcp => Self::Tcp,
+        }
+    }
+}
+
+impl From<NativeTransportMode> for MobileTransportMode {
+    fn from(m: NativeTransportMode) -> Self {
+        match m {
+            NativeTransportMode::Auto => Self::Auto,
+            NativeTransportMode::Quic => Self::Quic,
+            NativeTransportMode::Tcp => Self::Tcp,
         }
     }
 }
@@ -82,6 +121,17 @@ impl From<MobileRdpSecurity> for RdpSecurity {
     }
 }
 
+impl From<RdpSecurity> for MobileRdpSecurity {
+    fn from(s: RdpSecurity) -> Self {
+        match s {
+            RdpSecurity::Any | RdpSecurity::Vmconnect => Self::Any,
+            RdpSecurity::Nla => Self::Nla,
+            RdpSecurity::Tls => Self::Tls,
+            RdpSecurity::Rdp => Self::Rdp,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum MobileSshAuthMethod {
     PrivateKey,
@@ -93,6 +143,15 @@ impl From<MobileSshAuthMethod> for SshAuthMethod {
         match m {
             MobileSshAuthMethod::PrivateKey => Self::PrivateKey,
             MobileSshAuthMethod::Password => Self::Password,
+        }
+    }
+}
+
+impl From<SshAuthMethod> for MobileSshAuthMethod {
+    fn from(m: SshAuthMethod) -> Self {
+        match m {
+            SshAuthMethod::PrivateKey => Self::PrivateKey,
+            SshAuthMethod::Password => Self::Password,
         }
     }
 }
@@ -163,6 +222,23 @@ impl TryFrom<MobileSshTunnelConfig> for SshTunnelConfig {
                 .filter(|s| !s.is_empty()),
             use_known_hosts: cfg.use_known_hosts,
         })
+    }
+}
+
+impl From<SshTunnelConfig> for MobileSshTunnelConfig {
+    fn from(cfg: SshTunnelConfig) -> Self {
+        Self {
+            enabled: cfg.enabled,
+            jump_host: cfg.jump_host,
+            jump_port: if cfg.jump_port == 0 { 22 } else { cfg.jump_port },
+            username: cfg.username,
+            auth_method: cfg.auth_method.into(),
+            private_key_pem: cfg.private_key_pem.filter(|s| !s.is_empty()),
+            key_passphrase: cfg.key_passphrase.filter(|s| !s.is_empty()),
+            password: cfg.password.filter(|s| !s.is_empty()),
+            pinned_host_key_sha256: cfg.pinned_host_key_sha256.filter(|s| !s.is_empty()),
+            use_known_hosts: cfg.use_known_hosts,
+        }
     }
 }
 
@@ -1455,5 +1531,335 @@ impl std::fmt::Debug for MobileBackupPreview {
             .field("host_names", &self.host_names)
             .field("hosts_json", &"[REDACTED]")
             .finish()
+    }
+}
+
+// ============================================================================
+// Full .vxdbackup Import/Export Parity, Key Deck & Reachability Probing
+// ============================================================================
+
+/// Custom Key Deck / Mobile Shortcut Bar chord button (1:1 compatible with desktop `KeyDeckEntry`).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobileShortcutButton {
+    pub id: String,
+    pub label: String,
+    pub keys: Vec<String>,
+    pub description: Option<String>,
+}
+
+impl From<KeyDeckEntry> for MobileShortcutButton {
+    fn from(e: KeyDeckEntry) -> Self {
+        Self {
+            id: e.id,
+            label: e.label,
+            keys: e.keys,
+            description: e.description,
+        }
+    }
+}
+
+impl From<MobileShortcutButton> for KeyDeckEntry {
+    fn from(b: MobileShortcutButton) -> Self {
+        Self {
+            id: b.id,
+            label: b.label,
+            keys: b.keys,
+            description: b.description,
+        }
+    }
+}
+
+/// Full portable target host entry imported from or exported into a `.vxdbackup` archive.
+/// Secret fields (`password`, `ssh_tunnel`) are strictly redacted in `Debug`.
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobileBackupHostEntry {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub protocol: MobileProtocol,
+    pub hostname: String,
+    pub port: u16,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub domain: Option<String>,
+    pub rdp_security: MobileRdpSecurity,
+    pub ignore_cert: bool,
+    pub pinned_cert_sha256: Option<String>,
+    pub transport_mode: MobileTransportMode,
+    pub mac_address: Option<String>,
+    pub wol_broadcast: Option<String>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub dpi: Option<u32>,
+    pub enable_audio: bool,
+    pub ssh_tunnel: Option<MobileSshTunnelConfig>,
+    pub tags: Vec<String>,
+    pub created_at: Option<String>,
+    pub updated_at: Option<String>,
+}
+
+impl std::fmt::Debug for MobileBackupHostEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MobileBackupHostEntry")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("description", &self.description)
+            .field("protocol", &self.protocol)
+            .field("hostname", &self.hostname)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("domain", &self.domain)
+            .field("rdp_security", &self.rdp_security)
+            .field("ignore_cert", &self.ignore_cert)
+            .field("pinned_cert_sha256", &self.pinned_cert_sha256)
+            .field("transport_mode", &self.transport_mode)
+            .field("mac_address", &self.mac_address)
+            .field("wol_broadcast", &self.wol_broadcast)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("dpi", &self.dpi)
+            .field("enable_audio", &self.enable_audio)
+            .field("ssh_tunnel", &self.ssh_tunnel)
+            .field("tags", &self.tags)
+            .finish()
+    }
+}
+
+impl MobileBackupHostEntry {
+    pub fn from_core(h: HostConfig) -> Option<Self> {
+        let protocol = MobileProtocol::from_core(h.protocol)?;
+        Some(Self {
+            id: h.id,
+            name: h.name,
+            description: h.description,
+            protocol,
+            hostname: h.hostname,
+            port: h.port,
+            username: h.username,
+            password: h.password,
+            domain: h.domain,
+            rdp_security: h.security.map(Into::into).unwrap_or(MobileRdpSecurity::Any),
+            ignore_cert: h.ignore_cert.unwrap_or(false),
+            pinned_cert_sha256: h.pinned_cert_sha256,
+            transport_mode: h
+                .transport_mode
+                .map(Into::into)
+                .unwrap_or(MobileTransportMode::Auto),
+            mac_address: h.mac_address,
+            wol_broadcast: h.wol_broadcast,
+            width: h.width,
+            height: h.height,
+            dpi: h.dpi,
+            enable_audio: h.enable_audio.unwrap_or(true),
+            ssh_tunnel: h.ssh_tunnel.map(Into::into),
+            tags: h.tags.unwrap_or_default(),
+            created_at: (!h.created_at.is_empty()).then_some(h.created_at),
+            updated_at: (!h.updated_at.is_empty()).then_some(h.updated_at),
+        })
+    }
+
+    pub fn to_core_host_config(&self) -> Result<HostConfig, MobileError> {
+        let id = self.id.trim().to_string();
+        if id == SANDBOX_HOST_ID || !is_valid_host_id(&id) {
+            return Err(MobileError::invalid(format!(
+                "Invalid or reserved host id \"{id}\" (must be 1..=64 ASCII alphanumeric, '-' or '_')."
+            )));
+        }
+        let hostname = self.hostname.trim().to_string();
+        if hostname.is_empty() {
+            return Err(MobileError::invalid(format!(
+                "Host \"{id}\" hostname cannot be empty."
+            )));
+        }
+        let ssh_tunnel = match self.ssh_tunnel.clone() {
+            Some(ssh) => Some(SshTunnelConfig::try_from(ssh)?),
+            None => None,
+        };
+        let protocol = self.protocol.into_core();
+        let port = if self.port == 0 {
+            self.protocol.default_port()
+        } else {
+            self.port
+        };
+        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let name = {
+            let trimmed = self.name.trim();
+            if trimmed.is_empty() {
+                hostname.clone()
+            } else {
+                trimmed.to_string()
+            }
+        };
+        let tags = versyxdesk_core::types::sanitize_host_tags(Some(self.tags.clone()));
+        Ok(HostConfig {
+            id,
+            name,
+            description: self
+                .description
+                .clone()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            protocol,
+            hostname,
+            port,
+            username: self.username.clone().filter(|s| !s.is_empty()),
+            password: self.password.clone().filter(|s| !s.is_empty()),
+            domain: self.domain.clone().filter(|s| !s.is_empty()),
+            security: Some(self.rdp_security.into()),
+            ignore_cert: Some(self.ignore_cert),
+            pinned_cert_sha256: self
+                .pinned_cert_sha256
+                .clone()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            mac_address: self
+                .mac_address
+                .clone()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            wol_broadcast: self
+                .wol_broadcast
+                .clone()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            width: self.width.map(|w| w.clamp(320, 7680)),
+            height: self.height.map(|h| h.clamp(240, 4320)),
+            dpi: self.dpi.map(|d| d.clamp(72, 480)),
+            resize_method: None,
+            monitor_preset: None,
+            enable_wallpaper: Some(true),
+            enable_font_smoothing: Some(true),
+            enable_desktop_composition: Some(true),
+            enable_audio: Some(self.enable_audio),
+            color_depth: Some(24),
+            saved_regions: None,
+            guardrails: None,
+            key_deck: None,
+            ssh_tunnel,
+            transport_mode: if protocol == HostProtocol::Native {
+                Some(self.transport_mode.into())
+            } else {
+                None
+            },
+            rdp_monitor_layout: None,
+            rdp_drive_redirection: None,
+            rdp_shared_dir: None,
+            rdp_drive_read_only: None,
+            tags,
+            created_at: self
+                .created_at
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| now.clone()),
+            updated_at: self
+                .updated_at
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(now),
+        })
+    }
+}
+
+/// Complete decrypted `.vxdbackup` import bundle returned by [`crate::decrypt_backup_archive`].
+/// Strictly redacts decrypted host secrets in `Debug`.
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobileBackupImport {
+    pub created_at: String,
+    pub app_version: String,
+    pub hosts_count: u32,
+    pub hosts_with_secrets: u32,
+    pub playbooks_count: u32,
+    pub includes_host_secrets: bool,
+    pub skipped_sandbox_hosts: u32,
+    pub hosts: Vec<MobileBackupHostEntry>,
+    pub key_deck: Vec<MobileShortcutButton>,
+    pub ui_language: Option<String>,
+}
+
+impl std::fmt::Debug for MobileBackupImport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MobileBackupImport")
+            .field("created_at", &self.created_at)
+            .field("app_version", &self.app_version)
+            .field("hosts_count", &self.hosts_count)
+            .field("hosts_with_secrets", &self.hosts_with_secrets)
+            .field("playbooks_count", &self.playbooks_count)
+            .field("includes_host_secrets", &self.includes_host_secrets)
+            .field("skipped_sandbox_hosts", &self.skipped_sandbox_hosts)
+            .field("hosts", &format!("[{} hosts (secrets redacted)]", self.hosts.len()))
+            .field("key_deck_count", &self.key_deck.len())
+            .field("ui_language", &self.ui_language)
+            .finish()
+    }
+}
+
+/// Portable export payload passed to [`crate::create_encrypted_backup_archive`].
+/// Companion Bridge tokens and AI provider credentials are intentionally excluded by design.
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobileBackupExportRequest {
+    pub include_host_secrets: bool,
+    pub hosts: Vec<MobileBackupHostEntry>,
+    pub key_deck: Vec<MobileShortcutButton>,
+    pub ui_language: Option<String>,
+}
+
+impl std::fmt::Debug for MobileBackupExportRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MobileBackupExportRequest")
+            .field("include_host_secrets", &self.include_host_secrets)
+            .field("hosts", &format!("[{} hosts (secrets redacted)]", self.hosts.len()))
+            .field("key_deck_count", &self.key_deck.len())
+            .field("ui_language", &self.ui_language)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileHostReachabilityState {
+    Unknown,
+    Online,
+    Sleeping,
+    Offline,
+}
+
+impl From<HostReachabilityState> for MobileHostReachabilityState {
+    fn from(s: HostReachabilityState) -> Self {
+        match s {
+            HostReachabilityState::Unknown => Self::Unknown,
+            HostReachabilityState::Online => Self::Online,
+            HostReachabilityState::Sleeping => Self::Sleeping,
+            HostReachabilityState::Offline => Self::Offline,
+        }
+    }
+}
+
+/// Secret-free target descriptor for bounded Mission Control TCP reachability probing.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobileReachabilityTarget {
+    pub host_id: String,
+    pub hostname: String,
+    pub port: u16,
+    pub has_wol_mac: bool,
+    pub ssh_jump_host: Option<String>,
+    pub ssh_jump_port: Option<u16>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobileHostReachability {
+    pub host_id: String,
+    pub state: MobileHostReachabilityState,
+    pub latency_ms: Option<u32>,
+    pub checked_at_ms: i64,
+}
+
+impl From<HostReachabilityInfo> for MobileHostReachability {
+    fn from(info: HostReachabilityInfo) -> Self {
+        Self {
+            host_id: info.host_id,
+            state: info.state.into(),
+            latency_ms: info.latency_ms.map(|ms| ms.min(u32::MAX as u64) as u32),
+            checked_at_ms: info.checked_at_ms,
+        }
     }
 }

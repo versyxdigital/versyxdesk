@@ -157,7 +157,7 @@ impl MobileCompanionClient {
 
     fn to_json<T: serde::Serialize>(&self, value: &T) -> Result<String, MobileError> {
         serde_json::to_string(value).map_err(|e| MobileError::Internal {
-            message: format!("Failed serializing Companion response: {e}"),
+            detail: format!("Failed serializing Companion response: {e}"),
         })
     }
 }

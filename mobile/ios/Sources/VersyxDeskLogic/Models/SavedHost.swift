@@ -1,0 +1,376 @@
+import Foundation
+
+public enum RemoteProtocol: String, Codable, CaseIterable, Hashable, Sendable {
+    case native
+    case rdp
+    case vnc
+
+    public var defaultPort: UInt16 {
+        switch self {
+        case .native: return 4685
+        case .rdp: return 3389
+        case .vnc: return 5900
+        }
+    }
+
+    public var badgeLabel: String {
+        switch self {
+        case .native: return "NATIVE"
+        case .rdp: return "RDP"
+        case .vnc: return "VNC"
+        }
+    }
+
+    public var displayName: String {
+        switch self {
+        case .native: return "Versyx Native v2"
+        case .rdp: return "Direct RDP"
+        case .vnc: return "Direct VNC"
+        }
+    }
+}
+
+public enum NativeTransportPreference: String, Codable, CaseIterable, Hashable, Sendable {
+    case auto
+    case quic
+    case tcp
+
+    public var label: String {
+        switch self {
+        case .auto: return "Auto (QUIC + TCP)"
+        case .quic: return "QUIC (UDP)"
+        case .tcp: return "TCP Only"
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .auto: return "Auto"
+        case .quic: return "QUIC"
+        case .tcp: return "TCP"
+        }
+    }
+}
+
+public enum RdpSecurityMode: String, Codable, CaseIterable, Hashable, Sendable {
+    case any
+    case nla
+    case tls
+    case rdp
+
+    public var label: String {
+        switch self {
+        case .any: return "Auto (Any)"
+        case .nla: return "NLA (CredSSP)"
+        case .tls: return "TLS"
+        case .rdp: return "Standard RDP"
+        }
+    }
+}
+
+public enum SshAuthKind: String, Codable, CaseIterable, Hashable, Sendable {
+    case privateKey
+    case password
+
+    public var label: String {
+        switch self {
+        case .privateKey: return "Private Key (PEM)"
+        case .password: return "Password"
+        }
+    }
+}
+
+/// Non-secret SSH jump-host metadata safe for storage in `catalog.json`.
+/// All private keys, passphrases, and SSH passwords live exclusively in iOS Keychain (`SavedHostSecrets`).
+public struct SshTunnelMetadata: Codable, Hashable, Sendable {
+    public var enabled: Bool
+    public var jumpHost: String
+    public var jumpPort: UInt16
+    public var username: String
+    public var authMethod: SshAuthKind
+    public var pinnedHostKeySha256: String?
+    public var useKnownHosts: Bool
+
+    public init(
+        enabled: Bool = false,
+        jumpHost: String = "",
+        jumpPort: UInt16 = 22,
+        username: String = "",
+        authMethod: SshAuthKind = .privateKey,
+        pinnedHostKeySha256: String? = nil,
+        useKnownHosts: Bool = true
+    ) {
+        self.enabled = enabled
+        self.jumpHost = jumpHost
+        self.jumpPort = jumpPort == 0 ? 22 : jumpPort
+        self.username = username
+        self.authMethod = authMethod
+        self.pinnedHostKeySha256 = pinnedHostKeySha256
+        self.useKnownHosts = useKnownHosts
+    }
+}
+
+/// Non-secret saved target metadata persisted to Application Support JSON.
+/// NEVER stores access tokens, RDP/VNC passwords, or SSH private keys/passwords.
+public struct SavedHostMetadata: Identifiable, Codable, Hashable, Sendable {
+    public var id: String
+    public var name: String
+    public var description: String?
+    public var `protocol`: RemoteProtocol
+    public var hostname: String
+    public var port: UInt16
+    public var username: String?
+    public var domain: String?
+    public var rdpSecurity: RdpSecurityMode
+    public var ignoreCert: Bool
+    public var pinnedCertSha256: String?
+    public var transportMode: NativeTransportPreference
+    public var macAddress: String?
+    public var wolBroadcast: String?
+    public var width: UInt32?
+    public var height: UInt32?
+    public var dpi: UInt32?
+    public var enableAudio: Bool
+    public var enableMobileAbr: Bool
+    public var sshTunnel: SshTunnelMetadata?
+    public var tags: [String]
+    public var createdAt: String
+    public var updatedAt: String
+
+    public init(
+        id: String = UUID().uuidString.lowercased(),
+        name: String,
+        description: String? = nil,
+        protocol: RemoteProtocol = .native,
+        hostname: String,
+        port: UInt16? = nil,
+        username: String? = nil,
+        domain: String? = nil,
+        rdpSecurity: RdpSecurityMode = .any,
+        ignoreCert: Bool = false,
+        pinnedCertSha256: String? = nil,
+        transportMode: NativeTransportPreference = .auto,
+        macAddress: String? = nil,
+        wolBroadcast: String? = nil,
+        width: UInt32? = nil,
+        height: UInt32? = nil,
+        dpi: UInt32? = nil,
+        enableAudio: Bool = true,
+        enableMobileAbr: Bool = true,
+        sshTunnel: SshTunnelMetadata? = nil,
+        tags: [String] = [],
+        createdAt: String = ISO8601DateFormatter().string(from: Date()),
+        updatedAt: String = ISO8601DateFormatter().string(from: Date())
+    ) {
+        self.id = id
+        self.name = name
+        self.description = description
+        self.`protocol` = `protocol`
+        self.hostname = hostname
+        self.port = port ?? `protocol`.defaultPort
+        self.username = username
+        self.domain = domain
+        self.rdpSecurity = rdpSecurity
+        self.ignoreCert = ignoreCert
+        self.pinnedCertSha256 = pinnedCertSha256
+        self.transportMode = transportMode
+        self.macAddress = macAddress
+        self.wolBroadcast = wolBroadcast
+        self.width = width
+        self.height = height
+        self.dpi = dpi
+        self.enableAudio = enableAudio
+        self.enableMobileAbr = enableMobileAbr
+        self.sshTunnel = sshTunnel
+        self.tags = TailscaleClassifier.sanitizeTags(tags)
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+
+    public var isSshTunneled: Bool {
+        sshTunnel?.enabled == true
+    }
+
+    public var isTailscaleTarget: Bool {
+        TailscaleClassifier.isTailscaleAddress(hostname)
+    }
+
+    public var hasValidWolMac: Bool {
+        guard let mac = macAddress else { return false }
+        return TailscaleClassifier.normalizeMacAddress(mac) != nil
+    }
+
+    public var endpointDisplay: String {
+        "\(hostname):\(port)"
+    }
+}
+
+/// Strictly Keychain-resident secrets for a single saved host.
+/// Stored exclusively with `kSecAttrAccessibleWhenUnlockedThisDeviceOnly` and `kSecAttrSynchronizable = false`.
+/// CustomStringConvertible and CustomDebugStringConvertible ALWAYS redact every secret field.
+public struct SavedHostSecrets: Codable, Equatable, Sendable, CustomStringConvertible, CustomDebugStringConvertible {
+    public static let maxSshPrivateKeyBytes = 1_048_576 // 1 MiB, matching versyxdesk-core
+
+    public var passwordOrToken: String?
+    public var sshPassword: String?
+    public var sshPrivateKeyPem: String?
+    public var sshKeyPassphrase: String?
+
+    public init(
+        passwordOrToken: String? = nil,
+        sshPassword: String? = nil,
+        sshPrivateKeyPem: String? = nil,
+        sshKeyPassphrase: String? = nil
+    ) {
+        self.passwordOrToken = passwordOrToken?.isEmpty == true ? nil : passwordOrToken
+        self.sshPassword = sshPassword?.isEmpty == true ? nil : sshPassword
+        self.sshPrivateKeyPem = sshPrivateKeyPem?.isEmpty == true ? nil : sshPrivateKeyPem
+        self.sshKeyPassphrase = sshKeyPassphrase?.isEmpty == true ? nil : sshKeyPassphrase
+    }
+
+    public var isEmpty: Bool {
+        passwordOrToken == nil && sshPassword == nil && sshPrivateKeyPem == nil && sshKeyPassphrase == nil
+    }
+
+    public var hasAnySshSecret: Bool {
+        sshPassword != nil || sshPrivateKeyPem != nil || sshKeyPassphrase != nil
+    }
+
+    public mutating func scrub() {
+        passwordOrToken = nil
+        sshPassword = nil
+        sshPrivateKeyPem = nil
+        sshKeyPassphrase = nil
+    }
+
+    public var description: String {
+        debugDescription
+    }
+
+    public var debugDescription: String {
+        "SavedHostSecrets(passwordOrToken: \(passwordOrToken == nil ? "nil" : "[REDACTED]"), sshPassword: \(sshPassword == nil ? "nil" : "[REDACTED]"), sshPrivateKeyPem: \(sshPrivateKeyPem == nil ? "nil" : "[REDACTED]"), sshKeyPassphrase: \(sshKeyPassphrase == nil ? "nil" : "[REDACTED]"))"
+    }
+}
+
+/// Complete resolved connection spec passed across the FFI bridge to open a session.
+/// Redacts all secrets in string/debug output.
+public struct HostConnectionSpec: Equatable, Sendable, CustomStringConvertible, CustomDebugStringConvertible {
+    public var host: SavedHostMetadata
+    public var secrets: SavedHostSecrets
+    public var clientName: String
+    public var hardwareVideoH264: Bool
+    public var hardwareVideoHevc: Bool
+    public var autoReconnect: Bool
+    public var enableTouchInput: Bool
+    public var enableGamepad: Bool
+
+    public init(
+        host: SavedHostMetadata,
+        secrets: SavedHostSecrets,
+        clientName: String = "VersyxDesk iOS",
+        hardwareVideoH264: Bool = true,
+        hardwareVideoHevc: Bool = true,
+        autoReconnect: Bool = true,
+        enableTouchInput: Bool = true,
+        enableGamepad: Bool = false
+    ) {
+        self.host = host
+        self.secrets = secrets
+        self.clientName = clientName
+        self.hardwareVideoH264 = hardwareVideoH264
+        self.hardwareVideoHevc = hardwareVideoHevc
+        self.autoReconnect = autoReconnect
+        self.enableTouchInput = enableTouchInput
+        self.enableGamepad = enableGamepad
+    }
+
+    public var description: String { debugDescription }
+    public var debugDescription: String {
+        "HostConnectionSpec(host: \(host.name) [\(host.endpointDisplay)], protocol: \(host.`protocol`), secrets: \(secrets.debugDescription))"
+    }
+}
+
+/// Global non-secret catalog persisted on disk alongside Keychain-resident secrets.
+public struct MobileCatalogDocument: Codable, Equatable, Sendable {
+    public var schemaVersion: Int
+    public var hosts: [SavedHostMetadata]
+    public var customKeyDeck: [ShortcutButtonModel]
+    public var uiLanguageBcp47: String?
+    public var groupByTag: Bool
+    public var vaultBiometricLockEnabled: Bool
+    public var vaultIdleTimeoutSeconds: Int
+    public var disconnectOnVaultLock: Bool
+    public var preferredTouchMode: TouchInputMode
+    public var naturalScrolling: Bool
+
+    public init(
+        schemaVersion: Int = 1,
+        hosts: [SavedHostMetadata] = [],
+        customKeyDeck: [ShortcutButtonModel] = [],
+        uiLanguageBcp47: String? = nil,
+        groupByTag: Bool = false,
+        vaultBiometricLockEnabled: Bool = false,
+        vaultIdleTimeoutSeconds: Int = 300,
+        disconnectOnVaultLock: Bool = false,
+        preferredTouchMode: TouchInputMode = .trackpad,
+        naturalScrolling: Bool = true
+    ) {
+        self.schemaVersion = schemaVersion
+        self.hosts = hosts
+        self.customKeyDeck = customKeyDeck
+        self.uiLanguageBcp47 = uiLanguageBcp47
+        self.groupByTag = groupByTag
+        self.vaultBiometricLockEnabled = vaultBiometricLockEnabled
+        self.vaultIdleTimeoutSeconds = vaultIdleTimeoutSeconds
+        self.disconnectOnVaultLock = disconnectOnVaultLock
+        self.preferredTouchMode = preferredTouchMode
+        self.naturalScrolling = naturalScrolling
+    }
+}
+
+/// Shared shortcut button model (mirrors Rust `MobileShortcutButton` / `KeyDeckEntry`).
+public struct ShortcutButtonModel: Identifiable, Codable, Hashable, Sendable {
+    public var id: String
+    public var label: String
+    public var keys: [String]
+    public var detail: String?
+
+    public init(id: String, label: String, keys: [String], detail: String? = nil) {
+        self.id = id
+        self.label = label
+        self.keys = keys
+        self.detail = detail
+    }
+
+    public var comboDisplay: String {
+        keys.map { token in
+            switch token.lowercased() {
+            case "ctrl": return "Ctrl"
+            case "alt": return "Alt"
+            case "shift": return "Shift"
+            case "win": return "Win"
+            case "delete": return "Del"
+            case "escape": return "Esc"
+            case "tab": return "Tab"
+            default: return token.count == 1 ? token.uppercased() : token.capitalized
+            }
+        }.joined(separator: "+")
+    }
+
+    public var isDestructiveCad: Bool {
+        let lower = Set(keys.map { $0.lowercased() })
+        return lower.contains("ctrl") && lower.contains("alt") && (lower.contains("delete") || lower.contains("del"))
+    }
+}
+
+public enum TouchInputMode: String, Codable, CaseIterable, Hashable, Sendable {
+    case trackpad
+    case directTouch
+
+    public var label: String {
+        switch self {
+        case .trackpad: return "Trackpad"
+        case .directTouch: return "Direct Touch"
+        }
+    }
+}

@@ -342,15 +342,15 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 
 ---
 
-## 26. Native iOS & Android Client Foundation, Hardware Media & Ergonomic Input *(Next Up)*
+## 26. Native iOS & Android Client Foundation, Hardware Media & Ergonomic Input *(In Progress)*
 
-- `[ ]` **Native iOS (SwiftUI + Metal) & Android (Jetpack Compose + SurfaceView) App Shells & Biometric Vault**
+- `[~]` **Native iOS (SwiftUI + Metal) & Android (Jetpack Compose + SurfaceView) App Shells & Biometric Vault**
   - **Target layers:** `mobile/ios`, `mobile/android`, `versyxdesk-mobile-core`
   - **Scope:** Build the native monochrome iOS (`SwiftUI`) and Android (`Jetpack Compose`) client apps under `mobile/` following VersyxDesk's dark design system (`#060606` stage, `Geist` / `Geist Mono` typography, restrained functional accents). Implement Mission Control (search, tag groups, reachability dots, 1-click Wake-on-LAN, Add/Edit Target for Versyx Native v2, Direct RDP, Direct VNC, and SSH Jump Host), camera **QR Code Scanner** + `versyxdesk://pair` deep-link handler, native LAN discovery (Bonjour / Android NSD) and Tailscale IP presets, and hardware-backed secret storage (iOS Keychain + Face ID / Touch ID; Android Keystore + `BiometricPrompt`, with encrypted `.vxdbackup` import/export parity).
-- `[ ]` **Zero-Copy Hardware Video Decoding, Low-Latency Audio & Adaptive Viewport**
+- `[~]` **Zero-Copy Hardware Video Decoding, Low-Latency Audio & Adaptive Viewport**
   - **Target layers:** `mobile/ios`, `mobile/android`, `versyxdesk-mobile-core`
   - **Scope:** Pipe incoming 60/120 FPS H.264 & hardware HEVC Annex-B frames from `versyxdesk-mobile-core` directly into **VideoToolbox** (`VTDecompressionSession` → zero-copy `CVPixelBuffer` → Metal) on iOS and **`MediaCodec`** (direct hardware `Surface` decode) on Android, compositing seamlessly with lossless LZ4 RGB444 text-refinement tiles, remote cursor shapes (`0x1C`), and Direct RDP/VNC framebuffers. Pair with low-latency 48 kHz Opus/PCM playback (`AVAudioEngine` / Oboe) with audio-session interruption hygiene, portrait and landscape rotation, pinch-to-zoom/pan, `Fit`/`Fill`/`1:1` scaling, a compact floating edge-docked session menu handle, live `QUIC`/`TCP`/`SSH` + RTT/FPS/bitrate HUD, and exponential-backoff auto-reconnect across Wi-Fi ↔ cellular handoffs.
-- `[ ]` **Touch Modes, Floating Virtual Mouse Overlay & 3-Mode Mobile Keyboard Bar**
+- `[~]` **Touch Modes, Floating Virtual Mouse Overlay & 3-Mode Mobile Keyboard Bar**
   - **Target layers:** `mobile/ios`, `mobile/android`, `versyxdesk-mobile-core`
   - **Scope:** Deliver responsive desktop control on phones and tablets via switchable **Trackpad** (relative cursor with tap, two-finger right-click, drag-lock, and two-finger scroll), **Direct Touch** (absolute pointer + native Windows `PT_TOUCH` multi-touch), and a toggleable **Floating Virtual Mouse Overlay** (repositionable translucent Left-click, Right-click, and Middle-click/drag buttons paired with a right-edge vertical scroll strip). Pair with a unified **3-Mode Keyboard Bar** seamlessly switching between **`Input`** (native iOS/Android soft keyboard with full European/CJK IME and predictive text routed via Unicode key events), **`Shortcuts`** (one-tap PC combos such as `Ctrl+C`/`V`/`Z`, `Alt+Tab`, `Win+D`, `Ctrl+Alt+Del`, plus synced Custom Key Deck chords), and **`PC Keyboard`** (full tactile PC key layout with sticky `Ctrl`/`Alt`/`Shift`/`Win`, `Esc`, `Tab`, `F1–F12`, and arrows) with automatic cursor-safe viewport panning above the keyboard.
 

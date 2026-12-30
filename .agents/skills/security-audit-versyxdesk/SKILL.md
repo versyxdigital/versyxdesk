@@ -1,16 +1,17 @@
 ---
 name: security-audit-versyxdesk
 description: >-
-  Performs a structured security audit across VersyxDesk's three trust
+  Performs a structured security audit across VersyxDesk's four trust
   boundaries (Versyx Native v2 TLS/HMAC wire protocol, local HTTP/WS/MCP
-  control plane & guardrails, and Windows SYSTEM service ACLs, IPC, and secret
-  hygiene). Use before releases or after editing protocol, server, auth, IPC,
-  guardrails, or file-transfer code.
+  control plane & guardrails, Windows SYSTEM service ACLs/IPC/secret hygiene,
+  and native iOS/Android mobile clients + UniFFI SDK). Use before releases or
+  after editing protocol, server, auth, IPC, guardrails, file-transfer, or
+  mobile code.
 ---
 
 # VersyxDesk Security Audit Checklist
 
-Audit all three trust boundaries whenever preparing a release or modifying networking, authentication, IPC, guardrails, config storage, or Windows service code.
+Audit all four trust boundaries whenever preparing a release or modifying networking, authentication, IPC, guardrails, config storage, Windows service, or mobile client code.
 
 ## 1. Boundary 1 — Versyx Native v2 Wire, SSH Tunnels & Host (`native_proto.rs`, `direct_native.rs`, `ssh_tunnel.rs`, `discovery.rs`, `versyxdesk-host/src/{main.rs,gamepad.rs,input.rs,ui.rs}`)
 
@@ -54,7 +55,21 @@ Verify every invariant holds:
 - **Secret masking & atomic writes:** Secrets stay masked in `ConfigStore::get_sanitized_config()` and host public views; config writes stay atomic (temp file + rename) with `restrict_path_to_owner(...)`.
 - **Process hygiene:** Spawned Windows child processes set `creation_flags(0x0800_0000)` (`CREATE_NO_WINDOW`).
 
-## 4. Run Automated Security Tests & Repo Hygiene Scan
+## 4. Boundary 4 — Native Mobile Clients & UniFFI SDK (`mobile/ios/`, `mobile/android/`, `crates/versyxdesk-mobile-core/`)
+
+- **iOS Keychain, Biometrics & Privacy Veil (`mobile/ios/`):**
+  - All saved target secrets (access tokens, RDP/VNC passwords, SSH passwords, SSH `privateKeyPem`, SSH key passphrases) live strictly in iOS Keychain with `kSecAttrAccessibleWhenUnlockedThisDeviceOnly` and `kSecAttrSynchronizable = kCFBooleanFalse` — zero secrets in `catalog.json`, `UserDefaults`, or logs.
+  - `VaultLockOverlayView` and the App Switcher privacy veil mount in the root `ZStack` above active `RemoteSessionView` (never bypassed by `.fullScreenCover`), and locking immediately dismisses & scrubs open `HostEditorSheet`, `VaultAndBackupSheet`, and `QRScannerSheet` state (including passphrases and decrypted backup previews).
+  - Secret-bearing Swift structs redact secrets in `description` / `debugDescription`; `HostEditorSheet` blocks destructive Save when `loadSecrets` fails.
+- **Android Keystore, Biometrics, Manifest & Oboe JNI (`mobile/android/`):**
+  - `AndroidManifest.xml` enforces `android:allowBackup="false"`, `android:fullBackupContent="false"`, `android:dataExtractionRules="@xml/data_extraction_rules"`, and `android:usesCleartextTraffic="false"`; Gradle dependencies stay strictly Apache-2.0 / MIT / BSD (zero Google Play Services / ML Kit).
+  - `AndroidKeystoreCrypto` uses `AndroidKeyStore` AES-256-GCM (StrongBox with TEE fallback), `BiometricVaultManager` starts fail-closed (`VaultLockState.Initializing`), gates `BiometricPrompt` authenticators by API level (`BIOMETRIC_STRONG | DEVICE_CREDENTIAL` on API 30+, `BIOMETRIC_WEAK | DEVICE_CREDENTIAL` on API 26–29), clears decrypted secrets from RAM on lock, and applies `FLAG_SECURE` + `ModalBottomSheetProperties(securePolicy = SecureFlagPolicy.SecureOn)` across Vault & secret sheets.
+  - `cpp/oboe_audio_engine.cpp` keeps `OboeAudioEngine` alive across Oboe error callbacks via `std::enable_shared_from_this` + JNI `std::shared_ptr` handle ownership, validates `numFrames > 0 && audioData != nullptr`, and loads `readIndex_` (acquire) before `writeIndex_` (acquire) in its lock-free SPSC ring buffer.
+- **Shared Mobile FFI Core (`crates/versyxdesk-mobile-core/`):**
+  - Enforce `16 MiB` `.vxdbackup` & Annex-B caps, `4096` NAL unit cap, `1 MiB` SSH PEM cap, `Zeroizing` passphrases, redacted `Debug` on all secret-bearing records, strict exclusion of `companion_bridge` and `sandbox-win11` from `.vxdbackup`, and `detail: String` (never `message`) on `MobileError` variants so UniFFI `0.29.5` Kotlin `MobileException` builds cleanly.
+  - Confirm `mobile/ios/Generated/`, `mobile/ios/Frameworks/*.xcframework/`, `mobile/android/app/src/main/java/uniffi/`, and `mobile/android/app/src/main/jniLibs/` remain gitignored and uncommitted.
+
+## 5. Run Automated Security Tests & Repo Hygiene Scan
 
 ```powershell
 # 1. Run strict lints and full test suite (includes cross-platform core, native v2 MITM, Companion Bridge TLS/HMAC/Vault-lock, VNC bomb, HTTP DNS-rebinding/CSRF, ACL, and MCP guardrail tests)

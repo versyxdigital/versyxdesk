@@ -25,6 +25,12 @@ VersyxDesk is a 4-crate Cargo workspace (Rust 2024 edition; Windows 10/11 MSVC d
 ├── .github/workflows/
 │   ├── ci.yml                         # PR checks: cargo clippy (-D warnings) + cargo test
 │   └── release.yml                    # Main push: release builds, SHA256SUMS, GitHub Release
+├── scripts/
+│   ├── audit-licenses.ps1             # Desktop + mobile SPDX license & THIRD_PARTY_LICENSES.txt audit
+│   └── generate-mobile-bindings.{ps1,sh} # Deterministic UniFFI Swift & Kotlin bindings generator (outputs gitignored)
+├── mobile/
+│   ├── ios/                           # Native iOS 17+ client (SwiftPM `VersyxDeskLogic` + XcodeGen SwiftUI/Metal/VideoToolbox/AVAudioEngine)
+│   └── android/                       # Native Android client (Gradle/NDK 27/Jetpack Compose/MediaCodec SurfaceView/Oboe C++ JNI)
 ├── docs/
 │   ├── ARCHITECTURE.md                # 4-crate architecture, feature split, threading, storage, testing
 │   ├── AGENT-API.md                   # MCP server (25 tools, Prompts & Resources/SSE), REST API, Companion Bridge, AI providers
@@ -59,8 +65,8 @@ VersyxDesk is a 4-crate Cargo workspace (Rust 2024 edition; Windows 10/11 MSVC d
     │   │   └── updater.rs             # GitHub Releases updater, SHA-256 verification, scriptless swap
     │   └── tests/engine_tests.rs      # Unit & integration test suite
     ├── versyxdesk-mobile-core/        # Cross-platform UniFFI Swift & Kotlin FFI bridge (`versyxdesk-core` with `default-features = false`)
-    │   ├── src/                       # lib, error, types, session, audio, terminal, companion, utils, bin/uniffi-bindgen
-    │   └── tests/mobile_core_tests.rs # Mobile SDK loopback, Companion Bridge, terminal, backup & 12-locale tests
+    │   ├── src/                       # lib, error (`detail`), types, session, audio, terminal, companion, video (Annex-B→AVCC/CSD), viewport, utils, bin/uniffi-bindgen
+    │   └── tests/mobile_core_tests.rs # Mobile SDK loopback, Companion Bridge, terminal, backup, Annex-B, viewport, reachability & 12-locale tests
     ├── versyxdesk-host/               # Zero-config Windows streaming agent (versyxdesk-host.exe)
     │   └── src/                       # main, annotations (layered laser/draw overlay), assets, audio (WASAPI loopback), audit (session audit ring),
     │      # capture (DXGI+GDI zero-copy GPU video), curtain (WDA_EXCLUDEFROMCAPTURE + LL input filter), d3d11_video (IMFDXGIDeviceManager + BGRA→NV12),
@@ -186,6 +192,7 @@ These invariants were established from real bugs discovered during live Windows 
 12. **Cross-Platform Core, Secrets, Vault, SSH Tunnels, ACLs & Config Hygiene:**
     - Never commit `.versyxdesk/`, API keys, OAuth tokens, access tokens, VNC/RDP/SSH passwords, or real private IPs/hostnames.
     - Keep `versyxdesk-core` cleanly compilable under `--no-default-features` (gating desktop server/MCP/agent/DVR/updater modules behind `default = ["desktop-engine"]`, target-gating non-Windows `ironrdp-tls` on `rustls-ring` and `reqwest` on `rustls-no-provider`, and keeping Windows DPAPI/WinRT/Media Foundation strictly under `#[cfg(windows)]`) so `versyxdesk-mobile-core` cross-compiles to iOS/Android with zero OpenSSL/CMake.
+    - **UniFFI Mobile FFI Hygiene (`versyxdesk-mobile-core`):** Never name a `#[derive(uniffi::Error)]` variant field `message` — UniFFI `0.29.5` Kotlin bindings emit both `val message` and `override val message` on `kotlin.Exception` subclasses (a hard `kotlinc` redeclaration error); always use `detail: String`. Keep generated UniFFI bindings (`mobile/ios/Generated/`, `mobile/android/app/src/main/java/uniffi/`) and prebuilt mobile libraries (`mobile/ios/Frameworks/*.xcframework/`, `mobile/android/app/src/main/jniLibs/`) gitignored and regenerated deterministically via `scripts/generate-mobile-bindings.{ps1,sh}`.
     - Keep transparent Windows DPAPI (`vxd-dpapi-v1:`) / Passphrase (`vxd-pass-v1:` Argon2id + XChaCha20-Poly1305) at-rest encryption active for all saved secrets in `config.json` and `host.json` (including `companionBridge.devices[].token`), always mask secrets in `ConfigStore::get_sanitized_config()` and host public views, and keep `russh` strictly on `ring` (zero `aws-lc-rs`/OpenSSL/CMake, zero local listening TCP ports, fail-closed host key verification, `MAX_SSH_PRIVATE_KEY_BYTES = 1 MiB` + `Zeroizing` on in-memory `private_key_pem`).
     - Keep `restrict_path_to_owner(...)` on host and client data directories and use atomic temp-file + rename writes for configs.
     - Use RFC-5737 documentation IPs (`192.0.2.x`, `198.51.100.x`, `203.0.113.x`) and placeholder tokens (`VXD-DEMO-...`, `VXDC-DEMO-...`) in tests, docs, and screenshots.

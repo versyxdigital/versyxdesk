@@ -20,7 +20,7 @@ pub struct MobileOpusDecoder {
 impl MobileOpusDecoder {
     #[uniffi::constructor]
     pub fn new() -> Result<Arc<Self>, MobileError> {
-        let decoder = NativeAudioDecoder::new().map_err(|message| MobileError::Codec { message })?;
+        let decoder = NativeAudioDecoder::new().map_err(|detail| MobileError::Codec { detail })?;
         Ok(Arc::new(Self {
             inner: Mutex::new(DecoderInner {
                 decoder,
@@ -35,7 +35,7 @@ impl MobileOpusDecoder {
         let DecoderInner { decoder, pcm_buf } = &mut *guard;
         decoder
             .decode_frame(&opus_payload, pcm_buf)
-            .map_err(|message| MobileError::Codec { message })?;
+            .map_err(|detail| MobileError::Codec { detail })?;
         Ok(pcm_buf.clone())
     }
 
@@ -46,7 +46,7 @@ impl MobileOpusDecoder {
         let DecoderInner { decoder, pcm_buf } = &mut *guard;
         decoder
             .decode_plc(pcm_buf)
-            .map_err(|message| MobileError::Codec { message })?;
+            .map_err(|detail| MobileError::Codec { detail })?;
         Ok(pcm_buf.clone())
     }
 
@@ -56,7 +56,7 @@ impl MobileOpusDecoder {
         guard
             .decoder
             .reset()
-            .map_err(|message| MobileError::Codec { message })
+            .map_err(|detail| MobileError::Codec { detail })
     }
 
     pub fn sample_rate(&self) -> u32 {

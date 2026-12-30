@@ -24,6 +24,8 @@ pub mod session;
 pub mod terminal;
 pub mod types;
 pub mod utils;
+pub mod video;
+pub mod viewport;
 
 pub use audio::MobileOpusDecoder;
 pub use companion::{
@@ -38,6 +40,8 @@ pub use terminal::{
 };
 pub use types::*;
 pub use utils::*;
+pub use video::*;
+pub use viewport::*;
 
 use std::sync::OnceLock;
 

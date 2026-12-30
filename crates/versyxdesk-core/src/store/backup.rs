@@ -141,6 +141,8 @@ pub struct BackupPreviewSummary {
     pub overlapping_host_ids: Vec<String>,
     #[serde(default)]
     pub host_names: Vec<String>,
+    #[serde(default)]
+    pub skipped_sandbox_hosts: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -341,15 +343,115 @@ fn build_backup_payload(cfg: AppConfig, options: &BackupExportOptions) -> Backup
     }
 }
 
-/// Encrypts an unlocked `ConfigStore` snapshot into portable `.vxdbackup` UTF-8 JSON bytes.
-pub fn export_backup_bytes(
-    store: &ConfigStore,
-    options: &BackupExportOptions,
+/// Pure in-memory encryption of a [`BackupPayloadV1`] into portable `.vxdbackup` UTF-8 JSON bytes
+/// using `Argon2id` + `XChaCha20-Poly1305` (192-bit random nonce + AAD header binding) with zero
+/// `ConfigStore` or filesystem I/O. Shared by both desktop `export_backup_bytes` and mobile
+/// `versyxdesk-mobile-core` so archives are 100% byte-compatible across Windows, iOS, and Android.
+pub fn encrypt_backup_payload_stateless(
+    mut payload: BackupPayloadV1,
     passphrase: &str,
 ) -> Result<Vec<u8>, String> {
     validate_new_passphrase(passphrase)?;
-    let cfg = store.snapshot_unlocked_config_for_backup()?;
-    let payload = build_backup_payload(cfg, options);
+
+    let now_iso = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let mut seen_host_ids = HashSet::new();
+    let mut clean_hosts = Vec::with_capacity(payload.hosts.len().min(MAX_BACKUP_HOSTS));
+    for mut h in payload.hosts.drain(..) {
+        if h.id == SANDBOX_HOST_ID
+            || h.protocol == HostProtocol::Sandbox
+            || !is_valid_host_id(&h.id)
+        {
+            continue;
+        }
+        if !seen_host_ids.insert(h.id.clone()) {
+            continue;
+        }
+        h.hostname = sanitize_backup_text(&h.hostname, 255);
+        if h.hostname.is_empty() {
+            continue;
+        }
+        h.name = sanitize_backup_text(&h.name, 96);
+        if h.name.is_empty() {
+            h.name = h.hostname.clone();
+        }
+        h.description = h
+            .description
+            .as_deref()
+            .map(|d| sanitize_backup_text(d, 240))
+            .filter(|d| !d.is_empty());
+        if h.port == 0 {
+            h.port = match h.protocol {
+                HostProtocol::Native => NATIVE_DEFAULT_PORT,
+                HostProtocol::Rdp => 3389,
+                HostProtocol::Vnc => 5900,
+                HostProtocol::Sandbox => 0,
+            };
+        }
+        if h.created_at.trim().is_empty() {
+            h.created_at = now_iso.clone();
+        }
+        if h.updated_at.trim().is_empty() {
+            h.updated_at = now_iso.clone();
+        }
+        if let Some(ref mut regions) = h.saved_regions {
+            regions.truncate(MAX_BACKUP_REGIONS_PER_HOST);
+        }
+        if let Some(kd) = h.key_deck.take() {
+            let clean = sanitize_loaded_key_deck(kd);
+            h.key_deck = (!clean.is_empty()).then_some(clean);
+        }
+        h.tags = crate::types::sanitize_host_tags(h.tags.take());
+        crate::store::config::sanitize_host_transport_and_rdp_fields(&mut h);
+        if let Some(ref mut ssh) = h.ssh_tunnel {
+            ssh.jump_host = sanitize_backup_text(&ssh.jump_host, 255);
+            ssh.username = sanitize_backup_text(&ssh.username, 128);
+            if ssh.jump_port == 0 {
+                ssh.jump_port = 22;
+            }
+            ssh.private_key_path = ssh
+                .private_key_path
+                .as_deref()
+                .map(|p| sanitize_backup_text(p, 512))
+                .filter(|p| !p.is_empty());
+            ssh.pinned_host_key_sha256 = ssh
+                .pinned_host_key_sha256
+                .as_deref()
+                .map(|p| sanitize_backup_text(p, 160))
+                .filter(|p| !p.is_empty());
+        }
+        clean_hosts.push(sanitize_host_for_backup(h, payload.include_host_secrets));
+        if clean_hosts.len() >= MAX_BACKUP_HOSTS {
+            break;
+        }
+    }
+    payload.hosts = clean_hosts;
+
+    if payload.include_ai_providers {
+        payload.providers = payload.providers.take().map(sanitize_providers_for_backup);
+    } else {
+        payload.providers = None;
+    }
+
+    if payload.include_playbooks {
+        payload.playbooks = sanitize_playbooks_for_backup(payload.playbooks);
+    } else {
+        payload.playbooks.clear();
+    }
+
+    if payload.include_preferences {
+        if let Some(ref mut ui) = payload.ui {
+            ui.language = ui.language.sanitized_for_portable_storage();
+        }
+        if let Some(kd) = payload.key_deck.take() {
+            payload.key_deck = Some(sanitize_loaded_key_deck(kd));
+        }
+    } else {
+        payload.agent_defaults = None;
+        payload.ui = None;
+        payload.updates = None;
+        payload.key_deck = None;
+    }
+
     let plaintext = Zeroizing::new(
         serde_json::to_vec(&payload)
             .map_err(|e| format!("Failed serializing backup payload: {e}"))?,
@@ -393,6 +495,18 @@ pub fn export_backup_bytes(
         return Err("Encrypted backup exceeds maximum supported size (16 MiB).".into());
     }
     Ok(out)
+}
+
+/// Encrypts an unlocked `ConfigStore` snapshot into portable `.vxdbackup` UTF-8 JSON bytes.
+pub fn export_backup_bytes(
+    store: &ConfigStore,
+    options: &BackupExportOptions,
+    passphrase: &str,
+) -> Result<Vec<u8>, String> {
+    validate_new_passphrase(passphrase)?;
+    let cfg = store.snapshot_unlocked_config_for_backup()?;
+    let payload = build_backup_payload(cfg, options);
+    encrypt_backup_payload_stateless(payload, passphrase)
 }
 
 /// Safely reads a `.vxdbackup` file from disk, rejecting symlinks, NTFS junctions/reparse points,
@@ -617,12 +731,14 @@ fn decrypt_and_preview_envelope_inner(
     // Sandbox entries, invalid IDs, empty hostnames, or unbounded region lists).
     let now_iso = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let mut seen_host_ids = HashSet::new();
+    let mut skipped_sandbox_hosts = 0usize;
     let mut clean_hosts = Vec::with_capacity(payload.hosts.len().min(MAX_BACKUP_HOSTS));
     for mut h in payload.hosts.drain(..) {
-        if h.id == SANDBOX_HOST_ID
-            || h.protocol == HostProtocol::Sandbox
-            || !is_valid_host_id(&h.id)
-        {
+        if h.id == SANDBOX_HOST_ID || h.protocol == HostProtocol::Sandbox {
+            skipped_sandbox_hosts += 1;
+            continue;
+        }
+        if !is_valid_host_id(&h.id) {
             continue;
         }
         if !seen_host_ids.insert(h.id.clone()) {
@@ -774,6 +890,7 @@ fn decrypt_and_preview_envelope_inner(
         includes_preferences: payload.include_preferences,
         overlapping_host_ids,
         host_names,
+        skipped_sandbox_hosts,
     };
 
     Ok(DecryptedBackup { summary, payload })
@@ -1352,6 +1469,152 @@ mod tests {
                 .private_key_pem
                 .is_none()
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stateless_encrypt_roundtrips_with_desktop_store_and_strips_sandbox_and_sealed() {
+        let dir = std::env::temp_dir().join(format!(
+            "versyxdesk-stateless-backup-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dst = ConfigStore::new_at(dir.clone());
+        let now = chrono::Utc::now().to_rfc3339();
+
+        let valid_host = HostConfig {
+            id: "mobile-workstation".into(),
+            name: "Workstation".into(),
+            description: Some("Office PC".into()),
+            protocol: HostProtocol::Native,
+            hostname: "192.0.2.25".into(),
+            port: 4685,
+            username: None,
+            password: Some("VXD-DEMO-TOKEN-0001".into()),
+            domain: None,
+            security: None,
+            ignore_cert: Some(false),
+            pinned_cert_sha256: Some("ab".repeat(32)),
+            mac_address: Some("AA:BB:CC:DD:EE:FF".into()),
+            wol_broadcast: None,
+            width: Some(1920),
+            height: Some(1080),
+            dpi: Some(96),
+            resize_method: None,
+            monitor_preset: None,
+            enable_wallpaper: Some(true),
+            enable_font_smoothing: Some(true),
+            enable_desktop_composition: Some(true),
+            enable_audio: Some(true),
+            color_depth: Some(24),
+            saved_regions: None,
+            guardrails: None,
+            key_deck: None,
+            ssh_tunnel: None,
+            transport_mode: Some(crate::types::NativeTransportMode::Auto),
+            rdp_monitor_layout: None,
+            rdp_drive_redirection: None,
+            rdp_shared_dir: None,
+            rdp_drive_read_only: None,
+            tags: Some(vec!["work".into()]),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        };
+        let mut sandbox_host = valid_host.clone();
+        sandbox_host.id = SANDBOX_HOST_ID.into();
+        sandbox_host.protocol = HostProtocol::Sandbox;
+
+        let payload = BackupPayloadV1 {
+            include_host_secrets: true,
+            include_ai_providers: false,
+            include_playbooks: false,
+            include_preferences: true,
+            hosts: vec![valid_host, sandbox_host],
+            providers: None,
+            playbooks: Vec::new(),
+            agent_defaults: None,
+            ui: Some(UiPreferences {
+                language: crate::i18n::LanguagePreference::Pseudo,
+                ..UiPreferences::default()
+            }),
+            updates: None,
+            key_deck: Some(vec![KeyDeckEntry {
+                id: "k-copy".into(),
+                label: "Copy".into(),
+                keys: vec!["Ctrl".into(), "c".into()],
+                description: None,
+            }]),
+        };
+
+        let passphrase = "StatelessBackup!2026";
+        let bytes = encrypt_backup_payload_stateless(payload, passphrase)
+            .expect("stateless encrypt succeeds");
+        let dec = decrypt_and_preview_backup(&dst, &bytes, passphrase)
+            .expect("desktop decrypts stateless mobile backup");
+        assert_eq!(dec.summary.hosts_count, 1);
+        assert_eq!(dec.summary.hosts_with_secrets, 1);
+        assert_eq!(dec.payload.hosts[0].id, "mobile-workstation");
+        assert_eq!(
+            dec.payload.hosts[0].password.as_deref(),
+            Some("VXD-DEMO-TOKEN-0001")
+        );
+        // Pseudo-locale must be stripped to System in portable archives
+        assert_eq!(
+            dec.payload.ui.as_ref().unwrap().language,
+            crate::i18n::LanguagePreference::System
+        );
+        assert_eq!(dec.payload.key_deck.as_ref().unwrap().len(), 1);
+        assert_eq!(dec.summary.skipped_sandbox_hosts, 0);
+
+        // Crafted archive containing a Sandbox host accurately increments skipped_sandbox_hosts
+        let mut crafted_sandbox = dec.payload.hosts[0].clone();
+        crafted_sandbox.id = SANDBOX_HOST_ID.into();
+        crafted_sandbox.protocol = HostProtocol::Sandbox;
+        let crafted_payload = BackupPayloadV1 {
+            include_host_secrets: false,
+            include_ai_providers: false,
+            include_playbooks: false,
+            include_preferences: false,
+            hosts: vec![crafted_sandbox],
+            providers: None,
+            playbooks: Vec::new(),
+            agent_defaults: None,
+            ui: None,
+            updates: None,
+            key_deck: None,
+        };
+        let kdf = VaultKdfParams::generate_default();
+        let salt = kdf.validate_and_decode_salt().unwrap();
+        let kek = derive_kek_argon2id(passphrase, &kdf).unwrap();
+        let created_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let app_version = crate::core_version().to_string();
+        let aad = build_backup_aad(BACKUP_VERSION, &kdf, &salt, &created_at, &app_version);
+        let nonce: [u8; 24] = rand::rng().random();
+        let ct = XChaCha20Poly1305::new((&*kek).into())
+            .encrypt(
+                XNonce::from_slice(&nonce),
+                Payload {
+                    msg: &serde_json::to_vec(&crafted_payload).unwrap(),
+                    aad: &aad,
+                },
+            )
+            .unwrap();
+        let env = EncryptedBackupEnvelope {
+            format: BACKUP_FORMAT.into(),
+            version: BACKUP_VERSION,
+            created_at,
+            app_version,
+            kdf,
+            cipher: BACKUP_CIPHER.into(),
+            nonce_b64: STANDARD.encode(nonce),
+            ciphertext_b64: STANDARD.encode(ct),
+        };
+        let sandbox_dec =
+            decrypt_and_preview_backup_stateless(&serde_json::to_vec(&env).unwrap(), passphrase)
+                .expect("stateless decrypt of archive with sandbox entry");
+        assert_eq!(sandbox_dec.summary.hosts_count, 0);
+        assert_eq!(sandbox_dec.summary.skipped_sandbox_hosts, 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

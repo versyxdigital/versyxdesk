@@ -1,0 +1,387 @@
+import Combine
+import Foundation
+
+public struct HostTagGroup: Identifiable, Equatable, Sendable {
+    public var id: String { tag ?? "__untagged__" }
+    public var title: String
+    public var tag: String?
+    public var hosts: [SavedHostMetadata]
+
+    public init(title: String, tag: String?, hosts: [SavedHostMetadata]) {
+        self.title = title
+        self.tag = tag
+        self.hosts = hosts
+    }
+}
+
+public struct ToastMessage: Identifiable, Equatable, Sendable {
+    public enum Tone: Equatable, Sendable {
+        case info
+        case success
+        case warning
+        case error
+    }
+
+    public let id: UUID
+    public let text: String
+    public let tone: Tone
+
+    public init(id: UUID = UUID(), text: String, tone: Tone = .info) {
+        self.id = id
+        self.text = text
+        self.tone = tone
+    }
+}
+
+/// Primary state store for Mission Control: saved targets, search, tag filters/grouping,
+/// reachability dots, Wake-on-LAN, custom Key Deck, pairing drafts, and `.vxdbackup` apply.
+@MainActor
+public final class MissionControlStore: ObservableObject {
+    @Published public private(set) var hosts: [SavedHostMetadata] = []
+    @Published public private(set) var customKeyDeck: [ShortcutButtonModel] = []
+    @Published public var uiLanguageBcp47: String?
+    @Published public var searchQuery: String = ""
+    @Published public var selectedTag: String? = nil
+    @Published public var groupByTag: Bool = false {
+        didSet { persistCatalogQuietly() }
+    }
+    @Published public var preferredTouchMode: TouchInputMode = .trackpad {
+        didSet { persistCatalogQuietly() }
+    }
+    @Published public var naturalScrolling: Bool = true {
+        didSet { persistCatalogQuietly() }
+    }
+    @Published public private(set) var reachabilityByHostId: [String: HostReachabilityModel] = [:]
+    @Published public private(set) var isProbingReachability: Bool = false
+    @Published public var pendingHostPairing: ParsedHostPairing?
+    @Published public var pendingCompanionNotice: ParsedCompanionPairing?
+    @Published public var toast: ToastMessage?
+
+    private let catalogStorage: CatalogStorageProtocol
+    private let coreBridge: VersyxCoreBridgeProtocol
+    public let vault: VaultCoordinator
+    private var suppressPersist = false
+
+    public init(
+        catalogStorage: CatalogStorageProtocol,
+        coreBridge: VersyxCoreBridgeProtocol,
+        vault: VaultCoordinator
+    ) {
+        self.catalogStorage = catalogStorage
+        self.coreBridge = coreBridge
+        self.vault = vault
+        loadFromStorage()
+    }
+
+    public func loadFromStorage() {
+        suppressPersist = true
+        defer { suppressPersist = false }
+
+        if let doc = try? catalogStorage.loadCatalog() {
+            self.hosts = doc.hosts
+            self.customKeyDeck = doc.customKeyDeck
+            self.uiLanguageBcp47 = doc.uiLanguageBcp47
+            self.groupByTag = doc.groupByTag
+            self.preferredTouchMode = doc.preferredTouchMode
+            self.naturalScrolling = doc.naturalScrolling
+            vault.applyCatalogSettings(doc)
+        } else {
+            self.hosts = []
+            self.customKeyDeck = []
+        }
+    }
+
+    public func persistCatalog() throws {
+        let doc = MobileCatalogDocument(
+            schemaVersion: 1,
+            hosts: hosts,
+            customKeyDeck: customKeyDeck,
+            uiLanguageBcp47: uiLanguageBcp47,
+            groupByTag: groupByTag,
+            vaultBiometricLockEnabled: vault.biometricLockEnabled,
+            vaultIdleTimeoutSeconds: vault.idleTimeoutSeconds,
+            disconnectOnVaultLock: vault.disconnectOnLock,
+            preferredTouchMode: preferredTouchMode,
+            naturalScrolling: naturalScrolling
+        )
+        try catalogStorage.saveCatalog(doc)
+    }
+
+    private func persistCatalogQuietly() {
+        guard !suppressPersist else { return }
+        try? persistCatalog()
+    }
+
+    // MARK: - Search, Tags & Grouping
+
+    public var allTagsWithCounts: [(tag: String, count: Int)] {
+        var counts: [String: Int] = [:]
+        var canonicalName: [String: String] = [:]
+        for host in hosts {
+            for tag in host.tags {
+                let key = tag.lowercased()
+                counts[key, default: 0] += 1
+                if canonicalName[key] == nil {
+                    canonicalName[key] = tag
+                }
+            }
+        }
+        return counts
+            .map { (tag: canonicalName[$0.key] ?? $0.key, count: $0.value) }
+            .sorted { $0.tag.localizedCaseInsensitiveCompare($1.tag) == .orderedAscending }
+    }
+
+    public var filteredHosts: [SavedHostMetadata] {
+        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return hosts.filter { host in
+            if let tag = selectedTag {
+                let hasTag = host.tags.contains { $0.caseInsensitiveCompare(tag) == .orderedSame }
+                if !hasTag { return false }
+            }
+            guard !query.isEmpty else { return true }
+            let cleanQuery = query.hasPrefix("#") ? String(query.dropFirst()) : query
+            if host.name.lowercased().contains(cleanQuery) { return true }
+            if let desc = host.description, desc.lowercased().contains(cleanQuery) { return true }
+            if host.hostname.lowercased().contains(cleanQuery) { return true }
+            if String(host.port).contains(cleanQuery) { return true }
+            if host.`protocol`.badgeLabel.lowercased().contains(cleanQuery) { return true }
+            if host.`protocol`.displayName.lowercased().contains(cleanQuery) { return true }
+            if host.tags.contains(where: { $0.lowercased().contains(cleanQuery) }) { return true }
+            return false
+        }
+    }
+
+    /// Groups filtered hosts alphabetically by primary tag, placing Untagged hosts last
+    /// (matching VersyxDesk desktop Mission Control `launcher.rs`).
+    public var groupedHosts: [HostTagGroup] {
+        let list = filteredHosts
+        guard groupByTag else {
+            return list.isEmpty ? [] : [HostTagGroup(title: "Targets", tag: nil, hosts: list)]
+        }
+
+        var buckets: [String: [SavedHostMetadata]] = [:]
+        var displayName: [String: String] = [:]
+        var untagged: [SavedHostMetadata] = []
+
+        for host in list {
+            if let first = host.tags.first {
+                let key = first.lowercased()
+                buckets[key, default: []].append(host)
+                if displayName[key] == nil { displayName[key] = first }
+            } else {
+                untagged.append(host)
+            }
+        }
+
+        var groups = buckets.keys
+            .sorted { (displayName[$0] ?? $0).localizedCaseInsensitiveCompare(displayName[$1] ?? $1) == .orderedAscending }
+            .map { key in
+                HostTagGroup(
+                    title: displayName[key] ?? key,
+                    tag: displayName[key] ?? key,
+                    hosts: buckets[key] ?? []
+                )
+            }
+
+        if !untagged.isEmpty {
+            groups.append(HostTagGroup(title: "Untagged", tag: nil, hosts: untagged))
+        }
+        return groups
+    }
+
+    /// Effective Key Deck surfaced in the Shortcuts tab: synced custom chords merged ahead of defaults.
+    public var effectiveKeyDeck: [ShortcutButtonModel] {
+        let defaults = coreBridge.defaultMobileKeyDeck()
+        guard !customKeyDeck.isEmpty else { return defaults }
+        var seen = Set(customKeyDeck.map { $0.id })
+        var merged = customKeyDeck
+        for item in defaults where seen.insert(item.id).inserted {
+            merged.append(item)
+        }
+        return Array(merged.prefix(32))
+    }
+
+    // MARK: - Target CRUD
+
+    public func upsertHost(_ host: SavedHostMetadata, secrets: SavedHostSecrets?) throws {
+        var sanitized = host
+        sanitized.hostname = sanitized.hostname.trimmingCharacters(in: .whitespacesAndNewlines)
+        sanitized.name = sanitized.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if sanitized.name.isEmpty {
+            sanitized.name = sanitized.hostname
+        }
+        if let fp = sanitized.pinnedCertSha256, !fp.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            sanitized.pinnedCertSha256 = try coreBridge.normalizeCertFingerprint(fp)
+        } else {
+            sanitized.pinnedCertSha256 = nil
+        }
+        if let mac = sanitized.macAddress, !mac.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            sanitized.macAddress = TailscaleClassifier.normalizeMacAddress(mac) ?? mac.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            sanitized.macAddress = nil
+        }
+        sanitized.tags = TailscaleClassifier.sanitizeTags(sanitized.tags)
+        sanitized.updatedAt = ISO8601DateFormatter().string(from: Date())
+
+        if let secrets {
+            try vault.saveSecrets(secrets, forHostId: sanitized.id)
+        }
+
+        if let idx = hosts.firstIndex(where: { $0.id == sanitized.id }) {
+            hosts[idx] = sanitized
+        } else {
+            hosts.append(sanitized)
+        }
+        try persistCatalog()
+    }
+
+    public func deleteHost(id: String) throws {
+        hosts.removeAll { $0.id == id }
+        reachabilityByHostId.removeValue(forKey: id)
+        try? vault.deleteSecrets(forHostId: id)
+        try persistCatalog()
+    }
+
+    public func buildConnectionSpec(for host: SavedHostMetadata) throws -> HostConnectionSpec {
+        let secrets = try vault.loadSecrets(forHostId: host.id)
+        return HostConnectionSpec(
+            host: host,
+            secrets: secrets,
+            clientName: "VersyxDesk iOS",
+            hardwareVideoH264: true,
+            hardwareVideoHevc: true,
+            autoReconnect: true,
+            enableTouchInput: true,
+            enableGamepad: false
+        )
+    }
+
+    // MARK: - Reachability & Wake-on-LAN
+
+    /// On-demand bounded TCP reachability probe using secret-free target descriptors (zero idle polling).
+    public func refreshReachability(timeoutMs: UInt64 = 900) async {
+        guard !hosts.isEmpty else {
+            reachabilityByHostId.removeAll()
+            return
+        }
+        isProbingReachability = true
+        defer { isProbingReachability = false }
+
+        let targets = hosts.prefix(64).map { host in
+            ReachabilityTargetModel(
+                hostId: host.id,
+                hostname: host.hostname,
+                port: host.port,
+                hasWolMac: host.hasValidWolMac,
+                sshJumpHost: host.sshTunnel?.enabled == true ? host.sshTunnel?.jumpHost : nil,
+                sshJumpPort: host.sshTunnel?.enabled == true ? host.sshTunnel?.jumpPort : nil
+            )
+        }
+        let results = await coreBridge.probeHostsReachability(targets: targets, timeoutMs: timeoutMs)
+        var next = reachabilityByHostId
+        for result in results {
+            next[result.hostId] = result
+        }
+        reachabilityByHostId = next
+    }
+
+    public func reachability(for hostId: String) -> HostReachabilityModel? {
+        reachabilityByHostId[hostId]
+    }
+
+    public func wakeHost(_ host: SavedHostMetadata) {
+        guard let mac = host.macAddress, !mac.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            showToast("No Wake-on-LAN MAC address configured for \(host.name).", tone: .warning)
+            return
+        }
+        do {
+            let result = try coreBridge.sendWakeOnLan(macAddress: mac, broadcastOverride: host.wolBroadcast)
+            showToast("Sent Wake-on-LAN packet to \(host.name) (\(result.macAddress)).", tone: .success)
+        } catch {
+            showToast("Wake-on-LAN failed: \(error.localizedDescription)", tone: .error)
+        }
+    }
+
+    // MARK: - Pairing QR & Deep Links (`versyxdesk://pair` / `versyxdesk://companion`)
+
+    @discardableResult
+    public func handleIncomingPairingString(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        do {
+            let parsed = try coreBridge.parseVersyxUri(trimmed)
+            switch parsed {
+            case .host(let hostUri):
+                pendingHostPairing = hostUri
+                if hostUri.isExpired() {
+                    showToast("Warning: pairing link has expired.", tone: .warning)
+                }
+                return true
+            case .companion(let companionUri):
+                pendingCompanionNotice = companionUri
+                showToast("Companion Bridge link recognized (AI Co-Pilot Companion arrives in Milestone 27).", tone: .info)
+                return true
+            }
+        } catch {
+            showToast("Invalid pairing link: \(error.localizedDescription)", tone: .error)
+            return false
+        }
+    }
+
+    // MARK: - .vxdbackup Apply (Merge / Replace)
+
+    public func applyBackupImport(_ bundle: BackupImportBundle, mode: BackupImportModeChoice) throws -> Int {
+        guard !vault.isLocked else { throw VaultError.vaultLocked }
+
+        if mode == .replace {
+            let existingIds = hosts.map(\.id)
+            for id in existingIds {
+                try? vault.deleteSecrets(forHostId: id)
+            }
+            hosts.removeAll()
+            reachabilityByHostId.removeAll()
+        }
+
+        var importedCount = 0
+        for entry in bundle.hosts {
+            if bundle.includesHostSecrets && !entry.secrets.isEmpty {
+                try vault.saveSecrets(entry.secrets, forHostId: entry.metadata.id)
+            }
+            if let idx = hosts.firstIndex(where: { $0.id == entry.metadata.id }) {
+                hosts[idx] = entry.metadata
+            } else {
+                hosts.append(entry.metadata)
+            }
+            importedCount += 1
+        }
+
+        if !bundle.keyDeck.isEmpty {
+            if mode == .replace {
+                customKeyDeck = bundle.keyDeck
+            } else {
+                var byId = Dictionary(uniqueKeysWithValues: customKeyDeck.map { ($0.id, $0) })
+                for item in bundle.keyDeck {
+                    byId[item.id] = item
+                }
+                customKeyDeck = Array(byId.values.prefix(32))
+            }
+        }
+
+        if let lang = bundle.uiLanguage, !lang.isEmpty {
+            uiLanguageBcp47 = lang
+            L10n.shared.setLocale(lang)
+        }
+
+        try persistCatalog()
+        showToast("Imported \(importedCount) target(s) from encrypted backup.", tone: .success)
+        return importedCount
+    }
+
+    public func showToast(_ text: String, tone: ToastMessage.Tone = .info) {
+        toast = ToastMessage(text: text, tone: tone)
+    }
+
+    public func dismissToast() {
+        toast = nil
+    }
+}

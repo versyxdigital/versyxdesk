@@ -141,7 +141,7 @@ impl MobileDesktopSession {
         match self.current_handle() {
             Some(ActiveSessionHandle::Native(h)) => Ok(*h),
             Some(_) => Err(MobileError::UnsupportedByHost {
-                message: "This capability requires a Versyx Native v2 session.".into(),
+                detail: "This capability requires a Versyx Native v2 session.".into(),
             }),
             None => Err(MobileError::disconnected("Session is not currently connected.")),
         }
@@ -408,7 +408,7 @@ impl MobileDesktopSession {
                 Ok(())
             }
             Some(ActiveSessionHandle::Vnc(_)) => Err(MobileError::UnsupportedByHost {
-                message: "Direct VNC does not support clipboard images.".into(),
+                detail: "Direct VNC does not support clipboard images.".into(),
             }),
             None => Err(MobileError::disconnected("Session is not connected.")),
         }
@@ -736,7 +736,7 @@ impl MobileDesktopSession {
             .map_err(MobileError::from_native_err)?;
         if !resp.ok {
             return Err(MobileError::PermissionDenied {
-                message: resp
+                detail: resp
                     .error
                     .unwrap_or_else(|| "Remote host refused file list request.".into()),
             });

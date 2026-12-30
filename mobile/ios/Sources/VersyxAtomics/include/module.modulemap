@@ -1,0 +1,4 @@
+module VersyxAtomics {
+    header "versyx_atomics.h"
+    export *
+}

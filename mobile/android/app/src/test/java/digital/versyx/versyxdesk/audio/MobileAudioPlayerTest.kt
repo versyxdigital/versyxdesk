@@ -12,7 +12,7 @@ class MobileAudioPlayerTest {
     private class FakeAudioOutputSink : AudioOutputSink {
         override val backendName: String = "FakeAudioTrack"
         var started = false
-        var gain: Float = 1f
+        var currentGain: Float = 1f
         var flushCount = 0
         var writtenSamples = 0
         var simulatedQueuedFrames = 0
@@ -33,7 +33,7 @@ class MobileAudioPlayerTest {
         }
 
         override fun setGain(gain: Float) {
-            this.gain = gain
+            this.currentGain = gain
         }
 
         override fun flush() {
@@ -83,15 +83,15 @@ class MobileAudioPlayerTest {
         val player = MobileAudioPlayer(bridge) { sink }
         player.start()
         player.setVolume(0.8f)
-        assertEquals(0.8f, sink.gain, 0.001f)
+        assertEquals(0.8f, sink.currentGain, 0.001f)
 
         // Transient duck lowers gain to 25% of user volume.
         player.onFocusStateChanged(AudioFocusState.DUCKED)
-        assertEquals(0.2f, sink.gain, 0.001f)
+        assertEquals(0.2f, sink.currentGain, 0.001f)
 
         // Focus restored.
         player.onFocusStateChanged(AudioFocusState.GAINED)
-        assertEquals(0.8f, sink.gain, 0.001f)
+        assertEquals(0.8f, sink.currentGain, 0.001f)
 
         // Simulated queued latency > 140 ms triggers jitter trim flush before writing.
         sink.simulatedQueuedFrames = MobileAudioPlayer.MAX_QUEUED_FRAMES_48K + 500
@@ -102,7 +102,7 @@ class MobileAudioPlayerTest {
         // ACTION_AUDIO_BECOMING_NOISY immediately mutes and drops gain to 0.
         player.onBecomingNoisy()
         assertTrue(player.isMuted())
-        assertEquals(0f, sink.gain, 0.001f)
+        assertEquals(0f, sink.currentGain, 0.001f)
 
         // Enqueued packets while muted are dropped cleanly.
         val writtenBeforeMute = sink.writtenSamples

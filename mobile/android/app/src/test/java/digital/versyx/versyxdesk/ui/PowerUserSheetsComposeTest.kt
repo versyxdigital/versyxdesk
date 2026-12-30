@@ -57,7 +57,7 @@ class PowerUserSheetsComposeTest {
             }
         }
 
-        composeRule.onNodeWithTag("power_restart_btn").performClick()
+        composeRule.onNodeWithTag("power_restart_btn").performScrollTo().performClick()
         assertEquals(null, executed)
         composeRule.onNodeWithTag("power_confirm_execute_btn").performClick()
         assertEquals(RemotePowerActionKind.RESTART, executed)

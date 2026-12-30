@@ -7,7 +7,7 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
-import androidx.test.espresso.Espresso
+import androidx.compose.ui.test.performScrollTo
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import digital.versyx.versyxdesk.audio.OboeNativeBridge
@@ -131,7 +131,7 @@ class VersyxDeskInstrumentedTest {
             composeRule.onAllNodesWithText("Add Windows PC").fetchSemanticsNodes().isNotEmpty()
         }
         composeRule.onNodeWithText("Add Windows PC").assertIsDisplayed()
-        Espresso.pressBack()
+        composeRule.onNodeWithText("Cancel").performScrollTo().performClick()
         composeRule.waitUntil(timeoutMillis = 5_000L) {
             composeRule.onAllNodesWithText("Add Windows PC").fetchSemanticsNodes().isEmpty()
         }

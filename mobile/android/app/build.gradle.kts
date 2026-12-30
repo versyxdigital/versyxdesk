@@ -44,6 +44,7 @@ android {
                     "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON",
                 )
                 cppFlags("-std=c++17", "-O2", "-Wall", "-Wextra")
+                abiFilters("arm64-v8a", "x86_64")
             }
         }
     }
@@ -128,6 +129,14 @@ android {
         }
         jniLibs {
             useLegacyPackaging = false
+            excludes += setOf(
+                "**/armeabi/**",
+                "**/armeabi-v7a/**",
+                "**/x86/**",
+                "**/mips/**",
+                "**/mips64/**",
+                "**/riscv64/**",
+            )
         }
     }
 

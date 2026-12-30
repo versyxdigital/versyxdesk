@@ -6,6 +6,7 @@ options:
   xcodeVersion: "15.4"
   minimumXcodeGenVersion: "2.38.0"
   groupSortPosition: top
+  createIntermediateGroups: true
 
 settings:
   base:
@@ -62,9 +63,6 @@ targets:
         excludes:
           - Info.plist
           - "*.entitlements"
-          - PrivacyInfo.xcprivacy
-      - path: ShareExtension/PrivacyInfo.xcprivacy
-        buildPhase: resources
     dependencies:
       - sdk: UniformTypeIdentifiers.framework
     settings:
@@ -88,16 +86,6 @@ targets:
           - Tests/**
           - Info.plist
           - "*.entitlements"
-          - PrivacyInfo.xcprivacy
-          - Resources/Assets.xcassets
-          - Resources/Fonts
-          - Resources/Fonts/**
-      - path: App/PrivacyInfo.xcprivacy
-        buildPhase: resources
-      - path: App/Resources/Assets.xcassets
-        buildPhase: resources
-      - path: App/Resources/Fonts
-        buildPhase: resources
       - path: Generated
         optional: true
         excludes:

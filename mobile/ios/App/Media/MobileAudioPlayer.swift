@@ -55,7 +55,7 @@ final class MobileAudioPlayer: @unchecked Sendable {
     func start() {
         stoppedFlag.value = false
         lifecycleQueue.async { [weak self] in
-            guard let self, !self.isRunning else { return }
+            guard let self, !self.isRunning, !self.stoppedFlag.value else { return }
             self.isRunning = true
             self.pausedByInterruption = false
             if !self.isMuted {
@@ -107,18 +107,21 @@ final class MobileAudioPlayer: @unchecked Sendable {
         mutedFlag.value = muted
         lifecycleQueue.async { [weak self] in
             guard let self else { return }
-            let changed = (self.isMuted != muted)
-            self.isMuted = muted
+            // Coalesce rapid mute -> unmute toggles: read the latest desired atomic state so a
+            // stale mute block never tears down or wipes packets decoded after a newer unmute.
+            let desiredMuted = self.mutedFlag.value
+            let changed = (self.isMuted != desiredMuted)
+            self.isMuted = desiredMuted
             guard changed else { return }
 
-            if muted {
+            if desiredMuted {
                 let hadActiveEngine = (self.audioEngine != nil)
                 self.tearDownEngineOnLifecycleQueue()
                 self.resetDecoderAndRingBufferSync()
                 if hadActiveEngine {
                     self.configureAudioSession(active: false)
                 }
-            } else if self.isRunning {
+            } else if self.isRunning && !self.stoppedFlag.value {
                 self.pausedByInterruption = false
                 self.configureAudioSession(active: true)
                 _ = self.startEngineOnLifecycleQueue()
@@ -272,13 +275,21 @@ final class MobileAudioPlayer: @unchecked Sendable {
         if let obs = configChangeObserver {
             NotificationCenter.default.removeObserver(obs)
         }
+        let engineId = ObjectIdentifier(engine)
         configChangeObserver = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange,
             object: engine,
             queue: nil
         ) { [weak self] _ in
             self?.lifecycleQueue.async { [weak self] in
-                guard let self, self.isRunning, !self.isMuted, !self.pausedByInterruption else { return }
+                guard let self,
+                      let activeEngine = self.audioEngine,
+                      ObjectIdentifier(activeEngine) == engineId,
+                      !activeEngine.isRunning,
+                      self.isRunning,
+                      !self.isMuted,
+                      !self.pausedByInterruption
+                else { return }
                 self.tearDownEngineOnLifecycleQueue()
                 self.resetDecoderAndRingBufferSync()
                 self.configureAudioSession(active: true)

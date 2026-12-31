@@ -77,6 +77,7 @@ final class MobileAudioPlayerTests: XCTestCase {
         player.enqueue(.opus(seq: 1, payload: Data([0xFC, 0x01])))
         // Unmuting after muted-start must resume accepting & decoding packets
         player.setMuted(false)
+        player.flushPendingLifecycleForTesting()
         player.enqueue(.opus(seq: 2, payload: Data([0xFC, 0x02])))
 
         let exp = expectation(description: "Drain unmuted audio packet")

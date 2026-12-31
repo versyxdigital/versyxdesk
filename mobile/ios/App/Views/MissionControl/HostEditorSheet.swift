@@ -119,6 +119,7 @@ struct HostEditorSheet: View {
             }
             .scrollContentBackground(.hidden)
             .background(VersyxTheme.stage)
+            .versyxKeyboardDismissBar(doneTitle: l10n.common(.done, fallback: "Done"))
             .navigationTitle(
                 editingHost == nil
                     ? l10n.tr(.hostsAddWindowsPc, fallback: "Add Windows PC")
@@ -462,51 +463,14 @@ struct HostEditorSheet: View {
                 )
             }
 
-            HStack(spacing: 10) {
-                Text(
-                    selectedProtocol == .native
-                        ? l10n.tr(.editorFieldAccessToken, fallback: "Access token")
-                        : l10n.common(.password, fallback: "Password")
-                )
-                    .foregroundStyle(.primary)
-                    .fixedSize(horizontal: true, vertical: false)
-
-                Group {
-                    if showSecretFields {
-                        TextField(
-                            selectedProtocol == .native ? "VXD-…" : l10n.tr(.commonRequired, fallback: "Required"),
-                            text: $passwordOrToken
-                        )
-                    } else {
-                        SecureField(
-                            selectedProtocol == .native ? "VXD-…" : l10n.tr(.commonRequired, fallback: "Required"),
-                            text: $passwordOrToken
-                        )
-                    }
-                }
-                .multilineTextAlignment(.trailing)
-                .autocorrectionDisabled()
-                .textInputAutocapitalization(.never)
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity)
-
-                Button {
-                    showSecretFields.toggle()
-                } label: {
-                    Image(systemName: showSecretFields ? "eye.slash" : "eye")
-                        .font(.body)
-                        .foregroundStyle(.secondary)
-                        .frame(width: 28, height: 28)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.borderless)
-                .accessibilityLabel(
-                    showSecretFields
-                        ? l10n.tr(.editorHideCredential, fallback: "Hide credential")
-                        : l10n.tr(.editorShowCredential, fallback: "Show credential")
-                )
-            }
-            .frame(minHeight: 34)
+            secretFieldRow(
+                selectedProtocol == .native
+                    ? l10n.tr(.editorFieldAccessToken, fallback: "Access token")
+                    : l10n.common(.password, fallback: "Password"),
+                text: $passwordOrToken,
+                placeholder: l10n.tr(.commonRequired, fallback: "Required"),
+                monospacedWhenShown: selectedProtocol == .native
+            )
         } header: {
             sectionTitle(l10n.tr(.editorSectionCredentials, fallback: "Credentials"))
         }
@@ -684,24 +648,73 @@ struct HostEditorSheet: View {
         text: Binding<String>,
         placeholder: String
     ) -> some View {
-        HStack(spacing: 10) {
-            Text(label)
-                .foregroundStyle(.primary)
-                .fixedSize(horizontal: true, vertical: false)
-            Group {
-                if showSecretFields {
-                    TextField(placeholder, text: text)
-                } else {
-                    SecureField(placeholder, text: text)
+        secretFieldRow(label, text: text, placeholder: placeholder, monospacedWhenShown: false)
+    }
+
+    private func secretFieldRow(
+        _ label: String,
+        text: Binding<String>,
+        placeholder: String,
+        monospacedWhenShown: Bool
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                Text(label)
+                    .foregroundStyle(.primary)
+
+                Spacer()
+
+                Button {
+                    showSecretFields.toggle()
+                } label: {
+                    Image(systemName: showSecretFields ? "eye.slash" : "eye")
+                        .font(.body)
+                        .foregroundStyle(showSecretFields ? Color.accentColor : .secondary)
+                        .frame(width: 44, height: 32, alignment: .trailing)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel(
+                    showSecretFields
+                        ? l10n.tr(.editorHideCredential, fallback: "Hide credential")
+                        : l10n.tr(.editorShowCredential, fallback: "Show credential")
+                )
             }
-            .multilineTextAlignment(.trailing)
-            .autocorrectionDisabled()
-            .textInputAutocapitalization(.never)
-            .foregroundStyle(.secondary)
-            .frame(maxWidth: .infinity)
+
+            if showSecretFields {
+                let singleLineBinding = Binding<String>(
+                    get: { text.wrappedValue },
+                    set: { next in
+                        if next.contains("\n") || next.contains("\r") {
+                            text.wrappedValue = next
+                                .replacingOccurrences(of: "\r", with: "")
+                                .replacingOccurrences(of: "\n", with: "")
+                            Task { @MainActor in versyxDismissKeyboard() }
+                        } else {
+                            text.wrappedValue = next
+                        }
+                    }
+                )
+                TextField(placeholder, text: singleLineBinding, axis: .vertical)
+                    .lineLimit(1...4)
+                    .font(monospacedWhenShown ? VersyxTheme.mono(14) : .body)
+                    .foregroundStyle(.primary)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .submitLabel(.done)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                SecureField(placeholder, text: text)
+                    .font(.body)
+                    .foregroundStyle(.primary)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .submitLabel(.done)
+                    .onSubmit { Task { @MainActor in versyxDismissKeyboard() } }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
         }
-        .frame(minHeight: 34)
+        .padding(.vertical, 2)
     }
 
     // MARK: - Actions
@@ -917,11 +930,26 @@ struct HostEditorSheet: View {
             createdAt: editingHost?.createdAt ?? ISO8601DateFormatter().string(from: Date())
         )
 
+        let cleanedTokenOrPassword: String
+        if selectedProtocol == .native {
+            cleanedTokenOrPassword = passwordOrToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            cleanedTokenOrPassword = passwordOrToken
+                .replacingOccurrences(of: "\r", with: "")
+                .replacingOccurrences(of: "\n", with: "")
+        }
+        let cleanedSshPassword = sshPassword
+            .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+        let cleanedSshPassphrase = sshKeyPassphrase
+            .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+
         let secrets = SavedHostSecrets(
-            passwordOrToken: passwordOrToken,
-            sshPassword: sshEnabled && sshAuthMethod == .password ? sshPassword : nil,
+            passwordOrToken: cleanedTokenOrPassword,
+            sshPassword: sshEnabled && sshAuthMethod == .password ? cleanedSshPassword : nil,
             sshPrivateKeyPem: sshEnabled && sshAuthMethod == .privateKey ? sshPrivateKeyPem : nil,
-            sshKeyPassphrase: sshEnabled && sshAuthMethod == .privateKey ? sshKeyPassphrase : nil
+            sshKeyPassphrase: sshEnabled && sshAuthMethod == .privateKey ? cleanedSshPassphrase : nil
         )
 
         do {
@@ -934,6 +962,7 @@ struct HostEditorSheet: View {
     }
 
     private func scrubSecrets() {
+        showSecretFields = false
         passwordOrToken = ""
         sshPassword = ""
         sshPrivateKeyPem = ""

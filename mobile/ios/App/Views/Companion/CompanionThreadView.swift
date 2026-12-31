@@ -146,6 +146,7 @@ struct CompanionThreadView: View {
                 .background(VersyxTheme.stage)
             }
             .background(VersyxTheme.stage)
+            .versyxKeyboardDismissBar(doneTitle: l10n.common(.done, fallback: "Done"))
             .navigationTitle(threadDetail?.title ?? l10n.tr(.companionThreadDefaultTitle, fallback: "Thread"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

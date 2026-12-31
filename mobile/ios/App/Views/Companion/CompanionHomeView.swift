@@ -922,6 +922,7 @@ struct CompanionHomeView: View {
             }
             .scrollContentBackground(.hidden)
             .background(VersyxTheme.stage)
+            .versyxKeyboardDismissBar(doneTitle: l10n.common(.done, fallback: "Done"))
             .navigationTitle(l10n.tr(.companionPairDesktop, fallback: "Pair Desktop"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

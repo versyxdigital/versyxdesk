@@ -78,6 +78,7 @@ struct SupportChatSheet: View {
                 .background(VersyxTheme.surface)
             }
             .background(VersyxTheme.stage)
+            .versyxKeyboardDismissBar(doneTitle: l10n.common(.done, fallback: "Done"))
             .navigationTitle(l10n.tr(.sessionSupportChat, fallback: "Support Chat"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

@@ -82,6 +82,7 @@ struct KeymapControlInspectorSheet: View {
             }
             .scrollContentBackground(.hidden)
             .background(VersyxTheme.stage)
+            .versyxKeyboardDismissBar(doneTitle: l10n.common(.done, fallback: "Done"))
             .navigationTitle(draft.kind.displayTitle)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

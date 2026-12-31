@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import VersyxDeskLogic
 
 struct VersyxBadge: View {
@@ -118,5 +119,41 @@ struct VersyxSectionHeader: View {
             }
             Spacer()
         }
+    }
+}
+
+@MainActor
+func versyxDismissKeyboard() {
+    UIApplication.shared.sendAction(
+        #selector(UIResponder.resignFirstResponder),
+        to: nil,
+        from: nil,
+        for: nil
+    )
+}
+
+/// Adds interactive scroll-to-dismiss AND a native localized keyboard toolbar ("Done") button
+/// so users can effortlessly dismiss any keyboard (including numeric keypads) on form screens.
+private struct VersyxKeyboardDismissModifier: ViewModifier {
+    let doneTitle: String
+
+    func body(content: Content) -> some View {
+        content
+            .scrollDismissesKeyboard(.interactively)
+            .toolbar {
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button(doneTitle) {
+                        versyxDismissKeyboard()
+                    }
+                    .fontWeight(.semibold)
+                }
+            }
+    }
+}
+
+extension View {
+    func versyxKeyboardDismissBar(doneTitle: String) -> some View {
+        modifier(VersyxKeyboardDismissModifier(doneTitle: doneTitle))
     }
 }

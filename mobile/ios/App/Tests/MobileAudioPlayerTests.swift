@@ -59,7 +59,8 @@ final class MobileAudioPlayerTests: XCTestCase {
         XCTAssertEqual(ring.availableToRead, 5 * AudioRingBuffer.opusFrameSamples)
 
         player.stop()
-        // stop() must synchronously drain/reset ring buffer without racing the render thread.
+        player.flushPendingLifecycleForTesting()
+        // stop() must drain/reset ring buffer cleanly once the render thread is stopped.
         XCTAssertEqual(ring.availableToRead, 0)
     }
 
@@ -88,7 +89,9 @@ final class MobileAudioPlayerTests: XCTestCase {
         XCTAssertEqual(ring.availableToRead, AudioRingBuffer.opusFrameSamples)
 
         player.setMuted(true)
+        player.flushPendingLifecycleForTesting()
         XCTAssertEqual(ring.availableToRead, 0)
         player.stop()
+        player.flushPendingLifecycleForTesting()
     }
 }

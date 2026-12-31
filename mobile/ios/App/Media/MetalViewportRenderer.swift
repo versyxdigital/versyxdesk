@@ -7,6 +7,10 @@ import QuartzCore
 import simd
 import VersyxDeskLogic
 
+private struct UncheckedSendableBox<T>: @unchecked Sendable {
+    let value: T
+}
+
 private struct QuadUniforms {
     var rect: SIMD4<Float>
     var uvRect: SIMD4<Float> = SIMD4<Float>(0, 0, 1, 1)
@@ -948,12 +952,13 @@ final class MetalViewportRenderer: NSObject, MTKViewDelegate, @unchecked Sendabl
         encoder.endEncoding()
 
         // Keep zero-copy CVMetalTexture wrappers & pooled textures alive until GPU execution finishes.
-        let retainedY = yMetalTexRef
-        let retainedUV = uvMetalTexRef
+        let retainedY = UncheckedSendableBox(value: yMetalTexRef)
+        let retainedUV = UncheckedSendableBox(value: uvMetalTexRef)
+        let hadCvTextures = (yMetalTexRef != nil || uvMetalTexRef != nil)
         let sem = inFlightSemaphore
         cmdBuffer.addCompletedHandler { _ in
-            _ = retainedY
-            _ = retainedUV
+            _ = retainedY.value
+            _ = retainedUV.value
             fullRgbaSlot?.releaseFromGpu()
             overlaySlot?.releaseFromGpu()
             sem.signal()
@@ -962,7 +967,7 @@ final class MetalViewportRenderer: NSObject, MTKViewDelegate, @unchecked Sendabl
         cmdBuffer.commit()
 
         // Flush CVMetalTextureCache strictly on @MainActor (CVMetalTextureCache is not thread-safe).
-        if retainedY != nil || retainedUV != nil {
+        if hadCvTextures {
             frameDrawCounter &+= 1
             if frameDrawCounter % 120 == 0, let cache = textureCache {
                 CVMetalTextureCacheFlush(cache, 0)

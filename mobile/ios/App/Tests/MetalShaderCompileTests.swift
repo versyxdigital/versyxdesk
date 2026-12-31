@@ -4,6 +4,7 @@ import XCTest
 @testable import VersyxDeskLogic
 
 final class MetalShaderCompileTests: XCTestCase {
+    @MainActor
     func testMetalViewportRendererInitializesAndAcceptsRgbaAndTileOverlays() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("Metal device unavailable in headless environment")

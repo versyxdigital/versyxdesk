@@ -21,6 +21,7 @@ final class MobileAudioPlayer: @unchecked Sendable {
     private let ringBuffer: AudioRingBuffer
     private let opusDecoder: OpusDecoderDriverProtocol?
     private let mutedFlag = AtomicBoolFlag(false)
+    private let stoppedFlag = AtomicBoolFlag(false)
 
     // Accessed strictly on `lifecycleQueue`.
     private var audioEngine: AVAudioEngine?
@@ -52,11 +53,11 @@ final class MobileAudioPlayer: @unchecked Sendable {
     }
 
     func start() {
+        stoppedFlag.value = false
         lifecycleQueue.async { [weak self] in
             guard let self, !self.isRunning else { return }
             self.isRunning = true
             self.pausedByInterruption = false
-            self.mutedFlag.value = self.isMuted
             if !self.isMuted {
                 self.configureAudioSession(active: true)
                 _ = self.startEngineOnLifecycleQueue()
@@ -65,7 +66,7 @@ final class MobileAudioPlayer: @unchecked Sendable {
     }
 
     func stop() {
-        mutedFlag.value = true
+        stoppedFlag.value = true
         // Capture `self` strongly for async teardown so `disconnect()` releasing the last
         // reference performs `AVAudioSession.setActive(false)` off `@MainActor` instead of
         // synchronously inside `deinit`.
@@ -80,6 +81,11 @@ final class MobileAudioPlayer: @unchecked Sendable {
                 self.configureAudioSession(active: false)
             }
         }
+    }
+
+    /// Waits for queued `lifecycleQueue` transitions to complete (for deterministic XCTest assertions).
+    func flushPendingLifecycleForTesting() {
+        lifecycleQueue.sync {}
     }
 
     /// Re-engages playback when returning to the foreground if an earlier interruption ended
@@ -122,9 +128,9 @@ final class MobileAudioPlayer: @unchecked Sendable {
 
     /// Feeds incoming Opus or 48 kHz stereo PCM audio packets from Rust off the main thread.
     func enqueue(_ packet: AudioPacketModel) {
-        guard !mutedFlag.value else { return }
+        guard !mutedFlag.value && !stoppedFlag.value else { return }
         decodeQueue.async { [weak self] in
-            guard let self, !self.mutedFlag.value else { return }
+            guard let self, !self.mutedFlag.value && !self.stoppedFlag.value else { return }
             self.decodeOnQueue(packet)
         }
     }
@@ -172,7 +178,7 @@ final class MobileAudioPlayer: @unchecked Sendable {
     }
 
     private func stopSyncForDeinit() {
-        mutedFlag.value = true
+        stoppedFlag.value = true
         let engine = audioEngine
         let node = sourceNode
         audioEngine = nil

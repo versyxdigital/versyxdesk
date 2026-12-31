@@ -83,6 +83,7 @@ struct MarkdownMessageView: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
+            .fixedSize(horizontal: false, vertical: true)
             .padding(.vertical, 2)
 
         case .thematicBreak:
@@ -107,24 +108,31 @@ private struct MarkdownTableBlockView: View {
     let alignments: [MarkdownTableAlignment]
     let rows: [[String]]
 
-    private var cellMaxWidth: CGFloat {
-        headers.count <= 2 ? 210 : 170
+    private var colWidths: [CGFloat] {
+        MarkdownTableLayout.columnWidths(headers: headers, rows: rows).map { CGFloat($0) }
+    }
+
+    private var totalWidth: CGFloat {
+        colWidths.reduce(0, +)
     }
 
     var body: some View {
+        let widths = colWidths
+        let tableWidth = totalWidth
+
         ScrollView(.horizontal, showsIndicators: true) {
-            Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
+            VStack(alignment: .leading, spacing: 0) {
                 // Header row
-                GridRow {
+                HStack(alignment: .top, spacing: 0) {
                     ForEach(Array(headers.enumerated()), id: \.offset) { colIdx, header in
-                        inlineMarkdownText(header)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(textAlignment(for: colIdx))
-                            .frame(maxWidth: cellMaxWidth, alignment: frameAlignment(for: colIdx))
-                            .fixedSize(horizontal: false, vertical: true)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 8)
+                        tableCell(
+                            header,
+                            colIdx: colIdx,
+                            width: colIdx < widths.count ? widths[colIdx] : 120,
+                            font: .caption.weight(.semibold),
+                            color: .secondary,
+                            verticalPadding: 8
+                        )
                     }
                 }
                 .background(Color.white.opacity(0.06))
@@ -133,25 +141,27 @@ private struct MarkdownTableBlockView: View {
                 ForEach(Array(rows.enumerated()), id: \.offset) { rowIdx, row in
                     Rectangle()
                         .fill(Color.white.opacity(0.10))
-                        .frame(height: 0.5)
-                        .gridCellUnsizedAxes(.horizontal)
+                        .frame(width: tableWidth, height: 0.5)
 
-                    GridRow {
+                    HStack(alignment: .top, spacing: 0) {
                         ForEach(Array(row.enumerated()), id: \.offset) { colIdx, cell in
-                            inlineMarkdownText(cell)
-                                .font(.footnote)
-                                .foregroundStyle(colIdx == 0 ? .primary : .secondary)
-                                .multilineTextAlignment(textAlignment(for: colIdx))
-                                .frame(maxWidth: cellMaxWidth, alignment: frameAlignment(for: colIdx))
-                                .fixedSize(horizontal: false, vertical: true)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 7)
+                            tableCell(
+                                cell,
+                                colIdx: colIdx,
+                                width: colIdx < widths.count ? widths[colIdx] : 120,
+                                font: .footnote,
+                                color: colIdx == 0 ? .primary : .secondary,
+                                verticalPadding: 8
+                            )
                         }
                     }
                     .background(rowIdx.isMultiple(of: 2) ? Color.clear : Color.white.opacity(0.025))
                 }
             }
+            .fixedSize(horizontal: false, vertical: true)
         }
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: tableWidth, alignment: .leading)
         .background(VersyxTheme.stage.opacity(0.65))
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(
@@ -160,16 +170,35 @@ private struct MarkdownTableBlockView: View {
         )
     }
 
+    private func tableCell(
+        _ text: String,
+        colIdx: Int,
+        width: CGFloat,
+        font: Font,
+        color: Color,
+        verticalPadding: CGFloat
+    ) -> some View {
+        let innerWidth = max(32, width - 20)
+        return inlineMarkdownText(text)
+            .font(font)
+            .foregroundStyle(color)
+            .multilineTextAlignment(textAlignment(for: colIdx))
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(width: innerWidth, alignment: topFrameAlignment(for: colIdx))
+            .padding(.horizontal, 10)
+            .padding(.vertical, verticalPadding)
+    }
+
     private func alignment(for colIdx: Int) -> MarkdownTableAlignment {
         guard colIdx < alignments.count else { return .leading }
         return alignments[colIdx]
     }
 
-    private func frameAlignment(for colIdx: Int) -> Alignment {
+    private func topFrameAlignment(for colIdx: Int) -> Alignment {
         switch alignment(for: colIdx) {
-        case .leading: return .leading
-        case .center: return .center
-        case .trailing: return .trailing
+        case .leading: return .topLeading
+        case .center: return .top
+        case .trailing: return .topTrailing
         }
     }
 
@@ -228,10 +257,12 @@ private struct MarkdownCodeBlockView: View {
                 Text(code)
                     .font(VersyxTheme.mono(12))
                     .foregroundStyle(.primary)
+                    .fixedSize(horizontal: true, vertical: true)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 9)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .fixedSize(horizontal: false, vertical: true)
         }
         .background(VersyxTheme.stage.opacity(0.75))
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))

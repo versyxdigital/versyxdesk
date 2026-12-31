@@ -409,3 +409,46 @@ public enum MarkdownParser {
         return !backslashes.isMultiple(of: 2)
     }
 }
+
+/// Deterministic column-width calculator for `MarkdownTableBlockView` so SwiftUI table rows
+/// measure wrapped multi-line cell heights at concrete widths (preventing `Grid` inside
+/// `ScrollView(.horizontal)` from computing single-line row heights and overlapping text).
+public enum MarkdownTableLayout {
+    /// Returns concrete point widths (including horizontal cell padding) for each table column.
+    public static func columnWidths(headers: [String], rows: [[String]]) -> [Double] {
+        guard !headers.isEmpty else { return [] }
+        let colCount = headers.count
+        var maxChars = headers.map { visibleCharCount($0) }
+
+        for row in rows {
+            for colIdx in 0..<min(colCount, row.count) {
+                let len = visibleCharCount(row[colIdx])
+                if len > maxChars[colIdx] {
+                    maxChars[colIdx] = len
+                }
+            }
+        }
+
+        return (0..<colCount).map { colIdx in
+            let estimated = Double(maxChars[colIdx]) * 7.2 + 24.0
+            if colCount == 1 {
+                return min(300.0, max(120.0, estimated))
+            } else if colCount == 2 {
+                let cap: Double = (colIdx == 0) ? 128.0 : 215.0
+                let floor: Double = (colIdx == 0) ? 84.0 : 120.0
+                return min(cap, max(floor, estimated))
+            } else {
+                return min(185.0, max(72.0, estimated))
+            }
+        }
+    }
+
+    private static func visibleCharCount(_ raw: String) -> Int {
+        // Ignore lightweight inline Markdown syntax tokens (`**`, `` ` ``) when estimating width.
+        let stripped = raw
+            .replacingOccurrences(of: "**", with: "")
+            .replacingOccurrences(of: "`", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return stripped.count
+    }
+}

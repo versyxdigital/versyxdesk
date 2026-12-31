@@ -103,4 +103,27 @@ final class MarkdownParserTests: XCTestCase {
             [.codeBlock(language: "json", code: "{\"status\": \"running\"")]
         )
     }
+
+    func testComputesBoundedDeterministicTableColumnWidths() {
+        let twoCol = MarkdownTableLayout.columnWidths(
+            headers: ["Category", "Observed"],
+            rows: [
+                ["PowerShell session", "user, working directory C:\\Program Files\\PowerShell\\7"],
+                ["Hardware", "Desktop workstation with 8 cores and 16 logical processors"],
+            ]
+        )
+        XCTAssertEqual(twoCol.count, 2)
+        XCTAssertGreaterThanOrEqual(twoCol[0], 84.0)
+        XCTAssertLessThanOrEqual(twoCol[0], 128.0)
+        XCTAssertEqual(twoCol[1], 215.0)
+
+        let threeCol = MarkdownTableLayout.columnWidths(
+            headers: ["ID", "Name", "Notes"],
+            rows: [["1", "Alpha", "A very long note that should wrap cleanly inside its bounded column width"]]
+        )
+        XCTAssertEqual(threeCol.count, 3)
+        XCTAssertEqual(threeCol[0], 72.0)
+        XCTAssertEqual(threeCol[2], 185.0)
+        XCTAssertEqual(MarkdownTableLayout.columnWidths(headers: [], rows: []), [])
+    }
 }

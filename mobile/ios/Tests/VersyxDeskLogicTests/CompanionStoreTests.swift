@@ -104,7 +104,7 @@ final class CompanionStoreTests: XCTestCase {
         XCTAssertNotNil(store.snapshotsBySession["s1"])
 
         mockDriver3.nextError = CoreBridgeError.authFailed("HTTP 401 device revoked")
-        await store.refreshSummary()
+        await store.refreshAll()
         XCTAssertEqual(store.connectionState, .failed(message: "HTTP 401 device revoked"))
         XCTAssertNil(store.summary)
         XCTAssertTrue(store.threads.isEmpty)

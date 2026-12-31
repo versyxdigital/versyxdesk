@@ -127,6 +127,7 @@ struct VersyxDeskApp: App {
             }
             .environmentObject(l10n)
             .environmentObject(vault)
+            .environment(\.locale, l10n.swiftUILocale)
             .preferredColorScheme(.dark)
             .sheet(isPresented: $showRootQRScanner, onDismiss: {
                 let originTab = qrScanOriginTab
@@ -136,7 +137,10 @@ struct VersyxDeskApp: App {
                         selectedTab = .targets
                         if originTab == .companion && store.toast?.tone != .warning {
                             store.showToast(
-                                "That's a Windows Host QR code, so it opened in Mission Control. To set up AI Co-Pilot, scan the Mobile Companion QR code in the VersyxDesk desktop app (Security Vault → Mobile Companion).",
+                                l10n.tr(
+                                    .hostsQrHostInCopilotToast,
+                                    fallback: "That's a Windows Host QR code, so it opened in Mission Control. To set up AI Co-Pilot, scan the Mobile Companion QR code in the VersyxDesk desktop app (Security Vault → Mobile Companion)."
+                                ),
                                 tone: .info
                             )
                         }
@@ -146,9 +150,13 @@ struct VersyxDeskApp: App {
                 QRScannerSheet { payload in
                     pendingScannedQrPayload = payload
                 }
+                .environmentObject(l10n)
+                .environment(\.locale, l10n.swiftUILocale)
                 .overlay {
                     if vault.isLocked || vault.isAppPrivacyVeilActive {
                         VaultLockOverlayView(vault: vault, showUnlockPrompt: false)
+                            .environmentObject(l10n)
+                            .environment(\.locale, l10n.swiftUILocale)
                     }
                 }
             }
@@ -168,6 +176,7 @@ struct VersyxDeskApp: App {
                     background: newPhase == .background
                 )
                 if newPhase == .active {
+                    l10n.refreshSystemLocaleIfFollowingSystem()
                     scanShareInboxIfReady()
                 }
             }

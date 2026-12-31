@@ -81,9 +81,9 @@ public enum ActiveTransportModel: String, Equatable, Sendable {
 
     public var detailLabel: String {
         switch self {
-        case .tcp: return "Encrypted · TCP"
-        case .quic: return "Encrypted · QUIC"
-        case .sshTcp: return "SSH Tunnel"
+        case .tcp: return L10n.shared.tr(.sessionTransportTcp, fallback: "Encrypted · TCP")
+        case .quic: return L10n.shared.tr(.sessionTransportQuic, fallback: "Encrypted · QUIC")
+        case .sshTcp: return L10n.shared.tr(.sessionTransportSsh, fallback: "SSH Tunnel")
         }
     }
 }
@@ -96,8 +96,8 @@ public enum VideoCodecModeModel: String, CaseIterable, Equatable, Sendable {
 
     public var label: String {
         switch self {
-        case .auto: return "Auto"
-        case .tiles: return "Lossless Tiles"
+        case .auto: return L10n.shared.tr(.commonAutomatic, fallback: "Automatic")
+        case .tiles: return L10n.shared.tr(.sessionCodecLosslessTiles, fallback: "Lossless Tiles")
         case .h264: return "H.264"
         case .hevc: return "HEVC"
         }
@@ -647,8 +647,8 @@ public enum ViewportScaleModeModel: String, CaseIterable, Codable, Equatable, Se
 
     public var label: String {
         switch self {
-        case .fit: return "Fit"
-        case .fill: return "Fill"
+        case .fit: return L10n.shared.tr(.sessionScaleFit, fallback: "Fit")
+        case .fill: return L10n.shared.tr(.sessionScaleFill, fallback: "Fill")
         case .oneToOne: return "1:1"
         }
     }
@@ -1109,9 +1109,9 @@ public enum PowerActionKindModel: String, CaseIterable, Equatable, Sendable {
 
     public var label: String {
         switch self {
-        case .lock: return "Lock"
-        case .sleep: return "Sleep"
-        case .restart: return "Restart"
+        case .lock: return L10n.shared.tr(.sessionPowerLock, fallback: "Lock")
+        case .sleep: return L10n.shared.tr(.sessionPowerSleep, fallback: "Sleep")
+        case .restart: return L10n.shared.common(.restart, fallback: "Restart")
         }
     }
 

@@ -23,7 +23,7 @@ struct LanguagePickerSheet: View {
                                 Text(l10n.systemDefaultLabel)
                                     .font(VersyxTheme.ui(14, weight: .medium))
                                     .foregroundStyle(VersyxTheme.textPrimary)
-                                Text("Follows iOS system language")
+                                Text(l10n.tr(.commonFollowsSystemLanguage, fallback: "Follows iOS system language"))
                                     .font(VersyxTheme.ui(11))
                                     .foregroundStyle(VersyxTheme.textMuted)
                             }
@@ -72,7 +72,7 @@ struct LanguagePickerSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
+                    Button(l10n.common(.done, fallback: "Done")) { dismiss() }
                 }
             }
         }

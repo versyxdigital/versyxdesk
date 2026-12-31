@@ -1,11 +1,13 @@
 import AVFoundation
 import SwiftUI
 import UIKit
+import VersyxDeskLogic
 
 /// Native `AVCaptureSession` + `AVCaptureMetadataOutput` (`.qr`) camera scanner sheet for
 /// scanning `versyxdesk://pair?...` Host Card and `versyxdesk://companion?...` QR codes.
 struct QRScannerSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var l10n: LocalizationStore
     let onScanned: (String) -> Void
 
     @State private var authStatus: AVAuthorizationStatus = AVCaptureDevice.authorizationStatus(for: .video)
@@ -38,7 +40,7 @@ struct QRScannerSheet: View {
                 case .notDetermined:
                     VStack(spacing: 14) {
                         ProgressView().tint(VersyxTheme.textPrimary)
-                        Text("Requesting Camera Permission…")
+                        Text(l10n.tr(.qrRequestingCamera, fallback: "Requesting Camera Permission…"))
                             .font(VersyxTheme.ui(14, weight: .medium))
                             .foregroundStyle(VersyxTheme.textSecondary)
                     }
@@ -52,24 +54,29 @@ struct QRScannerSheet: View {
                         Image(systemName: "camera.fill")
                             .font(.system(size: 34, weight: .light))
                             .foregroundStyle(VersyxTheme.textMuted)
-                        Text("Camera Access Required")
+                        Text(l10n.tr(.qrCameraAccessTitle, fallback: "Camera Access Required"))
                             .font(VersyxTheme.ui(16, weight: .semibold))
                             .foregroundStyle(VersyxTheme.textPrimary)
-                        Text("Allow camera access in Settings to scan a QR code from VersyxDesk, or paste a pairing link manually.")
+                        Text(
+                            l10n.tr(
+                                .qrCameraAccessBody,
+                                fallback: "Allow camera access in Settings to scan a QR code from VersyxDesk, or paste a pairing link manually."
+                            )
+                        )
                             .font(VersyxTheme.ui(13))
                             .foregroundStyle(VersyxTheme.textSecondary)
                             .multilineTextAlignment(.center)
                             .padding(.horizontal, 24)
 
                         HStack(spacing: 12) {
-                            Button("Open Settings") {
+                            Button(l10n.tr(.qrOpenSettings, fallback: "Open Settings")) {
                                 if let url = URL(string: UIApplication.openSettingsURLString) {
                                     UIApplication.shared.open(url)
                                 }
                             }
                             .buttonStyle(.borderedProminent)
 
-                            Button("Paste Link") {
+                            Button(l10n.tr(.qrPasteLink, fallback: "Paste Link")) {
                                 showManualEntry = true
                             }
                             .buttonStyle(.bordered)
@@ -77,11 +84,11 @@ struct QRScannerSheet: View {
                     }
                 }
             }
-            .navigationTitle("Scan Pairing QR")
+            .navigationTitle(l10n.tr(.qrTitle, fallback: "Scan Pairing QR"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button("Cancel") { dismiss() }
+                    Button(l10n.common(.cancel, fallback: "Cancel")) { dismiss() }
                         .foregroundStyle(VersyxTheme.textSecondary)
                 }
                 ToolbarItem(placement: .topBarTrailing) {
@@ -103,11 +110,11 @@ struct QRScannerSheet: View {
                     }
                 }
             }
-            .alert("Paste Pairing Link", isPresented: $showManualEntry) {
+            .alert(l10n.tr(.qrPasteLinkTitle, fallback: "Paste Pairing Link"), isPresented: $showManualEntry) {
                 TextField("versyxdesk://pair?...", text: $manualLinkInput)
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
-                Button("Use Link") {
+                Button(l10n.tr(.qrUseLink, fallback: "Use Link")) {
                     let value = manualLinkInput.trimmingCharacters(in: .whitespacesAndNewlines)
                     manualLinkInput = ""
                     if !value.isEmpty {
@@ -115,11 +122,11 @@ struct QRScannerSheet: View {
                         onScanned(value)
                     }
                 }
-                Button("Cancel", role: .cancel) {
+                Button(l10n.common(.cancel, fallback: "Cancel"), role: .cancel) {
                     manualLinkInput = ""
                 }
             } message: {
-                Text("Paste a pairing link copied from VersyxDesk Host or VersyxDesk Desktop.")
+                Text(l10n.tr(.qrPasteLinkMessage, fallback: "Paste a pairing link copied from VersyxDesk Host or VersyxDesk Desktop."))
             }
         }
         .preferredColorScheme(.dark)
@@ -134,7 +141,7 @@ struct QRScannerSheet: View {
                 .background(Color.clear)
                 .shadow(color: Color.black.opacity(0.5), radius: 12)
 
-            Text("Point at the QR code in VersyxDesk Host or VersyxDesk Desktop")
+            Text(l10n.tr(.qrViewfinderHint, fallback: "Point at the QR code in VersyxDesk Host or VersyxDesk Desktop"))
                 .font(VersyxTheme.ui(13, weight: .medium))
                 .foregroundStyle(VersyxTheme.textPrimary)
                 .padding(.horizontal, 14)

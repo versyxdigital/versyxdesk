@@ -9,6 +9,7 @@ struct CompanionBoardView: View {
     let hostName: String
 
     @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var l10n: LocalizationStore
     @EnvironmentObject private var vault: VaultCoordinator
 
     @State private var steerNote: String = ""
@@ -22,12 +23,12 @@ struct CompanionBoardView: View {
         NavigationStack {
             VStack(spacing: 0) {
                 List {
-                    Section("Active Control") {
+                    Section(l10n.tr(.companionBoardActiveControl, fallback: "Active Control")) {
                         if let active = snapshot?.lease?.active {
                             VStack(alignment: .leading, spacing: 4) {
                                 HStack {
                                     Circle().fill(VersyxTheme.liveGreen).frame(width: 7, height: 7)
-                                    Text(active.agentLabel ?? "Active Agent")
+                                    Text(active.agentLabel ?? l10n.tr(.companionBoardActiveAgent, fallback: "Active Agent"))
                                         .font(VersyxTheme.ui(13, weight: .semibold))
                                         .foregroundStyle(VersyxTheme.textPrimary)
                                 }
@@ -39,7 +40,7 @@ struct CompanionBoardView: View {
                             }
                             .listRowBackground(VersyxTheme.surface)
                         } else {
-                            Text("No agent is currently controlling your PC.")
+                            Text(l10n.tr(.companionBoardNoActiveAgent, fallback: "No agent is currently controlling your PC."))
                                 .font(VersyxTheme.ui(12))
                                 .foregroundStyle(VersyxTheme.textMuted)
                                 .listRowBackground(VersyxTheme.surface)
@@ -51,7 +52,7 @@ struct CompanionBoardView: View {
                                     Text("#\(idx + 1)")
                                         .font(VersyxTheme.mono(10))
                                         .foregroundStyle(VersyxTheme.textDim)
-                                    Text(waiter.agentLabel ?? "Queued Agent")
+                                    Text(waiter.agentLabel ?? l10n.tr(.companionBoardQueuedAgent, fallback: "Queued Agent"))
                                         .font(VersyxTheme.ui(12))
                                         .foregroundStyle(VersyxTheme.textSecondary)
                                 }
@@ -61,7 +62,7 @@ struct CompanionBoardView: View {
                     }
 
                     if let claims = snapshot?.board?.claims, !claims.isEmpty {
-                        Section("Claimed Regions / Targets") {
+                        Section(l10n.tr(.companionBoardClaimedTargets, fallback: "Claimed Regions / Targets")) {
                             ForEach(claims) { claim in
                                 HStack {
                                     Text(claim.targetKey)
@@ -77,10 +78,10 @@ struct CompanionBoardView: View {
                         }
                     }
 
-                    Section("Shared Board Notes") {
+                    Section(l10n.tr(.companionBoardNotesHeader, fallback: "Shared Board Notes")) {
                         let notes = snapshot?.board?.notes ?? []
                         if notes.isEmpty {
-                            Text("No notes yet. Send a message below to guide running agents.")
+                            Text(l10n.tr(.companionBoardNotesEmpty, fallback: "No notes yet. Send a message below to guide running agents."))
                                 .font(VersyxTheme.ui(12))
                                 .foregroundStyle(VersyxTheme.textMuted)
                                 .listRowBackground(VersyxTheme.surface)
@@ -113,7 +114,7 @@ struct CompanionBoardView: View {
                 HairlineDivider()
 
                 HStack(spacing: 8) {
-                    TextField("Send a note to guide agents…", text: $steerNote)
+                    TextField(l10n.tr(.companionBoardSteerPlaceholder, fallback: "Send a note to guide agents…"), text: $steerNote)
                         .font(VersyxTheme.ui(13))
                         .foregroundStyle(VersyxTheme.textPrimary)
                         .padding(.horizontal, 10)
@@ -121,7 +122,7 @@ struct CompanionBoardView: View {
                         .background(RoundedRectangle(cornerRadius: VersyxTheme.radiusSM).fill(VersyxTheme.input))
                         .overlay(RoundedRectangle(cornerRadius: VersyxTheme.radiusSM).stroke(VersyxTheme.hairline, lineWidth: 1))
 
-                    Button("Steer") {
+                    Button(l10n.tr(.companionBoardSteerBtn, fallback: "Steer")) {
                         let text = steerNote
                         steerNote = ""
                         isPosting = true
@@ -137,11 +138,11 @@ struct CompanionBoardView: View {
                 .background(VersyxTheme.surface)
             }
             .background(VersyxTheme.stage)
-            .navigationTitle("Board · \(hostName)")
+            .navigationTitle(l10n.trFmt(.companionBoardTitle, fallback: "Board · {host}", args: [("host", hostName)]))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
+                    Button(l10n.common(.done, fallback: "Done")) { dismiss() }
                 }
             }
         }

@@ -35,7 +35,7 @@ struct KeymapControlInspectorSheet: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("Appearance") {
+                Section(l10n.tr(.keymapSectionAppearance, fallback: "Appearance")) {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
                             Text(l10n.tr(.keymapPropSize, fallback: "Size"))
@@ -86,7 +86,7 @@ struct KeymapControlInspectorSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
+                    Button(l10n.common(.cancel, fallback: "Cancel")) { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(l10n.tr(.keymapDoneEditing, fallback: "Done")) {
@@ -113,19 +113,19 @@ struct KeymapControlInspectorSheet: View {
     private var kindSpecificSection: some View {
         switch draft.kind {
         case .keyButton:
-            Section("Binding") {
+            Section(l10n.tr(.keymapSectionBinding, fallback: "Binding")) {
                 TextField(l10n.tr(.keymapPropLabel, fallback: "Label"), text: $labelDraft)
-                TextField("Keys (e.g. ctrl+c or space)", text: $keyChordDraft)
+                TextField(l10n.tr(.keymapKeysPlaceholder, fallback: "Keys (e.g. ctrl+c or space)"), text: $keyChordDraft)
                     .font(VersyxTheme.mono(13))
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-                Toggle("Toggle Hold", isOn: $toggleHoldDraft)
+                Toggle(l10n.tr(.keymapToggleHold, fallback: "Toggle Hold"), isOn: $toggleHoldDraft)
                     .tint(VersyxTheme.liveGreen)
             }
             .listRowBackground(VersyxTheme.surface)
 
         case .touchLookPad:
-            Section("Camera Look") {
+            Section(l10n.tr(.keymapSectionCameraLook, fallback: "Camera Look")) {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
                         Text(l10n.tr(.keymapPropSensitivity, fallback: "Sensitivity"))
@@ -143,10 +143,10 @@ struct KeymapControlInspectorSheet: View {
             .listRowBackground(VersyxTheme.surface)
 
         case .wasdStick, .analogStick:
-            Section("Deadzone") {
+            Section(l10n.tr(.keymapDeadzone, fallback: "Deadzone")) {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
-                        Text("Deadzone")
+                        Text(l10n.tr(.keymapDeadzone, fallback: "Deadzone"))
                         Spacer()
                         Text("\(Int((deadzoneDraft * 100).rounded()))%")
                             .font(VersyxTheme.mono(12))

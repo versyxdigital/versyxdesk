@@ -5,6 +5,7 @@ import VersyxDeskLogic
 struct RemotePowerSheet: View {
     @ObservedObject var viewModel: SessionViewModel
     @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var l10n: LocalizationStore
     @EnvironmentObject private var vault: VaultCoordinator
 
     @State private var pendingAction: PowerActionKindModel?
@@ -13,21 +14,21 @@ struct RemotePowerSheet: View {
     var body: some View {
         NavigationStack {
             List {
-                Section("Host Power Controls (\(viewModel.host.name))") {
+                Section(l10n.trFmt(.sessionPowerControlsHost, fallback: "Host Power Controls ({host})", args: [("host", viewModel.host.name)])) {
                     powerRow(
                         action: .lock,
                         icon: "lock.fill",
-                        subtitle: "Locks the Windows sign-in screen right away."
+                        subtitle: l10n.tr(.sessionPowerLockDesc, fallback: "Locks the Windows sign-in screen right away.")
                     )
                     powerRow(
                         action: .sleep,
                         icon: "moon.zzz.fill",
-                        subtitle: "Puts your PC to sleep. You can wake it later with Wake-on-LAN."
+                        subtitle: l10n.tr(.sessionPowerSleepDesc, fallback: "Puts your PC to sleep. You can wake it later with Wake-on-LAN.")
                     )
                     powerRow(
                         action: .restart,
                         icon: "arrow.triangle.2.circlepath",
-                        subtitle: "Restarts your PC. Your connection will end while it restarts."
+                        subtitle: l10n.tr(.sessionPowerRestartDesc, fallback: "Restarts your PC. Your connection will end while it restarts.")
                     )
                 }
                 .listRowBackground(VersyxTheme.surface)
@@ -35,17 +36,18 @@ struct RemotePowerSheet: View {
             .listStyle(.insetGrouped)
             .scrollContentBackground(.hidden)
             .background(VersyxTheme.stage)
-            .navigationTitle("Remote Power")
+            .navigationTitle(l10n.tr(.sessionPowerTitle, fallback: "Remote Power"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Close") { dismiss() }
+                    Button(l10n.common(.close, fallback: "Close")) { dismiss() }
                 }
             }
         }
         .preferredColorScheme(.dark)
         .confirmationDialog(
-            pendingAction.map { "Confirm \($0.label)?" } ?? "Confirm Power Action?",
+            pendingAction.map { l10n.trFmt(.sessionPowerConfirmAction, fallback: "Confirm {action}?", args: [("action", $0.label)]) }
+                ?? l10n.tr(.sessionPowerTitle, fallback: "Remote Power"),
             isPresented: Binding(get: { pendingAction != nil }, set: { if !$0 { pendingAction = nil } }),
             titleVisibility: .visible
         ) {
@@ -60,14 +62,10 @@ struct RemotePowerSheet: View {
                     }
                 }
             }
-            Button("Cancel", role: .cancel) { pendingAction = nil }
+            Button(l10n.common(.cancel, fallback: "Cancel"), role: .cancel) { pendingAction = nil }
         } message: {
             if let action = pendingAction {
-                Text(
-                    action == .sleep
-                        ? "This will put \(viewModel.host.name) to sleep."
-                        : "This will \(action.label.lowercased()) \(viewModel.host.name)."
-                )
+                Text(confirmMessage(for: action))
             }
         }
         .onChange(of: vault.isLocked) { _, locked in
@@ -77,6 +75,17 @@ struct RemotePowerSheet: View {
             if vault.isLocked || vault.isAppPrivacyVeilActive {
                 VersyxTheme.stage.ignoresSafeArea()
             }
+        }
+    }
+
+    private func confirmMessage(for action: PowerActionKindModel) -> String {
+        switch action {
+        case .lock:
+            return l10n.trFmt(.sessionPowerConfirmLock, fallback: "This will lock {host}.", args: [("host", viewModel.host.name)])
+        case .sleep:
+            return l10n.trFmt(.sessionPowerConfirmSleep, fallback: "This will put {host} to sleep.", args: [("host", viewModel.host.name)])
+        case .restart:
+            return l10n.trFmt(.sessionPowerConfirmRestart, fallback: "This will restart {host}.", args: [("host", viewModel.host.name)])
         }
     }
 

@@ -37,7 +37,7 @@ public enum BiometryKind: String, Equatable, Sendable {
 
     public var displayName: String {
         switch self {
-        case .none: return "Device Passcode"
+        case .none: return L10n.shared.tr(.commonDevicePasscode, fallback: "Device Passcode")
         case .faceID: return "Face ID"
         case .touchID: return "Touch ID"
         case .opticID: return "Optic ID"

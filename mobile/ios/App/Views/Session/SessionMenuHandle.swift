@@ -11,6 +11,7 @@ struct SessionTopControlsCluster: View {
     @ObservedObject var viewModel: SessionViewModel
     let onDisconnect: () -> Void
 
+    @EnvironmentObject private var l10n: LocalizationStore
     private let haptic = UIImpactFeedbackGenerator(style: .light)
 
     var body: some View {
@@ -46,7 +47,7 @@ struct SessionTopControlsCluster: View {
                 }
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Session controls")
+            .accessibilityLabel(l10n.tr(.sessionControlsA11y, fallback: "Session controls"))
 
             Button {
                 haptic.impactOccurred()
@@ -63,7 +64,7 @@ struct SessionTopControlsCluster: View {
                     )
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Disconnect")
+            .accessibilityLabel(l10n.common(.disconnect, fallback: "Disconnect"))
         }
     }
 }
@@ -106,7 +107,7 @@ struct SessionControlsSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
+                    Button(l10n.common(.done, fallback: "Done")) { dismiss() }
                 }
             }
         }
@@ -136,7 +137,7 @@ struct SessionControlsSheet: View {
                 Text(l10n.tr(.inputDirectTouch, fallback: "Direct Touch"))
                     .tag(TouchInputMode.directTouch)
             } label: {
-                controlRowLabel("Touch mode", systemImage: "hand.tap")
+                controlRowLabel(l10n.tr(.sessionTouchMode, fallback: "Touch mode"), systemImage: "hand.tap")
             }
             .pickerStyle(.menu)
             .tint(.secondary)
@@ -150,7 +151,7 @@ struct SessionControlsSheet: View {
                 HStack {
                     controlRowLabel(l10n.tr(.inputKeyboard, fallback: "Keyboard"), systemImage: "keyboard")
                     Spacer()
-                    Text(viewModel.keyboardBarMode != nil ? "Shown" : "Off")
+                    Text(viewModel.keyboardBarMode != nil ? l10n.tr(.commonShown, fallback: "Shown") : l10n.common(.off, fallback: "Off"))
                         .font(.body)
                         .foregroundStyle(.secondary)
                 }
@@ -172,7 +173,7 @@ struct SessionControlsSheet: View {
                     }
                 }
             )) {
-                controlRowLabel("Audio", systemImage: viewModel.audioMuted ? "speaker.slash" : "speaker.wave.2")
+                controlRowLabel(l10n.tr(.sessionAudio, fallback: "Audio"), systemImage: viewModel.audioMuted ? "speaker.slash" : "speaker.wave.2")
             }
             .controlRowSeparator()
 
@@ -218,7 +219,7 @@ struct SessionControlsSheet: View {
                         }
                     )) {
                         controlRowLabel(
-                            "Lock mouse pointer",
+                            l10n.tr(.sessionLockMousePointer, fallback: "Lock mouse pointer"),
                             systemImage: viewModel.isPointerLocked ? "lock.fill" : "cursorarrow.click.2"
                         )
                     }
@@ -226,7 +227,7 @@ struct SessionControlsSheet: View {
                 }
             }
         } header: {
-            sectionTitle("Input")
+            sectionTitle(l10n.tr(.sessionSectionInput, fallback: "Input"))
         }
         .listRowBackground(VersyxTheme.groupedBackground)
     }
@@ -243,7 +244,7 @@ struct SessionControlsSheet: View {
                     Text(scaleLabel(for: mode)).tag(mode)
                 }
             } label: {
-                controlRowLabel("Zoom", systemImage: "aspectratio")
+                controlRowLabel(l10n.tr(.sessionZoom, fallback: "Zoom"), systemImage: "aspectratio")
             }
             .pickerStyle(.menu)
             .tint(.secondary)
@@ -254,7 +255,7 @@ struct SessionControlsSheet: View {
                 dismiss()
             } label: {
                 HStack {
-                    controlRowLabel("Reset zoom", systemImage: "arrow.up.left.and.arrow.down.right")
+                    controlRowLabel(l10n.tr(.sessionResetZoom, fallback: "Reset zoom"), systemImage: "arrow.up.left.and.arrow.down.right")
                     Spacer()
                 }
                 .contentShape(Rectangle())
@@ -280,7 +281,7 @@ struct SessionControlsSheet: View {
             .buttonStyle(.plain)
             .controlRowSeparator()
         } header: {
-            sectionTitle("Display")
+            sectionTitle(l10n.tr(.sessionSectionDisplay, fallback: "Display"))
         }
         .listRowBackground(VersyxTheme.groupedBackground)
     }
@@ -343,7 +344,7 @@ struct SessionControlsSheet: View {
                             systemImage: "terminal"
                         )
                         Spacer()
-                        Text(viewModel.isShellDrawerPresented ? "Open" : "Off")
+                        Text(viewModel.isShellDrawerPresented ? l10n.tr(.commonOpen, fallback: "Open") : l10n.common(.off, fallback: "Off"))
                             .font(.body)
                             .foregroundStyle(.secondary)
                     }
@@ -359,7 +360,7 @@ struct SessionControlsSheet: View {
                         Text(mode.label).tag(mode)
                     }
                 } label: {
-                    controlRowLabel("Annotations", systemImage: "pencil.tip.crop.circle")
+                    controlRowLabel(l10n.tr(.sessionAnnotations, fallback: "Annotations"), systemImage: "pencil.tip.crop.circle")
                 }
                 .pickerStyle(.menu)
                 .tint(.secondary)
@@ -371,7 +372,7 @@ struct SessionControlsSheet: View {
                     viewModel.requestSheetTransition(to: .supportChat)
                 } label: {
                     HStack {
-                        controlRowLabel("Support chat", systemImage: "bubble.left.and.bubble.right")
+                        controlRowLabel(l10n.tr(.sessionSupportChat, fallback: "Support chat"), systemImage: "bubble.left.and.bubble.right")
                         Spacer()
                         if viewModel.unreadSupportChatCount > 0 {
                             Text("\(viewModel.unreadSupportChatCount)")
@@ -398,7 +399,7 @@ struct SessionControlsSheet: View {
                     }
                 )) {
                     controlRowLabel(
-                        "Privacy curtain",
+                        l10n.tr(.sessionPrivacyCurtain, fallback: "Privacy curtain"),
                         systemImage: viewModel.privacyCurtainActive ? "eye.slash.fill" : "eye.slash"
                     )
                 }
@@ -410,7 +411,7 @@ struct SessionControlsSheet: View {
                     viewModel.requestSheetTransition(to: .remotePower)
                 } label: {
                     HStack {
-                        controlRowLabel("Power options", systemImage: "power")
+                        controlRowLabel(l10n.tr(.sessionPowerOptions, fallback: "Power options"), systemImage: "power")
                         Spacer()
                         Image(systemName: "chevron.right")
                             .font(.footnote.weight(.semibold))
@@ -422,7 +423,7 @@ struct SessionControlsSheet: View {
                 .controlRowSeparator()
             }
         } header: {
-            sectionTitle("Tools")
+            sectionTitle(l10n.tr(.sessionSectionTools, fallback: "Tools"))
         }
         .listRowBackground(VersyxTheme.groupedBackground)
     }
@@ -436,7 +437,7 @@ struct SessionControlsSheet: View {
                 dismiss()
             } label: {
                 HStack {
-                    controlRowLabel("Refresh screen", systemImage: "arrow.clockwise")
+                    controlRowLabel(l10n.tr(.sessionRefreshScreen, fallback: "Refresh screen"), systemImage: "arrow.clockwise")
                     Spacer()
                 }
                 .contentShape(Rectangle())
@@ -450,7 +451,7 @@ struct SessionControlsSheet: View {
             } label: {
                 HStack {
                     controlRowLabel(
-                        "Disconnect",
+                        l10n.common(.disconnect, fallback: "Disconnect"),
                         systemImage: "power.circle",
                         iconColor: VersyxTheme.errorRed,
                         titleColor: VersyxTheme.errorRed
@@ -461,6 +462,8 @@ struct SessionControlsSheet: View {
             }
             .buttonStyle(.plain)
             .controlRowSeparator()
+        } header: {
+            sectionTitle(l10n.tr(.sessionSectionActions, fallback: "Actions"))
         } footer: {
             Text("\(viewModel.host.endpointDisplay) · \(viewModel.capabilities.activeTransport.badge)")
                 .font(.footnote)

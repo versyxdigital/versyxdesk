@@ -213,25 +213,32 @@ struct RemoteSessionView: View {
                 )
                 .environmentObject(l10n)
                 .environmentObject(vault)
+                .environment(\.locale, l10n.swiftUILocale)
             case .displaySettings:
                 DisplaySettingsSheet(viewModel: viewModel)
                     .environmentObject(l10n)
                     .environmentObject(vault)
+                    .environment(\.locale, l10n.swiftUILocale)
             case .fileTransfers:
                 FileTransferSheet(viewModel: viewModel)
                     .environmentObject(l10n)
                     .environmentObject(vault)
+                    .environment(\.locale, l10n.swiftUILocale)
             case .remoteFileBrowser:
                 RemoteFileBrowserSheet(viewModel: viewModel)
                     .environmentObject(l10n)
                     .environmentObject(vault)
+                    .environment(\.locale, l10n.swiftUILocale)
             case .supportChat:
                 SupportChatSheet(viewModel: viewModel)
                     .environmentObject(l10n)
                     .environmentObject(vault)
+                    .environment(\.locale, l10n.swiftUILocale)
             case .remotePower:
                 RemotePowerSheet(viewModel: viewModel)
+                    .environmentObject(l10n)
                     .environmentObject(vault)
+                    .environment(\.locale, l10n.swiftUILocale)
             }
         }
         .onAppear {
@@ -278,7 +285,7 @@ struct RemoteSessionView: View {
         HStack(spacing: 5) {
             if viewModel.privacyCurtainActive {
                 VersyxBadge(
-                    text: "CURTAIN ON",
+                    text: l10n.tr(.sessionBadgeCurtainOn, fallback: "CURTAIN ON"),
                     tint: VersyxTheme.warningAmber,
                     fill: VersyxTheme.warningAmber.opacity(0.18),
                     border: VersyxTheme.warningAmber.opacity(0.55)
@@ -310,7 +317,9 @@ struct RemoteSessionView: View {
 
             if viewModel.stylusDetected {
                 VersyxBadge(
-                    text: viewModel.pencilEraserActive ? "ERASER" : l10n.tr(.peripheralsStylusConnected, fallback: "Stylus"),
+                    text: viewModel.pencilEraserActive
+                        ? l10n.tr(.sessionBadgeEraser, fallback: "ERASER")
+                        : l10n.tr(.peripheralsStylusConnected, fallback: "Stylus"),
                     tint: VersyxTheme.textPrimary,
                     fill: VersyxTheme.surface.opacity(0.86),
                     border: VersyxTheme.hairlineStrong
@@ -331,7 +340,9 @@ struct RemoteSessionView: View {
                     viewModel.viewportPanZoomMode.toggle()
                 } label: {
                     VersyxBadge(
-                        text: viewModel.viewportPanZoomMode ? "PAN/ZOOM" : "TOUCH",
+                        text: viewModel.viewportPanZoomMode
+                            ? l10n.tr(.sessionBadgePanZoom, fallback: "PAN/ZOOM")
+                            : l10n.tr(.sessionBadgeTouch, fallback: "TOUCH"),
                         tint: viewModel.viewportPanZoomMode ? VersyxTheme.warningAmber : VersyxTheme.textSecondary,
                         fill: VersyxTheme.surface.opacity(0.86),
                         border: viewModel.viewportPanZoomMode ? VersyxTheme.warningAmber : VersyxTheme.hairline

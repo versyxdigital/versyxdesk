@@ -20,7 +20,7 @@ final class BiometricAuthService: BiometricAuthProtocol, @unchecked Sendable {
 
     func authenticate(reason: String, allowPasscodeFallback: Bool) async throws {
         let context = LAContext()
-        context.localizedCancelTitle = "Cancel"
+        context.localizedCancelTitle = L10n.shared.common(.cancel, fallback: "Cancel")
 
         let policy: LAPolicy = allowPasscodeFallback
             ? .deviceOwnerAuthentication

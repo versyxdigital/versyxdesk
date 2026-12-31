@@ -11,6 +11,8 @@ struct HostCardView: View {
     let onEdit: () -> Void
     let onDelete: () -> Void
 
+    @EnvironmentObject private var l10n: LocalizationStore
+
     var body: some View {
         let state = reachability?.state ?? .unknown
         let isSleeping = (state == .sleeping)
@@ -75,7 +77,7 @@ struct HostCardView: View {
 
             if isSleeping && host.hasValidWolMac {
                 Button(action: onWake) {
-                    Label("Wake", systemImage: "power")
+                    Label(l10n.tr(.commonWake, fallback: "Wake"), systemImage: "power")
                         .font(.subheadline.weight(.medium))
                 }
                 .buttonStyle(.bordered)
@@ -90,19 +92,19 @@ struct HostCardView: View {
         .padding(.vertical, 4)
         .contextMenu {
             Button(action: onConnect) {
-                Label("Connect", systemImage: "display")
+                Label(l10n.tr(.commonConnect, fallback: "Connect"), systemImage: "display")
             }
             if host.hasValidWolMac {
                 Button(action: onWake) {
-                    Label("Wake PC", systemImage: "power")
+                    Label(l10n.tr(.commonWakePc, fallback: "Wake PC"), systemImage: "power")
                 }
             }
             Button(action: onEdit) {
-                Label("Edit", systemImage: "pencil")
+                Label(l10n.tr(.commonEdit, fallback: "Edit"), systemImage: "pencil")
             }
             Divider()
             Button(role: .destructive, action: onDelete) {
-                Label("Remove", systemImage: "trash")
+                Label(l10n.tr(.commonRemove, fallback: "Remove"), systemImage: "trash")
             }
         }
     }
@@ -121,7 +123,7 @@ struct HostCardView: View {
             return ("\(latency) ms", VersyxTheme.liveGreen)
         }
         if state == .sleeping {
-            return ("Sleeping", VersyxTheme.warningAmber)
+            return (l10n.common(.sleeping, fallback: "Sleeping"), VersyxTheme.warningAmber)
         }
         if host.isSshTunneled {
             return ("SSH", .secondary)

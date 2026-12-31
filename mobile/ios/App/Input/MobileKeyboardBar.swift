@@ -9,6 +9,7 @@ struct MobileKeyboardBar: View {
     let mode: KeyboardBarMode
     let containerHeight: CGFloat
 
+    @EnvironmentObject private var l10n: LocalizationStore
     @State private var systemKeyboardHeight: CGFloat = 0
     @State private var barHeight: CGFloat = 44
     @State private var armedCadButtonId: String? = nil
@@ -203,7 +204,7 @@ struct MobileKeyboardBar: View {
                         viewModel.sendShortcut(item)
                     } label: {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(isArmedCad ? "Tap again to send" : item.label)
+                            Text(isArmedCad ? l10n.tr(.commonTapAgainToSend, fallback: "Tap again to send") : item.label)
                                 .font(VersyxTheme.ui(12, weight: .medium))
                                 .foregroundStyle(isArmedCad ? VersyxTheme.warningAmber : VersyxTheme.textPrimary)
                                 .lineLimit(1)

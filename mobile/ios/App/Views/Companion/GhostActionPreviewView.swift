@@ -45,7 +45,7 @@ struct GhostActionPreviewView: View {
                 } else {
                     VStack(spacing: 6) {
                         ProgressView().tint(VersyxTheme.textSecondary)
-                        Text("Loading snapshot…")
+                        Text(l10n.tr(.companionGhostLoading, fallback: "Loading snapshot…"))
                             .font(VersyxTheme.mono(10))
                             .foregroundStyle(VersyxTheme.textMuted)
                     }
@@ -67,7 +67,7 @@ struct GhostActionPreviewView: View {
                     )
                     if approval.actionMeta?.willSubmit == true {
                         VersyxBadge(
-                            text: "SUBMIT",
+                            text: l10n.tr(.companionGhostSubmitBadge, fallback: "SUBMIT"),
                             tint: VersyxTheme.warningAmber,
                             fill: VersyxTheme.stage.opacity(0.88),
                             border: VersyxTheme.warningAmber.opacity(0.65)
@@ -78,16 +78,16 @@ struct GhostActionPreviewView: View {
             }
 
             if let text = approval.action?.text, !text.isEmpty {
-                Text("Type: \"\(text.prefix(120))\"")
+                Text(l10n.trFmt(.companionGhostType, fallback: "Type: \"{text}\"", args: [("text", String(text.prefix(120)))]))
                     .font(VersyxTheme.mono(11))
                     .foregroundStyle(VersyxTheme.textSecondary)
                     .lineLimit(2)
             } else if let keys = approval.action?.keys, !keys.isEmpty {
-                Text("Hotkey: \(keys.joined(separator: "+"))")
+                Text(l10n.trFmt(.companionGhostHotkey, fallback: "Hotkey: {keys}", args: [("keys", keys.joined(separator: "+"))]))
                     .font(VersyxTheme.mono(11))
                     .foregroundStyle(VersyxTheme.textSecondary)
             } else if let key = approval.action?.key, !key.isEmpty {
-                Text("Key: \(key)")
+                Text(l10n.trFmt(.companionGhostKey, fallback: "Key: {key}", args: [("key", key)]))
                     .font(VersyxTheme.mono(11))
                     .foregroundStyle(VersyxTheme.textSecondary)
             }

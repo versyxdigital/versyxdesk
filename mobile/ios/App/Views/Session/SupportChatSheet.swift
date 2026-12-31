@@ -17,7 +17,7 @@ struct SupportChatSheet: View {
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 10) {
                             if viewModel.supportChatMessages.isEmpty {
-                                Text("Send a message to the local operator on \(viewModel.host.name).")
+                                Text(l10n.trFmt(.sessionChatEmpty, fallback: "Send a message to the local operator on {host}.", args: [("host", viewModel.host.name)]))
                                     .font(VersyxTheme.ui(13))
                                     .foregroundStyle(VersyxTheme.textMuted)
                                     .frame(maxWidth: .infinity, alignment: .center)
@@ -60,7 +60,7 @@ struct SupportChatSheet: View {
                 HairlineDivider()
 
                 HStack(spacing: 8) {
-                    TextField("Message operator…", text: $draftMessage)
+                    TextField(l10n.tr(.sessionChatPlaceholder, fallback: "Message operator…"), text: $draftMessage)
                         .font(VersyxTheme.ui(14))
                         .foregroundStyle(VersyxTheme.textPrimary)
                         .padding(.horizontal, 10)
@@ -70,7 +70,7 @@ struct SupportChatSheet: View {
                         .submitLabel(.send)
                         .onSubmit(sendDraft)
 
-                    Button("Send", action: sendDraft)
+                    Button(l10n.common(.send, fallback: "Send"), action: sendDraft)
                         .buttonStyle(VersyxChromeButtonStyle(variant: .primary))
                         .disabled(draftMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
@@ -78,11 +78,11 @@ struct SupportChatSheet: View {
                 .background(VersyxTheme.surface)
             }
             .background(VersyxTheme.stage)
-            .navigationTitle("Support Chat")
+            .navigationTitle(l10n.tr(.sessionSupportChat, fallback: "Support Chat"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
+                    Button(l10n.common(.done, fallback: "Done")) { dismiss() }
                 }
             }
         }

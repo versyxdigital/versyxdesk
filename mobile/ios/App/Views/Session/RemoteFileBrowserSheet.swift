@@ -48,7 +48,7 @@ struct RemoteFileBrowserSheet: View {
                 List {
                     if let resp = viewModel.fileBrowserState {
                         if !resp.allowed {
-                            Text(resp.error ?? "Remote file browsing isn't available for this connection. Enable it in VersyxDesk Host settings using an Owner access token.")
+                            Text(resp.error ?? l10n.tr(.sessionBrowserUnavailable, fallback: "Remote file browsing isn't available for this connection. Enable it in VersyxDesk Host settings using an Owner access token."))
                                 .font(VersyxTheme.ui(12))
                                 .foregroundStyle(VersyxTheme.warningAmber)
                                 .listRowBackground(VersyxTheme.surface)
@@ -110,13 +110,13 @@ struct RemoteFileBrowserSheet: View {
                                         Button(role: .destructive) {
                                             deletingEntry = entry
                                         } label: {
-                                            Label("Delete", systemImage: "trash")
+                                            Label(l10n.common(.delete, fallback: "Delete"), systemImage: "trash")
                                         }
                                         Button {
                                             renameDraft = entry.name
                                             renamingEntry = entry
                                         } label: {
-                                            Label("Rename", systemImage: "pencil")
+                                            Label(l10n.common(.rename, fallback: "Rename"), systemImage: "pencil")
                                         }
                                         .tint(VersyxTheme.hover)
                                     }
@@ -155,7 +155,7 @@ struct RemoteFileBrowserSheet: View {
                     }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
+                    Button(l10n.common(.done, fallback: "Done")) { dismiss() }
                 }
             }
         }
@@ -172,39 +172,45 @@ struct RemoteFileBrowserSheet: View {
                 )
             }
         }
-        .alert("New Folder", isPresented: $showNewFolderAlert) {
-            TextField("Folder name", text: $newFolderName)
-            Button("Create") {
+        .alert(l10n.tr(.sessionBrowserNewFolder, fallback: "New Folder"), isPresented: $showNewFolderAlert) {
+            TextField(l10n.tr(.sessionBrowserFolderName, fallback: "Folder name"), text: $newFolderName)
+            Button(l10n.common(.create, fallback: "Create")) {
                 Task { await viewModel.createRemoteFolder(name: newFolderName) }
             }
-            Button("Cancel", role: .cancel) {}
+            Button(l10n.common(.cancel, fallback: "Cancel"), role: .cancel) {}
         }
         .alert(
-            "Rename Entry",
+            l10n.tr(.sessionBrowserRenameTitle, fallback: "Rename Entry"),
             isPresented: Binding(get: { renamingEntry != nil }, set: { if !$0 { renamingEntry = nil } }),
             presenting: renamingEntry
         ) { entry in
-            TextField("New name", text: $renameDraft)
-            Button("Rename") {
+            TextField(l10n.tr(.sessionBrowserNewName, fallback: "New name"), text: $renameDraft)
+            Button(l10n.common(.rename, fallback: "Rename")) {
                 let full = joinWindowsPath(dir: viewModel.fileBrowserState?.currentPath ?? "", name: entry.name)
                 Task { await viewModel.renameRemoteEntry(fullPath: full, newName: renameDraft) }
                 renamingEntry = nil
             }
-            Button("Cancel", role: .cancel) { renamingEntry = nil }
+            Button(l10n.common(.cancel, fallback: "Cancel"), role: .cancel) { renamingEntry = nil }
         }
         .alert(
-            "Delete Remote Entry?",
+            l10n.tr(.sessionBrowserDeleteTitle, fallback: "Delete Remote Entry?"),
             isPresented: Binding(get: { deletingEntry != nil }, set: { if !$0 { deletingEntry = nil } }),
             presenting: deletingEntry
         ) { entry in
-            Button("Delete", role: .destructive) {
+            Button(l10n.common(.delete, fallback: "Delete"), role: .destructive) {
                 let full = joinWindowsPath(dir: viewModel.fileBrowserState?.currentPath ?? "", name: entry.name)
                 Task { await viewModel.deleteRemoteEntry(fullPath: full) }
                 deletingEntry = nil
             }
-            Button("Cancel", role: .cancel) { deletingEntry = nil }
+            Button(l10n.common(.cancel, fallback: "Cancel"), role: .cancel) { deletingEntry = nil }
         } message: { entry in
-            Text("Permanently remove \(entry.name) on \(viewModel.host.name)?")
+            Text(
+                l10n.trFmt(
+                    .sessionBrowserDeleteMessage,
+                    fallback: "Permanently remove {name} on {host}?",
+                    args: [("name", entry.name), ("host", viewModel.host.name)]
+                )
+            )
         }
         .onChange(of: vault.isLocked) { _, locked in
             if locked { dismiss() }

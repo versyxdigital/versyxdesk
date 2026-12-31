@@ -28,11 +28,11 @@ struct DisplayRevertBanner: View {
 
             Spacer(minLength: 4)
 
-            Button("Keep", action: onKeep)
+            Button(l10n.tr(.commonKeep, fallback: "Keep"), action: onKeep)
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
 
-            Button("Revert", action: onRevert)
+            Button(l10n.tr(.commonRevert, fallback: "Revert"), action: onRevert)
                 .buttonStyle(.bordered)
                 .tint(VersyxTheme.warningAmber)
                 .controlSize(.small)

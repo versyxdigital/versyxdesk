@@ -27,11 +27,11 @@ struct DisplaySettingsSheet: View {
                                 HStack {
                                     VStack(alignment: .leading, spacing: 2) {
                                         HStack(spacing: 6) {
-                                            Text("Display \(mon.index + 1)")
+                                            Text(l10n.trFmt(.sessionDisplayNum, fallback: "Display {num}", args: [("num", String(mon.index + 1))]))
                                                 .font(VersyxTheme.ui(14, weight: .semibold))
                                                 .foregroundStyle(VersyxTheme.textPrimary)
                                             if mon.isPrimary {
-                                                VersyxBadge(text: "PRIMARY", tint: VersyxTheme.textSecondary)
+                                                VersyxBadge(text: l10n.tr(.sessionDisplayPrimary, fallback: "PRIMARY"), tint: VersyxTheme.textSecondary)
                                             }
                                             if mon.isHdr {
                                                 VersyxBadge(text: "HDR", tint: VersyxTheme.warningAmber)
@@ -54,7 +54,7 @@ struct DisplaySettingsSheet: View {
                 }
 
                 if viewModel.capabilities.displayResizeAllowed && viewModel.capabilities.isOwnerScope {
-                    Section("Dynamic Display Resize") {
+                    Section(l10n.tr(.sessionDisplayResizeHeader, fallback: "Dynamic Display Resize")) {
                         Button {
                             Task {
                                 await viewModel.matchMobileDisplay()
@@ -74,19 +74,19 @@ struct DisplaySettingsSheet: View {
                         }
                         .listRowBackground(VersyxTheme.surface)
 
-                        Picker("DPI Scale", selection: $selectedDpi) {
+                        Picker(l10n.tr(.sessionDisplayDpiScale, fallback: "DPI Scale"), selection: $selectedDpi) {
                             ForEach(dpiOptions, id: \.self) { dpi in
                                 Text("\(dpi)%").tag(dpi)
                             }
                         }
                         .listRowBackground(VersyxTheme.surface)
 
-                        Toggle("Auto-restore on disconnect", isOn: $autoRestoreOnDisconnect)
+                        Toggle(l10n.tr(.sessionDisplayAutoRestore, fallback: "Auto-restore on disconnect"), isOn: $autoRestoreOnDisconnect)
                             .tint(VersyxTheme.liveGreen)
                             .listRowBackground(VersyxTheme.surface)
 
                         if viewModel.displayModeResponse?.modified == true {
-                            Button("Restore Original Resolution") {
+                            Button(l10n.tr(.sessionDisplayRestoreOriginal, fallback: "Restore Original Resolution")) {
                                 Task { await viewModel.restoreDisplayMode() }
                             }
                             .foregroundStyle(VersyxTheme.warningAmber)
@@ -95,7 +95,7 @@ struct DisplaySettingsSheet: View {
                     }
 
                     if let modes = viewModel.displayModeResponse?.supportedModes, !modes.isEmpty {
-                        Section("Supported Modes") {
+                        Section(l10n.tr(.sessionDisplaySupportedModes, fallback: "Supported Modes")) {
                             ForEach(modes.prefix(24)) { mode in
                                 Button {
                                     Task {
@@ -125,7 +125,7 @@ struct DisplaySettingsSheet: View {
                     }
                 } else {
                     Section {
-                        Text("Display resizing isn't available for this connection. Enable it in VersyxDesk Host settings using an Owner access token.")
+                        Text(l10n.tr(.sessionDisplayResizeUnavailable, fallback: "Display resizing isn't available for this connection. Enable it in VersyxDesk Host settings using an Owner access token."))
                             .font(VersyxTheme.ui(12))
                             .foregroundStyle(VersyxTheme.textSecondary)
                     }
@@ -139,7 +139,7 @@ struct DisplaySettingsSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
+                    Button(l10n.common(.done, fallback: "Done")) { dismiss() }
                 }
             }
         }

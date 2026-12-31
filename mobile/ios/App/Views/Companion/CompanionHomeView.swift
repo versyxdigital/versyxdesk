@@ -79,6 +79,7 @@ struct CompanionHomeView: View {
             }
         )) {
             companionPairingSheet
+                .environment(\.locale, l10n.swiftUILocale)
         }
         .sheet(isPresented: Binding(
             get: { selectedThreadId != nil },
@@ -90,6 +91,8 @@ struct CompanionHomeView: View {
                     threadId: tid
                 )
                 .environmentObject(vault)
+                .environmentObject(l10n)
+                .environment(\.locale, l10n.swiftUILocale)
             }
         }
         .sheet(item: $selectedPlaybook, onDismiss: {
@@ -111,6 +114,8 @@ struct CompanionHomeView: View {
                 }
             )
             .environmentObject(vault)
+            .environmentObject(l10n)
+            .environment(\.locale, l10n.swiftUILocale)
         }
         .sheet(item: $selectedBoardSession) { sess in
             CompanionBoardView(
@@ -119,6 +124,8 @@ struct CompanionHomeView: View {
                 hostName: sess.hostName
             )
             .environmentObject(vault)
+            .environmentObject(l10n)
+            .environment(\.locale, l10n.swiftUILocale)
         }
         .onChange(of: vault.isLocked) { _, locked in
             if locked {
@@ -172,7 +179,7 @@ struct CompanionHomeView: View {
                             resetPairingDraftFields()
                             showPairManualSheet = true
                         } label: {
-                            Label("Paste Link", systemImage: "link")
+                            Label(l10n.tr(.qrPasteLink, fallback: "Paste Link"), systemImage: "link")
                                 .lineLimit(1)
                                 .frame(maxWidth: .infinity)
                         }
@@ -188,11 +195,11 @@ struct CompanionHomeView: View {
             }
 
             Section {
-                setupStepRow(number: "1", text: "Open the VersyxDesk app on your Windows PC (not VersyxDesk Host)")
-                setupStepRow(number: "2", text: "Go to Security Vault → Mobile Companion and choose LAN & Tailscale")
-                setupStepRow(number: "3", text: "Turn on Mobile Companion and scan the pairing QR code")
+                setupStepRow(number: "1", text: l10n.tr(.companionPairStep1, fallback: "Open the VersyxDesk app on your Windows PC (not VersyxDesk Host)"))
+                setupStepRow(number: "2", text: l10n.tr(.companionPairStep2, fallback: "Go to Security Vault → Mobile Companion and choose LAN & Tailscale"))
+                setupStepRow(number: "3", text: l10n.tr(.companionPairStep3, fallback: "Turn on Mobile Companion and scan the pairing QR code"))
             } header: {
-                sectionTitle("How to pair")
+                sectionTitle(l10n.tr(.companionHowToPair, fallback: "How to pair"))
             }
             .listRowBackground(VersyxTheme.groupedBackground)
         }
@@ -288,7 +295,10 @@ struct CompanionHomeView: View {
                     Button(role: .destructive) {
                         Task { await companionStore.deleteCompanion(id: current.id) }
                     } label: {
-                        Label("Unpair \(current.name)", systemImage: "trash")
+                        Label(
+                            l10n.trFmt(.companionUnpairName, fallback: "Unpair {name}", args: [("name", current.name)]),
+                            systemImage: "trash"
+                        )
                     }
                 }
             } label: {
@@ -327,7 +337,7 @@ struct CompanionHomeView: View {
             .buttonStyle(.plain)
 
             if companionStore.connectionState.isConnected {
-                Button("Disconnect", role: .destructive) {
+                Button(l10n.common(.disconnect, fallback: "Disconnect"), role: .destructive) {
                     Task { await companionStore.disconnect(logoutRemote: false) }
                 }
                 .frame(minHeight: 34)
@@ -336,7 +346,7 @@ struct CompanionHomeView: View {
                     Task { await companionStore.connect() }
                 } label: {
                     HStack {
-                        Text("Connect")
+                        Text(l10n.tr(.commonConnect, fallback: "Connect"))
                         Spacer()
                         if case .connecting = companionStore.connectionState {
                             ProgressView()
@@ -350,7 +360,7 @@ struct CompanionHomeView: View {
                 .frame(minHeight: 34)
             }
         } header: {
-            sectionTitle("Desktop")
+            sectionTitle(l10n.tr(.companionSectionDesktop, fallback: "Desktop"))
         }
         .listRowBackground(VersyxTheme.groupedBackground)
     }
@@ -362,7 +372,7 @@ struct CompanionHomeView: View {
             Section {
                 HStack(spacing: 10) {
                     ProgressView()
-                    Text("Connecting securely to your desktop…")
+                    Text(l10n.tr(.companionConnectingDesktop, fallback: "Connecting securely to your desktop…"))
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
@@ -394,7 +404,7 @@ struct CompanionHomeView: View {
                     Text(l10n.tr(.companionDesktopVaultLocked, fallback: "Desktop Security Vault Locked"))
                         .font(.body.weight(.medium))
                         .foregroundStyle(VersyxTheme.warningAmber)
-                    Text("VersyxDesk is locked on your PC. Unlock it there, then tap Reconnect.")
+                    Text(l10n.tr(.companionVaultLockedHelp, fallback: "VersyxDesk is locked on your PC. Unlock it there, then tap Reconnect."))
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
@@ -403,7 +413,7 @@ struct CompanionHomeView: View {
                     .foregroundStyle(VersyxTheme.warningAmber)
             }
 
-            Button("Reconnect") {
+            Button(l10n.common(.reconnect, fallback: "Reconnect")) {
                 Task { await companionStore.connect() }
             }
             .frame(minHeight: 34)
@@ -429,13 +439,13 @@ struct CompanionHomeView: View {
                                     .lineLimit(2)
                             }
                             Spacer()
-                            Text(approval.kind == .mcpCall ? "MCP" : "Agent")
+                            Text(approval.kind == .mcpCall ? "MCP" : l10n.tr(.companionAgent, fallback: "Agent"))
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(VersyxTheme.warningAmber)
                         }
 
                         if let violation = approval.guardrailViolation, !violation.isEmpty {
-                            Text("Guardrail: \(violation)")
+                            Text(l10n.trFmt(.companionGuardrail, fallback: "Guardrail: {violation}", args: [("violation", violation)]))
                                 .font(.footnote)
                                 .foregroundStyle(VersyxTheme.warningAmber)
                         }
@@ -490,7 +500,7 @@ struct CompanionHomeView: View {
 
         Section {
             if sessions.isEmpty {
-                Text("No remote desktop sessions are open on your PC right now.")
+                Text(l10n.tr(.companionNoLiveSessions, fallback: "No remote desktop sessions are open on your PC right now."))
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             } else {
@@ -520,10 +530,10 @@ struct CompanionHomeView: View {
                                 .foregroundStyle(Color.accentColor)
                                 .frame(width: 24)
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("Shared Board")
+                                Text(l10n.tr(.companionSharedBoard, fallback: "Shared Board"))
                                     .font(.body)
                                     .foregroundStyle(.primary)
-                                Text("View notes and guide active agents")
+                                Text(l10n.tr(.companionSharedBoardSub, fallback: "View notes and guide active agents"))
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -546,10 +556,10 @@ struct CompanionHomeView: View {
                                 .foregroundStyle(VersyxTheme.warningAmber)
                                 .frame(width: 24)
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("Take Over Control")
+                                Text(l10n.tr(.companionTakeOver, fallback: "Take Over Control"))
                                     .font(.body)
                                     .foregroundStyle(VersyxTheme.warningAmber)
-                                Text("Pause agents and switch back to manual control")
+                                Text(l10n.tr(.companionTakeOverSub, fallback: "Pause agents and switch back to manual control"))
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -568,11 +578,11 @@ struct CompanionHomeView: View {
                         .controlSize(.small)
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 6) {
-                            Text(run.agentLabel ?? "Agent")
+                            Text(run.agentLabel ?? l10n.tr(.companionAgent, fallback: "Agent"))
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(VersyxTheme.liveGreen)
                             if run.stepCount > 0 {
-                                Text("Step \(run.stepCount)")
+                                Text(l10n.trFmt(.companionStepNum, fallback: "Step {count}", args: [("count", String(run.stepCount))]))
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -586,13 +596,13 @@ struct CompanionHomeView: View {
                     }
                     Spacer()
                     if let tid = run.threadId, !tid.isEmpty {
-                        Button("Open") {
+                        Button(l10n.tr(.commonOpen, fallback: "Open")) {
                             selectedThreadId = tid
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                     }
-                    Button("Stop", role: .destructive) {
+                    Button(l10n.tr(.commonStop, fallback: "Stop"), role: .destructive) {
                         Task { await companionStore.stopRuns(sessionId: run.sessionId, runId: run.runId, all: false) }
                     }
                     .buttonStyle(.bordered)
@@ -607,7 +617,7 @@ struct CompanionHomeView: View {
                 .frame(minHeight: 34)
             }
         } header: {
-            sectionTitle("Live sessions & agents")
+            sectionTitle(l10n.tr(.companionSectionLiveSessions, fallback: "Live sessions & agents"))
         }
         .listRowBackground(VersyxTheme.groupedBackground)
     }
@@ -615,7 +625,7 @@ struct CompanionHomeView: View {
     private var threadsSection: some View {
         Section {
             if companionStore.threads.isEmpty {
-                Text("No AI Co-Pilot threads yet.")
+                Text(l10n.tr(.companionNoThreads, fallback: "No AI Co-Pilot threads yet."))
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             } else {
@@ -654,12 +664,12 @@ struct CompanionHomeView: View {
                         }
                     }
                 } label: {
-                    Label("New Thread", systemImage: "plus")
+                    Label(l10n.tr(.companionNewThread, fallback: "New Thread"), systemImage: "plus")
                 }
                 .frame(minHeight: 34)
             }
         } header: {
-            sectionTitle("Threads")
+            sectionTitle(l10n.tr(.companionSectionThreads, fallback: "Threads"))
         }
         .listRowBackground(VersyxTheme.groupedBackground)
     }
@@ -678,7 +688,7 @@ struct CompanionHomeView: View {
                             .padding(.top, 2)
 
                         VStack(alignment: .leading, spacing: 3) {
-                            Text(run.goal ?? run.agentLabel ?? "Agent run")
+                            Text(run.goal ?? run.agentLabel ?? l10n.tr(.companionAgentRun, fallback: "Agent run"))
                                 .font(.subheadline.weight(.medium))
                                 .foregroundStyle(.primary)
                                 .lineLimit(1)
@@ -717,7 +727,7 @@ struct CompanionHomeView: View {
                     }
                 }
             } header: {
-                sectionTitle("Recent runs")
+                sectionTitle(l10n.tr(.companionSectionRecentRuns, fallback: "Recent runs"))
             }
             .listRowBackground(VersyxTheme.groupedBackground)
         }
@@ -752,7 +762,7 @@ struct CompanionHomeView: View {
                     .buttonStyle(.plain)
                 }
             } header: {
-                sectionTitle("Playbooks")
+                sectionTitle(l10n.tr(.companionSectionPlaybooks, fallback: "Playbooks"))
             }
             .listRowBackground(VersyxTheme.groupedBackground)
         }
@@ -765,7 +775,7 @@ struct CompanionHomeView: View {
                 ForEach(companionStore.recentAlerts.prefix(10)) { alert in
                     VStack(alignment: .leading, spacing: 4) {
                         HStack {
-                            Text(alert.watcherName ?? "Watcher")
+                            Text(alert.watcherName ?? l10n.tr(.companionWatcher, fallback: "Watcher"))
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(VersyxTheme.warningAmber)
                             Spacer()
@@ -782,7 +792,7 @@ struct CompanionHomeView: View {
                     .padding(.vertical, 2)
                 }
             } header: {
-                sectionTitle("Region watcher alerts")
+                sectionTitle(l10n.tr(.companionSectionAlerts, fallback: "Region watcher alerts"))
             }
             .listRowBackground(VersyxTheme.groupedBackground)
         }
@@ -829,7 +839,11 @@ struct CompanionHomeView: View {
                                 Text(pairingNameDraft.isEmpty ? (draft.name ?? draft.host) : pairingNameDraft)
                                     .font(.title2.weight(.bold))
                                     .foregroundStyle(.primary)
-                                Text(scannedDraftNeedsSsh ? "Loopback address detected" : "Details added from pairing link")
+                                Text(
+                                    scannedDraftNeedsSsh
+                                        ? l10n.tr(.companionLoopbackDetected, fallback: "Loopback address detected")
+                                        : l10n.tr(.editorPairingAdded, fallback: "Details added from pairing link")
+                                )
                                     .font(.subheadline)
                                     .foregroundStyle(.secondary)
                             }
@@ -842,7 +856,7 @@ struct CompanionHomeView: View {
                     if scannedDraftNeedsSsh {
                         Section {
                             Label {
-                                Text("Your PC is currently set to Loopback (127.0.0.1), which requires an SSH jump host. For direct Wi-Fi or Tailscale pairing, open VersyxDesk on your PC → Security Vault → Mobile Companion, select LAN & Tailscale, and scan a new QR code — or enter your SSH jump host below.")
+                                Text(l10n.tr(.companionLoopbackHelp, fallback: "Your PC is currently set to Loopback (127.0.0.1), which requires an SSH jump host. For direct Wi-Fi or Tailscale pairing, open VersyxDesk on your PC → Security Vault → Mobile Companion, select LAN & Tailscale, and scan a new QR code — or enter your SSH jump host below."))
                                     .font(.subheadline)
                                     .foregroundStyle(.secondary)
                             } icon: {
@@ -854,16 +868,16 @@ struct CompanionHomeView: View {
                     }
 
                     Section {
-                        LabeledContent("Name") {
-                            TextField("Desktop", text: $pairingNameDraft)
+                        LabeledContent(l10n.tr(.editorFieldName, fallback: "Name")) {
+                            TextField(l10n.tr(.companionSectionDesktop, fallback: "Desktop"), text: $pairingNameDraft)
                                 .multilineTextAlignment(.trailing)
                                 .foregroundStyle(.secondary)
                         }
                         .frame(minHeight: 34)
-                        LabeledContent("Address", value: "\(draft.host):\(draft.port)")
+                        LabeledContent(l10n.tr(.editorFieldAddress, fallback: "Address"), value: "\(draft.host):\(draft.port)")
                             .frame(minHeight: 34)
                     } header: {
-                        sectionTitle("Desktop")
+                        sectionTitle(l10n.tr(.companionSectionDesktop, fallback: "Desktop"))
                     }
                     .listRowBackground(VersyxTheme.groupedBackground)
 
@@ -876,16 +890,16 @@ struct CompanionHomeView: View {
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             .lineLimit(2...5)
-                        LabeledContent("Name") {
-                            TextField("Optional", text: $pairingNameDraft)
+                        LabeledContent(l10n.tr(.editorFieldName, fallback: "Name")) {
+                            TextField(l10n.tr(.commonOptional, fallback: "Optional"), text: $pairingNameDraft)
                                 .multilineTextAlignment(.trailing)
                                 .foregroundStyle(.secondary)
                         }
                         .frame(minHeight: 34)
                     } header: {
-                        sectionTitle("Pairing link")
+                        sectionTitle(l10n.tr(.companionSectionPairingLink, fallback: "Pairing link"))
                     } footer: {
-                        Text("Copy the pairing link from VersyxDesk on your Windows PC under Security Vault → Mobile Companion.")
+                        Text(l10n.tr(.companionPairingLinkFooter, fallback: "Copy the pairing link from VersyxDesk on your Windows PC under Security Vault → Mobile Companion."))
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
@@ -912,14 +926,14 @@ struct CompanionHomeView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") {
+                    Button(l10n.common(.cancel, fallback: "Cancel")) {
                         companionStore.pendingPairingDraft = nil
                         showPairManualSheet = false
                         resetPairingDraftFields()
                     }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Save") {
+                    Button(l10n.common(.save, fallback: "Save")) {
                         savePairing()
                     }
                     .fontWeight(.semibold)
@@ -949,8 +963,8 @@ struct CompanionHomeView: View {
 
     private var companionSshSection: some View {
         Section {
-            LabeledContent("Jump host") {
-                TextField("Required", text: $sshJumpHost)
+            LabeledContent(l10n.tr(.editorFieldJumpHost, fallback: "Jump host")) {
+                TextField(l10n.tr(.commonRequired, fallback: "Required"), text: $sshJumpHost)
                     .multilineTextAlignment(.trailing)
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
@@ -958,7 +972,7 @@ struct CompanionHomeView: View {
             }
             .frame(minHeight: 34)
 
-            LabeledContent("SSH port") {
+            LabeledContent(l10n.tr(.editorFieldSshPort, fallback: "SSH port")) {
                 TextField("22", text: $sshJumpPortText)
                     .multilineTextAlignment(.trailing)
                     .keyboardType(.numberPad)
@@ -966,8 +980,8 @@ struct CompanionHomeView: View {
             }
             .frame(minHeight: 34)
 
-            LabeledContent("Username") {
-                TextField("Required", text: $sshUsername)
+            LabeledContent(l10n.tr(.editorFieldUsername, fallback: "Username")) {
+                TextField(l10n.tr(.commonRequired, fallback: "Required"), text: $sshUsername)
                     .multilineTextAlignment(.trailing)
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
@@ -975,7 +989,7 @@ struct CompanionHomeView: View {
             }
             .frame(minHeight: 34)
 
-            Picker("Authentication", selection: $sshAuthMethod) {
+            Picker(l10n.tr(.editorFieldAuth, fallback: "Authentication"), selection: $sshAuthMethod) {
                 ForEach(SshAuthKind.allCases, id: \.self) { kind in
                     Text(kind.label).tag(kind)
                 }
@@ -988,30 +1002,30 @@ struct CompanionHomeView: View {
                 Button {
                     showPemImporter = true
                 } label: {
-                    LabeledContent("Private key") {
-                        Text(sshPrivateKeyPem.isEmpty ? "Import file…" : "Key loaded")
+                    LabeledContent(l10n.tr(.editorFieldPrivateKey, fallback: "Private key")) {
+                        Text(sshPrivateKeyPem.isEmpty ? l10n.tr(.editorImportFile, fallback: "Import file…") : l10n.tr(.editorKeyLoaded, fallback: "Key loaded"))
                             .foregroundStyle(sshPrivateKeyPem.isEmpty ? Color.accentColor : VersyxTheme.liveGreen)
                     }
                 }
                 .frame(minHeight: 34)
 
-                LabeledContent("Key passphrase") {
-                    SecureField("Optional", text: $sshKeyPassphrase)
+                LabeledContent(l10n.tr(.editorFieldKeyPassphrase, fallback: "Key passphrase")) {
+                    SecureField(l10n.tr(.commonOptional, fallback: "Optional"), text: $sshKeyPassphrase)
                         .multilineTextAlignment(.trailing)
                         .foregroundStyle(.secondary)
                 }
                 .frame(minHeight: 34)
             } else {
-                LabeledContent("SSH password") {
-                    SecureField("Required", text: $sshPassword)
+                LabeledContent(l10n.tr(.editorFieldSshPassword, fallback: "SSH password")) {
+                    SecureField(l10n.tr(.commonRequired, fallback: "Required"), text: $sshPassword)
                         .multilineTextAlignment(.trailing)
                         .foregroundStyle(.secondary)
                 }
                 .frame(minHeight: 34)
             }
 
-            LabeledContent("Server fingerprint") {
-                TextField("Optional", text: $sshPinnedHostKey)
+            LabeledContent(l10n.tr(.editorFieldServerFingerprint, fallback: "Server fingerprint")) {
+                TextField(l10n.tr(.commonOptional, fallback: "Optional"), text: $sshPinnedHostKey)
                     .multilineTextAlignment(.trailing)
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
@@ -1023,7 +1037,7 @@ struct CompanionHomeView: View {
                 Task { await probeCompanionSshKey() }
             } label: {
                 HStack {
-                    Text("Verify server key")
+                    Text(l10n.tr(.editorVerifyServerKey, fallback: "Verify server key"))
                     Spacer()
                     if isProbingSshKey { ProgressView() }
                 }
@@ -1031,7 +1045,7 @@ struct CompanionHomeView: View {
             .disabled(sshJumpHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isProbingSshKey)
             .frame(minHeight: 34)
         } header: {
-            sectionTitle("SSH jump host")
+            sectionTitle(l10n.tr(.editorSshJumpHost, fallback: "SSH jump host"))
         }
         .listRowBackground(VersyxTheme.groupedBackground)
     }
@@ -1054,14 +1068,14 @@ struct CompanionHomeView: View {
             let probe = try await coreBridge.probeSshHostKey(jumpHost: host, jumpPort: port, timeoutMs: 5000)
             sshPinnedHostKey = probe.fingerprintSha256
         } catch {
-            pairError = "Couldn't verify SSH server: \(error.localizedDescription)"
+            pairError = l10n.trFmt(.editorErrSshVerify, fallback: "Couldn't verify SSH server: {error}", args: [("error", error.localizedDescription)])
         }
     }
 
     private func importCompanionPemKey(_ result: Result<[URL], Error>) {
         switch result {
         case .failure(let err):
-            pairError = "Could not import private key: \(err.localizedDescription)"
+            pairError = l10n.trFmt(.editorErrKeyImport, fallback: "Could not import private key: {error}", args: [("error", err.localizedDescription)])
         case .success(let urls):
             guard let url = urls.first else { return }
             let accessed = url.startAccessingSecurityScopedResource()
@@ -1069,16 +1083,16 @@ struct CompanionHomeView: View {
             do {
                 let data = try Data(contentsOf: url)
                 guard data.count <= SavedHostSecrets.maxSshPrivateKeyBytes else {
-                    pairError = "Private key file is too large (maximum 1 MB)."
+                    pairError = l10n.tr(.editorErrKeyTooLarge, fallback: "Private key file is too large (maximum 1 MB).")
                     return
                 }
                 guard let pem = String(data: data, encoding: .utf8), !pem.isEmpty else {
-                    pairError = "Selected file isn't a valid private key."
+                    pairError = l10n.tr(.editorErrKeyInvalid, fallback: "Selected file isn't a valid private key.")
                     return
                 }
                 sshPrivateKeyPem = pem
             } catch {
-                pairError = "Failed reading private key file: \(error.localizedDescription)"
+                pairError = l10n.trFmt(.editorErrKeyRead, fallback: "Failed reading private key file: {error}", args: [("error", error.localizedDescription)])
             }
         }
     }
@@ -1092,7 +1106,7 @@ struct CompanionHomeView: View {
             } else {
                 let parsed = try missionStore.handleIncomingCompanionUri(manualPairUri)
                 guard let parsed else {
-                    pairError = "Please paste a valid pairing link from VersyxDesk Desktop."
+                    pairError = l10n.tr(.companionErrInvalidLink, fallback: "Please paste a valid pairing link from VersyxDesk Desktop.")
                     return
                 }
                 draft = parsed

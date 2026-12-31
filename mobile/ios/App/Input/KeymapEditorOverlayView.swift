@@ -71,6 +71,7 @@ struct KeymapEditorOverlayView: View {
             )
             .environmentObject(l10n)
             .environmentObject(vault)
+            .environment(\.locale, l10n.swiftUILocale)
         }
         .confirmationDialog(
             l10n.tr(.keymapAddControl, fallback: "Add Control"),
@@ -105,7 +106,7 @@ struct KeymapEditorOverlayView: View {
             Button(l10n.tr(.keymapControlTouchLook, fallback: "Touch-Look Pad")) {
                 addControl(.touchLookPad(width: 0.35, height: 0.45, sensitivity: 1.0, invertY: false))
             }
-            Button("Cancel", role: .cancel) {}
+            Button(l10n.common(.cancel, fallback: "Cancel"), role: .cancel) {}
         }
         .fileImporter(isPresented: $showImporter, allowedContentTypes: [.vxdKeymap, .json]) { result in
             switch result {
@@ -117,7 +118,7 @@ struct KeymapEditorOverlayView: View {
                     do {
                         let imported = try keymapStore.importProfileJson(json)
                         workingProfile = imported
-                        editorMessage = "Imported \(imported.name)"
+                        editorMessage = l10n.trFmt(.keymapImportedName, fallback: "Imported {name}", args: [("name", imported.name)])
                     } catch {
                         editorMessage = error.localizedDescription
                     }
@@ -158,7 +159,11 @@ struct KeymapEditorOverlayView: View {
                         workingProfile = blank
                     }
                 }
-                Button(workingProfile.hostId == viewModel.host.id ? "Unbind from Host" : "Bind to This Host") {
+                Button(
+                    workingProfile.hostId == viewModel.host.id
+                        ? l10n.tr(.keymapUnbindHost, fallback: "Unbind from Host")
+                        : l10n.tr(.keymapBindHost, fallback: "Bind to This Host")
+                ) {
                     let nextHostId: String? = workingProfile.hostId == viewModel.host.id ? nil : viewModel.host.id
                     workingProfile.hostId = nextHostId
                     try? keymapStore.bindProfile(workingProfile.id, toHostId: nextHostId)
@@ -240,7 +245,7 @@ struct KeymapEditorOverlayView: View {
                     .font(VersyxTheme.mono(10, weight: .semibold))
                     .foregroundStyle(VersyxTheme.textPrimary)
                     .lineLimit(1)
-                Text("Tap to edit")
+                Text(l10n.tr(.commonTapToEdit, fallback: "Tap to edit"))
                     .font(VersyxTheme.ui(9))
                     .foregroundStyle(VersyxTheme.textSecondary)
             }
@@ -271,7 +276,11 @@ struct KeymapEditorOverlayView: View {
 
     private func addControl(_ kind: KeymapControlKindModel) {
         guard workingProfile.controls.count < KeymapProfileModel.maxControls else {
-            editorMessage = "Maximum \(KeymapProfileModel.maxControls) controls per profile."
+            editorMessage = l10n.trFmt(
+                .keymapMaxControls,
+                fallback: "Maximum {max} controls per profile.",
+                args: [("max", String(KeymapProfileModel.maxControls))]
+            )
             return
         }
         let ctrl = KeymapControlModel(

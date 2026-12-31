@@ -2337,6 +2337,143 @@ fn mobile_i18n_76_mobile_keys_across_all_12_locales() {
     assert_ne!(pl2, pl5);
 }
 
+#[test]
+fn mobile_i18n_all_425_mobile_and_shared_common_keys_across_all_12_locales() {
+    use versyxdesk_core::i18n::MsgKey;
+
+    const SHARED_COMMON_KEYS: &[&str] = &[
+        "common.on",
+        "common.off",
+        "common.cancel",
+        "common.close",
+        "common.done",
+        "common.copy",
+        "common.copied",
+        "common.retry",
+        "common.apply",
+        "common.refresh",
+        "common.password",
+        "common.save",
+        "common.clear",
+        "common.send",
+        "common.delete",
+        "common.rename",
+        "common.create",
+        "common.approve",
+        "common.deny",
+        "common.restart",
+        "common.paste",
+        "common.connecting_host",
+        "common.reconnecting_host",
+        "common.disconnected_host",
+        "common.online",
+        "common.sleeping",
+        "common.offline",
+        "common.connected",
+        "common.connecting",
+        "common.reconnecting",
+        "common.disconnected",
+        "common.reconnect",
+        "common.disconnect",
+        "common.untagged",
+        "common.token_role.owner",
+        "common.token_role.support_guest",
+        "common.token_role.ai_agent",
+        "common.token_role.view_only",
+        "common.token_role.custom",
+    ];
+    assert_eq!(SHARED_COMMON_KEYS.len(), 39);
+
+    let mobile_keys: Vec<&str> = MsgKey::ALL
+        .iter()
+        .map(|k| k.key())
+        .filter(|s| s.starts_with("mobile."))
+        .collect();
+    assert_eq!(
+        mobile_keys.len(),
+        425,
+        "Expected exactly 425 mobile.* keys in versyxdesk-core to match Swift MobileI18nKey"
+    );
+
+    const PLURAL_MOBILE_KEYS: &[&str] = &[
+        "mobile.session.share_queue_ready",
+        "mobile.companion.pending_approvals",
+        "mobile.hosts.backup_imported_count",
+        "mobile.backup.skipped_sandbox",
+        "mobile.backup.restored_count",
+        "mobile.companion.steps_count",
+        "mobile.companion.actions_count",
+        "mobile.companion.playbook_steps_progress",
+    ];
+
+    let locales = i18n_supported_locales("en".into());
+    assert_eq!(locales.len(), 12);
+
+    for loc in &locales {
+        for &key in &mobile_keys {
+            if PLURAL_MOBILE_KEYS.contains(&key) {
+                let extra = if key == "mobile.companion.playbook_steps_progress" {
+                    vec![MobileKeyValueArg {
+                        key: "done".into(),
+                        value: "2".into(),
+                    }]
+                } else {
+                    vec![]
+                };
+                for count in [1u64, 2, 5] {
+                    let rendered =
+                        i18n_t_plural(loc.bcp47.clone(), key.into(), count, extra.clone())
+                            .unwrap_or_else(|e| {
+                                panic!("Missing plural {key} in {}: {e}", loc.bcp47)
+                            });
+                    assert!(
+                        !rendered.trim().is_empty() && !rendered.contains("{count}"),
+                        "Bad plural output for {key} ({count}) in {}: {rendered}",
+                        loc.bcp47
+                    );
+                }
+            } else {
+                let rendered = i18n_t(loc.bcp47.clone(), key.into())
+                    .unwrap_or_else(|e| panic!("Missing {key} in {}: {e}", loc.bcp47));
+                assert!(
+                    !rendered.trim().is_empty(),
+                    "Empty value for {key} in {}",
+                    loc.bcp47
+                );
+            }
+        }
+
+        for &key in SHARED_COMMON_KEYS {
+            let rendered = i18n_t(loc.bcp47.clone(), key.into())
+                .unwrap_or_else(|e| panic!("Missing shared {key} in {}: {e}", loc.bcp47));
+            assert!(
+                !rendered.trim().is_empty(),
+                "Empty shared value for {key} in {}",
+                loc.bcp47
+            );
+        }
+    }
+
+    // Spot-check Spanish translations across previously untranslated screens (Vault, Add PC, Controls, Companion)
+    for key in [
+        "mobile.hosts.security_vault",
+        "mobile.hosts.backup_restore",
+        "mobile.hosts.add_windows_pc",
+        "mobile.vault.lock_app_now",
+        "mobile.backup.create_backup",
+        "mobile.session.touch_mode",
+        "mobile.session.power_options",
+        "mobile.companion.new_thread",
+    ] {
+        let en = i18n_t("en".into(), key.into()).unwrap();
+        let es = i18n_t("es".into(), key.into()).unwrap();
+        assert_ne!(
+            en, es,
+            "Spanish translation for {key} must differ from English baseline ({en})"
+        );
+    }
+}
+
 #[derive(Default)]
 struct RecordingTransferState {
     progress: Vec<(u64, u64, u64)>,

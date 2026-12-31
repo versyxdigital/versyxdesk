@@ -63,7 +63,7 @@ public enum NativeTransportPreference: String, Codable, CaseIterable, Hashable, 
 
     public var pickerLabel: String {
         switch self {
-        case .auto: return "Automatic"
+        case .auto: return L10n.shared.tr(.commonAutomatic, fallback: "Automatic")
         case .quic: return "QUIC"
         case .tcp: return "TCP"
         }
@@ -78,10 +78,10 @@ public enum RdpSecurityMode: String, Codable, CaseIterable, Hashable, Sendable {
 
     public var label: String {
         switch self {
-        case .any: return "Auto (Any)"
+        case .any: return L10n.shared.tr(.editorRdpSecAny, fallback: "Auto (Any)")
         case .nla: return "NLA (CredSSP)"
         case .tls: return "TLS"
-        case .rdp: return "Standard RDP"
+        case .rdp: return L10n.shared.tr(.editorRdpSecStandard, fallback: "Standard RDP")
         }
     }
 }
@@ -92,8 +92,8 @@ public enum SshAuthKind: String, Codable, CaseIterable, Hashable, Sendable {
 
     public var label: String {
         switch self {
-        case .privateKey: return "Private Key (PEM)"
-        case .password: return "Password"
+        case .privateKey: return L10n.shared.tr(.editorAuthPrivateKey, fallback: "Private Key (PEM)")
+        case .password: return L10n.shared.common(.password, fallback: "Password")
         }
     }
 }
@@ -485,8 +485,8 @@ public enum TouchInputMode: String, Codable, CaseIterable, Hashable, Sendable {
 
     public var label: String {
         switch self {
-        case .trackpad: return "Trackpad"
-        case .directTouch: return "Direct Touch"
+        case .trackpad: return L10n.shared.tr(.inputTrackpad, fallback: "Trackpad")
+        case .directTouch: return L10n.shared.tr(.inputDirectTouch, fallback: "Direct Touch")
         }
     }
 }

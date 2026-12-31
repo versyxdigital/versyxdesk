@@ -7,17 +7,20 @@ import VersyxDeskLogic
 /// explanations of what locking the app does.
 struct SecurityVaultSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var l10n: LocalizationStore
     @ObservedObject var store: MissionControlStore
     @ObservedObject var vault: VaultCoordinator
 
     @State private var errorBanner: String?
 
-    private let timeoutOptions: [(label: String, seconds: Int)] = [
-        ("Immediately", 0),
-        ("1 minute", 60),
-        ("5 minutes", 300),
-        ("15 minutes", 900)
-    ]
+    private var timeoutOptions: [(label: String, seconds: Int)] {
+        [
+            (l10n.tr(.vaultTimeoutImmediately, fallback: "Immediately"), 0),
+            (l10n.tr(.vaultTimeout1m, fallback: "1 minute"), 60),
+            (l10n.tr(.vaultTimeout5m, fallback: "5 minutes"), 300),
+            (l10n.tr(.vaultTimeout15m, fallback: "15 minutes"), 900)
+        ]
+    }
 
     var body: some View {
         NavigationStack {
@@ -51,12 +54,18 @@ struct SecurityVaultSheet: View {
                             }
                         }
                     )) {
-                        Text("Require \(vault.availableBiometry.displayName)")
+                        Text(
+                            l10n.trFmt(
+                                .vaultRequireBiometry,
+                                fallback: "Require {biometry}",
+                                args: [("biometry", vault.availableBiometry.displayName)]
+                            )
+                        )
                     }
                     .frame(minHeight: 34)
 
                     if vault.biometricLockEnabled {
-                        Picker("Auto-lock", selection: Binding(
+                        Picker(l10n.tr(.vaultAutoLock, fallback: "Auto-lock"), selection: Binding(
                             get: { vault.idleTimeoutSeconds },
                             set: { secs in
                                 vault.setIdleTimeoutSeconds(secs)
@@ -64,7 +73,11 @@ struct SecurityVaultSheet: View {
                                     try store.persistCatalog()
                                     errorBanner = nil
                                 } catch {
-                                    errorBanner = "Couldn't save auto-lock setting: \(error.localizedDescription)"
+                                    errorBanner = l10n.trFmt(
+                                        .vaultErrSaveAutolock,
+                                        fallback: "Couldn't save auto-lock setting: {error}",
+                                        args: [("error", error.localizedDescription)]
+                                    )
                                 }
                             }
                         )) {
@@ -76,7 +89,7 @@ struct SecurityVaultSheet: View {
                         .tint(.secondary)
                         .frame(minHeight: 34)
 
-                        Toggle("Disconnect active session", isOn: Binding(
+                        Toggle(l10n.tr(.vaultDisconnectOnLock, fallback: "Disconnect active session"), isOn: Binding(
                             get: { vault.disconnectOnLock },
                             set: { val in
                                 vault.setDisconnectOnLock(val)
@@ -84,16 +97,25 @@ struct SecurityVaultSheet: View {
                                     try store.persistCatalog()
                                     errorBanner = nil
                                 } catch {
-                                    errorBanner = "Couldn't save lock preference: \(error.localizedDescription)"
+                                    errorBanner = l10n.trFmt(
+                                        .vaultErrSaveLockPref,
+                                        fallback: "Couldn't save lock preference: {error}",
+                                        args: [("error", error.localizedDescription)]
+                                    )
                                 }
                             }
                         ))
                         .frame(minHeight: 34)
                     }
                 } header: {
-                    sectionTitle("App lock")
+                    sectionTitle(l10n.tr(.vaultSectionAppLock, fallback: "App lock"))
                 } footer: {
-                    Text("Your saved access tokens, passwords, and SSH keys are stored securely on this device and aren't synced to iCloud. Turning on App Lock also hides your screen in the app switcher.")
+                    Text(
+                        l10n.tr(
+                            .vaultAppLockFooter,
+                            fallback: "Your saved access tokens, passwords, and SSH keys are stored securely on this device and aren't synced to iCloud. Turning on App Lock also hides your screen in the app switcher."
+                        )
+                    )
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
@@ -105,12 +127,18 @@ struct SecurityVaultSheet: View {
                             vault.lockNow()
                             dismiss()
                         } label: {
-                            Label("Lock App Now", systemImage: "lock.fill")
+                            Label(l10n.tr(.vaultLockAppNow, fallback: "Lock App Now"), systemImage: "lock.fill")
                                 .foregroundStyle(VersyxTheme.warningAmber)
                         }
                         .frame(minHeight: 34)
                     } footer: {
-                        Text("Locks VersyxDesk right away and hides your saved computers until you unlock with \(vault.availableBiometry.displayName).")
+                        Text(
+                            l10n.trFmt(
+                                .vaultLockAppFooter,
+                                fallback: "Locks VersyxDesk right away and hides your saved computers until you unlock with {biometry}.",
+                                args: [("biometry", vault.availableBiometry.displayName)]
+                            )
+                        )
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
@@ -119,11 +147,11 @@ struct SecurityVaultSheet: View {
             }
             .scrollContentBackground(.hidden)
             .background(VersyxTheme.stage)
-            .navigationTitle("Security Vault")
+            .navigationTitle(l10n.tr(.hostsSecurityVault, fallback: "Security Vault"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
+                    Button(l10n.common(.done, fallback: "Done")) { dismiss() }
                 }
             }
         }
@@ -150,6 +178,7 @@ struct SecurityVaultSheet: View {
 /// `.vxdbackup` archives compatible with VersyxDesk Desktop and Android.
 struct BackupAndRestoreSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var l10n: LocalizationStore
     @ObservedObject var store: MissionControlStore
     @ObservedObject var vault: VaultCoordinator
 
@@ -215,11 +244,11 @@ struct BackupAndRestoreSheet: View {
             }
             .scrollContentBackground(.hidden)
             .background(VersyxTheme.stage)
-            .navigationTitle("Backup & Restore")
+            .navigationTitle(l10n.tr(.hostsBackupRestore, fallback: "Backup & Restore"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
+                    Button(l10n.common(.done, fallback: "Done")) { dismiss() }
                 }
             }
         }
@@ -241,10 +270,14 @@ struct BackupAndRestoreSheet: View {
             scrubPassphrases()
             switch result {
             case .success:
-                statusBanner = "Backup saved."
+                statusBanner = l10n.tr(.backupSavedOk, fallback: "Backup saved.")
                 errorBanner = nil
             case .failure(let err):
-                errorBanner = "Couldn't save backup: \(err.localizedDescription)"
+                errorBanner = l10n.trFmt(
+                    .backupErrSave,
+                    fallback: "Couldn't save backup: {error}",
+                    args: [("error", err.localizedDescription)]
+                )
             }
         }
         .overlay {
@@ -276,8 +309,8 @@ struct BackupAndRestoreSheet: View {
             Button {
                 showFileImporter = true
             } label: {
-                LabeledContent("Backup file") {
-                    Text(pendingFileName ?? "Choose File…")
+                LabeledContent(l10n.tr(.backupFieldFile, fallback: "Backup file")) {
+                    Text(pendingFileName ?? l10n.tr(.backupChooseFile, fallback: "Choose File…"))
                         .foregroundStyle(pendingFileName == nil ? Color.accentColor : .secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
@@ -287,10 +320,10 @@ struct BackupAndRestoreSheet: View {
 
             if pendingRawBackupData != nil {
                 HStack(spacing: 10) {
-                    Text("Password")
+                    Text(l10n.common(.password, fallback: "Password"))
                         .foregroundStyle(.primary)
                         .fixedSize(horizontal: true, vertical: false)
-                    SecureField("Required", text: $importPassphrase)
+                    SecureField(l10n.tr(.commonRequired, fallback: "Required"), text: $importPassphrase)
                         .multilineTextAlignment(.trailing)
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity)
@@ -301,7 +334,7 @@ struct BackupAndRestoreSheet: View {
                     Task { await runDecryptPreview() }
                 } label: {
                     HStack {
-                        Text("Review Backup")
+                        Text(l10n.tr(.backupReviewBackup, fallback: "Review Backup"))
                         Spacer()
                         if isBusy { ProgressView() }
                     }
@@ -311,21 +344,28 @@ struct BackupAndRestoreSheet: View {
             }
 
             if let preview = importPreview {
-                LabeledContent("Computers", value: "\(preview.hostsCount)")
+                LabeledContent(l10n.tr(.hostsSectionComputers, fallback: "Computers"), value: "\(preview.hostsCount)")
                     .frame(minHeight: 34)
-                LabeledContent("Saved credentials", value: "\(preview.hostsWithSecrets)")
+                LabeledContent(l10n.tr(.backupSavedCredentials, fallback: "Saved credentials"), value: "\(preview.hostsWithSecrets)")
                     .frame(minHeight: 34)
                 if !preview.keyDeck.isEmpty {
-                    LabeledContent("Shortcuts", value: "\(preview.keyDeck.count)")
+                    LabeledContent(l10n.tr(.inputModeShortcuts, fallback: "Shortcuts"), value: "\(preview.keyDeck.count)")
                         .frame(minHeight: 34)
                 }
                 if preview.skippedSandboxHosts > 0 {
-                    Text("Skipped \(preview.skippedSandboxHosts) Windows-only sandbox \(preview.skippedSandboxHosts == 1 ? "entry" : "entries").")
+                    Text(
+                        l10n.trPlural(
+                            .backupSkippedSandbox,
+                            count: UInt64(preview.skippedSandboxHosts),
+                            fallbackSingular: "Skipped {count} Windows-only sandbox entry.",
+                            fallbackPlural: "Skipped {count} Windows-only sandbox entries."
+                        )
+                    )
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
 
-                Picker("Import mode", selection: $importMode) {
+                Picker(l10n.tr(.backupImportMode, fallback: "Import mode"), selection: $importMode) {
                     ForEach(BackupImportModeChoice.allCases, id: \.self) { m in
                         Text(m.label).tag(m)
                     }
@@ -337,15 +377,24 @@ struct BackupAndRestoreSheet: View {
                 Button(role: importMode == .replace ? .destructive : nil) {
                     applyImportedBackup(preview)
                 } label: {
-                    Text(importMode == .replace ? "Replace & Import" : "Merge Backup")
+                    Text(
+                        importMode == .replace
+                            ? l10n.tr(.backupBtnReplace, fallback: "Replace & Import")
+                            : l10n.tr(.backupBtnMerge, fallback: "Merge Backup")
+                    )
                         .fontWeight(.semibold)
                 }
                 .frame(minHeight: 34)
             }
         } header: {
-            sectionTitle("Import backup")
+            sectionTitle(l10n.tr(.backupSectionImport, fallback: "Import backup"))
         } footer: {
-            Text("Restore your connections and settings from a VersyxDesk backup. You’ll be able to review everything before importing.")
+            Text(
+                l10n.tr(
+                    .backupImportFooter,
+                    fallback: "Restore your connections and settings from a VersyxDesk backup. You’ll be able to review everything before importing."
+                )
+            )
                 .font(.footnote)
                 .foregroundStyle(.secondary)
         }
@@ -356,14 +405,14 @@ struct BackupAndRestoreSheet: View {
 
     private var exportBackupSection: some View {
         Section {
-            Toggle("Include saved passwords and keys", isOn: $exportIncludeSecrets)
+            Toggle(l10n.tr(.backupIncludeSecrets, fallback: "Include saved passwords and keys"), isOn: $exportIncludeSecrets)
                 .frame(minHeight: 34)
 
             HStack(spacing: 10) {
-                Text("Password")
+                Text(l10n.common(.password, fallback: "Password"))
                     .foregroundStyle(.primary)
                     .fixedSize(horizontal: true, vertical: false)
-                SecureField("Min 10 characters", text: $exportPassphrase)
+                SecureField(l10n.tr(.backupMinChars, fallback: "Min 10 characters"), text: $exportPassphrase)
                     .multilineTextAlignment(.trailing)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity)
@@ -371,10 +420,10 @@ struct BackupAndRestoreSheet: View {
             .frame(minHeight: 34)
 
             HStack(spacing: 10) {
-                Text("Confirm")
+                Text(l10n.tr(.backupConfirmPassword, fallback: "Confirm"))
                     .foregroundStyle(.primary)
                     .fixedSize(horizontal: true, vertical: false)
-                SecureField("Re-enter password", text: $exportPassphraseConfirm)
+                SecureField(l10n.tr(.backupReenterPassword, fallback: "Re-enter password"), text: $exportPassphraseConfirm)
                     .multilineTextAlignment(.trailing)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity)
@@ -385,7 +434,7 @@ struct BackupAndRestoreSheet: View {
                 Task { await runEncryptedExport() }
             } label: {
                 HStack {
-                    Text("Create Backup")
+                    Text(l10n.tr(.backupCreateBackup, fallback: "Create Backup"))
                         .fontWeight(.semibold)
                     Spacer()
                     if isBusy { ProgressView() }
@@ -394,9 +443,14 @@ struct BackupAndRestoreSheet: View {
             .disabled(exportPassphrase.isEmpty || exportPassphrase != exportPassphraseConfirm || isBusy)
             .frame(minHeight: 34)
         } header: {
-            sectionTitle("Export backup")
+            sectionTitle(l10n.tr(.backupSectionExport, fallback: "Export backup"))
         } footer: {
-            Text("Create a secure, password-protected backup that you can restore on another device.")
+            Text(
+                l10n.tr(
+                    .backupExportFooter,
+                    fallback: "Create a secure, password-protected backup that you can restore on another device."
+                )
+            )
                 .font(.footnote)
                 .foregroundStyle(.secondary)
         }
@@ -420,7 +474,7 @@ struct BackupAndRestoreSheet: View {
         importPreview = nil
         switch result {
         case .failure(let err):
-            errorBanner = "Could not open file: \(err.localizedDescription)"
+            errorBanner = l10n.trFmt(.backupErrOpen, fallback: "Could not open file: {error}", args: [("error", err.localizedDescription)])
         case .success(let urls):
             guard let url = urls.first else { return }
             let accessed = url.startAccessingSecurityScopedResource()
@@ -434,7 +488,7 @@ struct BackupAndRestoreSheet: View {
                 pendingRawBackupData = try Data(contentsOf: url)
                 pendingFileName = url.lastPathComponent
             } catch {
-                errorBanner = "Failed reading backup file: \(error.localizedDescription)"
+                errorBanner = l10n.trFmt(.backupErrRead, fallback: "Failed reading backup file: {error}", args: [("error", error.localizedDescription)])
             }
         }
     }
@@ -455,7 +509,12 @@ struct BackupAndRestoreSheet: View {
     private func applyImportedBackup(_ bundle: BackupImportBundle) {
         do {
             let count = try store.applyBackupImport(bundle, mode: importMode)
-            statusBanner = "Restored \(count) \(count == 1 ? "PC" : "PCs") from backup."
+            statusBanner = l10n.trPlural(
+                .backupRestoredCount,
+                count: UInt64(max(0, count)),
+                fallbackSingular: "Restored {count} PC from backup.",
+                fallbackPlural: "Restored {count} PCs from backup."
+            )
             errorBanner = nil
             importPreview = nil
             pendingRawBackupData = nil
@@ -468,7 +527,7 @@ struct BackupAndRestoreSheet: View {
 
     private func runEncryptedExport() async {
         guard exportPassphrase == exportPassphraseConfirm else {
-            errorBanner = "Passwords do not match."
+            errorBanner = l10n.tr(.backupErrMismatch, fallback: "Passwords do not match.")
             return
         }
         isBusy = true

@@ -4,6 +4,21 @@
 <dict>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
+	<key>CFBundleLocalizations</key>
+	<array>
+		<string>en</string>
+		<string>fr</string>
+		<string>it</string>
+		<string>de</string>
+		<string>pl</string>
+		<string>es</string>
+		<string>pt-BR</string>
+		<string>ru</string>
+		<string>uk</string>
+		<string>ja</string>
+		<string>zh-Hans</string>
+		<string>ko</string>
+	</array>
 	<key>CFBundleDisplayName</key>
 	<string>VersyxDesk</string>
 	<key>CFBundleExecutable</key>

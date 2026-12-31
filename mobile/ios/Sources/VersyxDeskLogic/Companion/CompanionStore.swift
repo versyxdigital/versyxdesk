@@ -415,7 +415,7 @@ public final class CompanionStore: ObservableObject {
         autonomyMode: String? = nil
     ) async -> Bool {
         guard let client = activeClient else {
-            errorMessage = "Not connected to your VersyxDesk desktop."
+            errorMessage = L10n.shared.tr(.companionErrNotConnected, fallback: "Not connected to your VersyxDesk desktop.")
             return false
         }
         let trimmed = goal.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -456,7 +456,7 @@ public final class CompanionStore: ObservableObject {
         params: [String: String]
     ) async -> CompanionPlaybookRunResult? {
         guard let client = activeClient else {
-            errorMessage = "Not connected to your VersyxDesk desktop."
+            errorMessage = L10n.shared.tr(.companionErrNotConnected, fallback: "Not connected to your VersyxDesk desktop.")
             return nil
         }
         errorMessage = nil

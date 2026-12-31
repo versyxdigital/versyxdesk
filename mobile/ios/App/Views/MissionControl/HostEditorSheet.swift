@@ -6,6 +6,7 @@ import VersyxDeskLogic
 /// `Section`, `LabeledContent`, `Picker`, and `DisclosureGroup` components.
 struct HostEditorSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var l10n: LocalizationStore
     @ObservedObject var store: MissionControlStore
     let coreBridge: VersyxCoreBridgeProtocol
     let editingHost: SavedHostMetadata?
@@ -118,14 +119,18 @@ struct HostEditorSheet: View {
             }
             .scrollContentBackground(.hidden)
             .background(VersyxTheme.stage)
-            .navigationTitle(editingHost == nil ? "Add Windows PC" : "Edit PC")
+            .navigationTitle(
+                editingHost == nil
+                    ? l10n.tr(.hostsAddWindowsPc, fallback: "Add Windows PC")
+                    : l10n.tr(.hostsEditPc, fallback: "Edit PC")
+            )
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
+                    Button(l10n.common(.cancel, fallback: "Cancel")) { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Save") { saveTarget() }
+                    Button(l10n.common(.save, fallback: "Save")) { saveTarget() }
                         .fontWeight(.semibold)
                         .disabled(hostname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || secretsLoadFailed)
                 }
@@ -197,7 +202,11 @@ struct HostEditorSheet: View {
                         .foregroundStyle(.primary)
                         .multilineTextAlignment(.center)
 
-                    Text(editingHost != nil ? "Updating details from pairing link" : "Details added from pairing link")
+                    Text(
+                        editingHost != nil
+                            ? l10n.tr(.editorPairingUpdating, fallback: "Updating details from pairing link")
+                            : l10n.tr(.editorPairingAdded, fallback: "Details added from pairing link")
+                    )
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
@@ -225,10 +234,10 @@ struct HostEditorSheet: View {
         Section {
             Label {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Pairing link expired")
+                    Text(l10n.tr(.editorPairingExpiredTitle, fallback: "Pairing link expired"))
                         .font(.body.weight(.medium))
                         .foregroundStyle(VersyxTheme.errorRed)
-                    Text("Ask the PC owner for a new QR code before connecting.")
+                    Text(l10n.tr(.editorPairingExpiredSubtitle, fallback: "Ask the PC owner for a new QR code before connecting."))
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
@@ -297,11 +306,11 @@ struct HostEditorSheet: View {
                 }
             } else if bonjour.hasCompletedInitialSweep {
                 HStack {
-                    Text("No computers found on this Wi-Fi network")
+                    Text(l10n.tr(.editorNearbyEmpty, fallback: "No computers found on this Wi-Fi network"))
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Button("Scan Again") {
+                    Button(l10n.tr(.editorNearbyScanAgain, fallback: "Scan Again")) {
                         bonjour.startScanning()
                         Task {
                             rustDiscoveredHosts = await coreBridge.discoverNearbyHosts(timeoutMs: 1400)
@@ -312,14 +321,14 @@ struct HostEditorSheet: View {
             } else {
                 HStack(spacing: 10) {
                     ProgressView()
-                    Text("Looking for nearby computers…")
+                    Text(l10n.tr(.editorNearbyScanning, fallback: "Looking for nearby computers…"))
                         .font(.body)
                         .foregroundStyle(.secondary)
                 }
             }
         } header: {
             HStack {
-                Text("Nearby computers")
+                Text(l10n.tr(.editorNearbyHeader, fallback: "Nearby computers"))
                     .font(VersyxTheme.sectionHeaderFont)
                     .foregroundStyle(.secondary)
                     .textCase(nil)
@@ -327,7 +336,7 @@ struct HostEditorSheet: View {
                 if bonjour.isScanning && !mergedNearbyHosts.isEmpty {
                     ProgressView().scaleEffect(0.75)
                 } else if !bonjour.isScanning && !mergedNearbyHosts.isEmpty {
-                    Button("Refresh") {
+                    Button(l10n.common(.refresh, fallback: "Refresh")) {
                         bonjour.startScanning()
                         Task {
                             rustDiscoveredHosts = await coreBridge.discoverNearbyHosts(timeoutMs: 1400)
@@ -339,7 +348,12 @@ struct HostEditorSheet: View {
             }
         } footer: {
             if mergedNearbyHosts.isEmpty && bonjour.hasCompletedInitialSweep && bonjour.errorMessage == nil {
-                Text("Automatic discovery finds Windows PCs on the same Wi-Fi network when Windows is set to a Private network and LAN Discovery is enabled. For Tailscale, Public Wi-Fi, or managed networks, scan the QR code or enter the address below.")
+                Text(
+                    l10n.tr(
+                        .editorNearbyFooter,
+                        fallback: "Automatic discovery finds Windows PCs on the same Wi-Fi network when Windows is set to a Private network and LAN Discovery is enabled. For Tailscale, Public Wi-Fi, or managed networks, scan the QR code or enter the address below."
+                    )
+                )
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
@@ -351,10 +365,18 @@ struct HostEditorSheet: View {
 
     private var computerSection: some View {
         Section {
-            inlineFieldRow("Name", text: $name, placeholder: "Workstation")
-            inlineFieldRow("Description", text: $hostDescription, placeholder: "Optional")
+            inlineFieldRow(
+                l10n.tr(.editorFieldName, fallback: "Name"),
+                text: $name,
+                placeholder: l10n.tr(.editorPlaceholderWorkstation, fallback: "Workstation")
+            )
+            inlineFieldRow(
+                l10n.tr(.editorFieldDescription, fallback: "Description"),
+                text: $hostDescription,
+                placeholder: l10n.tr(.commonOptional, fallback: "Optional")
+            )
         } header: {
-            sectionTitle("Computer")
+            sectionTitle(l10n.tr(.editorSectionComputer, fallback: "Computer"))
         }
         .listRowBackground(VersyxTheme.groupedBackground)
     }
@@ -363,9 +385,9 @@ struct HostEditorSheet: View {
 
     private var connectionSection: some View {
         Section {
-            inlineFieldRow("Address", text: $hostname, placeholder: "192.0.2.10", autocap: false)
+            inlineFieldRow(l10n.tr(.editorFieldAddress, fallback: "Address"), text: $hostname, placeholder: "192.0.2.10", autocap: false)
 
-            Picker("Protocol", selection: $selectedProtocol) {
+            Picker(l10n.tr(.editorFieldProtocol, fallback: "Protocol"), selection: $selectedProtocol) {
                 ForEach(RemoteProtocol.allCases, id: \.self) { proto in
                     Text(proto.pickerLabel).tag(proto)
                 }
@@ -379,9 +401,9 @@ struct HostEditorSheet: View {
                 }
             }
 
-            DisclosureGroup("Advanced", isExpanded: $showAdvancedConnection) {
+            DisclosureGroup(l10n.tr(.editorAdvanced, fallback: "Advanced"), isExpanded: $showAdvancedConnection) {
                 inlineFieldRow(
-                    "Port",
+                    l10n.tr(.editorFieldPort, fallback: "Port"),
                     text: $portText,
                     placeholder: String(selectedProtocol.defaultPort),
                     autocap: false,
@@ -389,7 +411,7 @@ struct HostEditorSheet: View {
                 )
 
                 if selectedProtocol == .native {
-                    Picker("Connection mode", selection: $transportMode) {
+                    Picker(l10n.tr(.editorFieldConnectionMode, fallback: "Connection mode"), selection: $transportMode) {
                         ForEach(NativeTransportPreference.allCases, id: \.self) { pref in
                             Text(pref.pickerLabel).tag(pref)
                         }
@@ -399,13 +421,13 @@ struct HostEditorSheet: View {
                     .frame(minHeight: 34)
 
                     inlineFieldRow(
-                        "Certificate",
+                        l10n.tr(.editorFieldCertificate, fallback: "Certificate"),
                         text: $pinnedCertSha256,
-                        placeholder: "Automatic",
+                        placeholder: l10n.tr(.commonAutomatic, fallback: "Automatic"),
                         autocap: false
                     )
                 } else if selectedProtocol == .rdp {
-                    Picker("Security", selection: $rdpSecurity) {
+                    Picker(l10n.tr(.editorFieldSecurity, fallback: "Security"), selection: $rdpSecurity) {
                         ForEach(RdpSecurityMode.allCases, id: \.self) { sec in
                             Text(sec.label).tag(sec)
                         }
@@ -414,14 +436,14 @@ struct HostEditorSheet: View {
                     .tint(.secondary)
                     .frame(minHeight: 34)
 
-                    Toggle("Allow untrusted certificate", isOn: $ignoreCert)
+                    Toggle(l10n.tr(.editorAllowUntrustedCert, fallback: "Allow untrusted certificate"), isOn: $ignoreCert)
                         .frame(minHeight: 34)
                 }
             }
             .tint(.secondary)
             .frame(minHeight: 34)
         } header: {
-            sectionTitle("Connection")
+            sectionTitle(l10n.tr(.editorSectionConnection, fallback: "Connection"))
         }
         .listRowBackground(VersyxTheme.groupedBackground)
     }
@@ -431,24 +453,33 @@ struct HostEditorSheet: View {
     private var credentialsSection: some View {
         Section {
             if selectedProtocol == .rdp {
-                inlineFieldRow("Username", text: $username, placeholder: "Administrator", autocap: false)
-                inlineFieldRow("Domain", text: $domain, placeholder: "Optional", autocap: false)
+                inlineFieldRow(l10n.tr(.editorFieldUsername, fallback: "Username"), text: $username, placeholder: "Administrator", autocap: false)
+                inlineFieldRow(
+                    l10n.tr(.editorFieldDomain, fallback: "Domain"),
+                    text: $domain,
+                    placeholder: l10n.tr(.commonOptional, fallback: "Optional"),
+                    autocap: false
+                )
             }
 
             HStack(spacing: 10) {
-                Text(selectedProtocol == .native ? "Access token" : "Password")
+                Text(
+                    selectedProtocol == .native
+                        ? l10n.tr(.editorFieldAccessToken, fallback: "Access token")
+                        : l10n.common(.password, fallback: "Password")
+                )
                     .foregroundStyle(.primary)
                     .fixedSize(horizontal: true, vertical: false)
 
                 Group {
                     if showSecretFields {
                         TextField(
-                            selectedProtocol == .native ? "VXD-…" : "Required",
+                            selectedProtocol == .native ? "VXD-…" : l10n.tr(.commonRequired, fallback: "Required"),
                             text: $passwordOrToken
                         )
                     } else {
                         SecureField(
-                            selectedProtocol == .native ? "VXD-…" : "Required",
+                            selectedProtocol == .native ? "VXD-…" : l10n.tr(.commonRequired, fallback: "Required"),
                             text: $passwordOrToken
                         )
                     }
@@ -469,11 +500,15 @@ struct HostEditorSheet: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.borderless)
-                .accessibilityLabel(showSecretFields ? "Hide credential" : "Show credential")
+                .accessibilityLabel(
+                    showSecretFields
+                        ? l10n.tr(.editorHideCredential, fallback: "Hide credential")
+                        : l10n.tr(.editorShowCredential, fallback: "Show credential")
+                )
             }
             .frame(minHeight: 34)
         } header: {
-            sectionTitle("Credentials")
+            sectionTitle(l10n.tr(.editorSectionCredentials, fallback: "Credentials"))
         }
         .listRowBackground(VersyxTheme.groupedBackground)
     }
@@ -482,20 +517,30 @@ struct HostEditorSheet: View {
 
     private var optionsSection: some View {
         Section {
-            Toggle("Stream audio", isOn: $enableAudio)
+            Toggle(l10n.tr(.editorStreamAudio, fallback: "Stream audio"), isOn: $enableAudio)
                 .frame(minHeight: 34)
 
             if selectedProtocol == .native {
-                Toggle("Save data on cellular", isOn: $enableMobileAbr)
+                Toggle(l10n.tr(.sessionLowBandwidthAbr, fallback: "Save data on cellular"), isOn: $enableMobileAbr)
                     .frame(minHeight: 34)
             }
 
-            inlineFieldRow("Tags", text: $tagsText, placeholder: "Optional", autocap: false)
+            inlineFieldRow(
+                l10n.tr(.editorFieldTags, fallback: "Tags"),
+                text: $tagsText,
+                placeholder: l10n.tr(.commonOptional, fallback: "Optional"),
+                autocap: false
+            )
         } header: {
-            sectionTitle("Options")
+            sectionTitle(l10n.tr(.editorSectionOptions, fallback: "Options"))
         } footer: {
             if selectedProtocol == .native {
-                Text("When enabled, video bandwidth adjusts automatically on 4G/5G while using full quality on Wi-Fi.")
+                Text(
+                    l10n.tr(
+                        .editorCellularFooter,
+                        fallback: "When enabled, video bandwidth adjusts automatically on 4G/5G while using full quality on Wi-Fi."
+                    )
+                )
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
@@ -508,22 +553,32 @@ struct HostEditorSheet: View {
     private var moreOptionsSection: some View {
         Section {
             DisclosureGroup("Wake-on-LAN", isExpanded: $showWolSection) {
-                inlineFieldRow("MAC address", text: $macAddress, placeholder: "AA:BB:CC:DD:EE:FF", autocap: false)
-                inlineFieldRow("Broadcast", text: $wolBroadcast, placeholder: "Automatic", autocap: false)
+                inlineFieldRow(l10n.tr(.editorFieldMacAddress, fallback: "MAC address"), text: $macAddress, placeholder: "AA:BB:CC:DD:EE:FF", autocap: false)
+                inlineFieldRow(
+                    l10n.tr(.editorFieldBroadcast, fallback: "Broadcast"),
+                    text: $wolBroadcast,
+                    placeholder: l10n.tr(.commonAutomatic, fallback: "Automatic"),
+                    autocap: false
+                )
             }
             .tint(.secondary)
             .frame(minHeight: 34)
 
-            DisclosureGroup("SSH jump host", isExpanded: $showSshSection) {
-                Toggle("Use SSH jump host", isOn: $sshEnabled)
+            DisclosureGroup(l10n.tr(.editorSshJumpHost, fallback: "SSH jump host"), isExpanded: $showSshSection) {
+                Toggle(l10n.tr(.editorUseSshJumpHost, fallback: "Use SSH jump host"), isOn: $sshEnabled)
                     .frame(minHeight: 34)
 
                 if sshEnabled {
-                    inlineFieldRow("Jump host", text: $sshJumpHost, placeholder: "bastion.example.com", autocap: false)
-                    inlineFieldRow("SSH port", text: $sshJumpPortText, placeholder: "22", autocap: false, keyboard: .numberPad)
-                    inlineFieldRow("Username", text: $sshUsername, placeholder: "Required", autocap: false)
+                    inlineFieldRow(l10n.tr(.editorFieldJumpHost, fallback: "Jump host"), text: $sshJumpHost, placeholder: "bastion.example.com", autocap: false)
+                    inlineFieldRow(l10n.tr(.editorFieldSshPort, fallback: "SSH port"), text: $sshJumpPortText, placeholder: "22", autocap: false, keyboard: .numberPad)
+                    inlineFieldRow(
+                        l10n.tr(.editorFieldUsername, fallback: "Username"),
+                        text: $sshUsername,
+                        placeholder: l10n.tr(.commonRequired, fallback: "Required"),
+                        autocap: false
+                    )
 
-                    Picker("Authentication", selection: $sshAuthMethod) {
+                    Picker(l10n.tr(.editorFieldAuth, fallback: "Authentication"), selection: $sshAuthMethod) {
                         ForEach(SshAuthKind.allCases, id: \.self) { kind in
                             Text(kind.label).tag(kind)
                         }
@@ -536,25 +591,42 @@ struct HostEditorSheet: View {
                         Button {
                             showPemImporter = true
                         } label: {
-                            LabeledContent("Private key") {
-                                Text(sshPrivateKeyPem.isEmpty ? "Import file…" : "Key loaded")
+                            LabeledContent(l10n.tr(.editorFieldPrivateKey, fallback: "Private key")) {
+                                Text(
+                                    sshPrivateKeyPem.isEmpty
+                                        ? l10n.tr(.editorImportFile, fallback: "Import file…")
+                                        : l10n.tr(.editorKeyLoaded, fallback: "Key loaded")
+                                )
                                     .foregroundStyle(sshPrivateKeyPem.isEmpty ? Color.accentColor : VersyxTheme.liveGreen)
                             }
                         }
                         .frame(minHeight: 34)
 
-                        inlineSecretRow("Key passphrase", text: $sshKeyPassphrase, placeholder: "Optional")
+                        inlineSecretRow(
+                            l10n.tr(.editorFieldKeyPassphrase, fallback: "Key passphrase"),
+                            text: $sshKeyPassphrase,
+                            placeholder: l10n.tr(.commonOptional, fallback: "Optional")
+                        )
                     } else {
-                        inlineSecretRow("SSH password", text: $sshPassword, placeholder: "Required")
+                        inlineSecretRow(
+                            l10n.tr(.editorFieldSshPassword, fallback: "SSH password"),
+                            text: $sshPassword,
+                            placeholder: l10n.tr(.commonRequired, fallback: "Required")
+                        )
                     }
 
-                    inlineFieldRow("Server fingerprint", text: $sshPinnedHostKey, placeholder: "Optional", autocap: false)
+                    inlineFieldRow(
+                        l10n.tr(.editorFieldServerFingerprint, fallback: "Server fingerprint"),
+                        text: $sshPinnedHostKey,
+                        placeholder: l10n.tr(.commonOptional, fallback: "Optional"),
+                        autocap: false
+                    )
 
                     Button {
                         Task { await probeSshHostKeyNow() }
                     } label: {
                         HStack {
-                            Text("Verify server key")
+                            Text(l10n.tr(.editorVerifyServerKey, fallback: "Verify server key"))
                             Spacer()
                             if isProbingSshKey {
                                 ProgressView()
@@ -564,14 +636,14 @@ struct HostEditorSheet: View {
                     .disabled(sshJumpHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isProbingSshKey)
                     .frame(minHeight: 34)
 
-                    Toggle("Trust saved SSH hosts", isOn: $sshUseKnownHosts)
+                    Toggle(l10n.tr(.editorTrustSavedSshHosts, fallback: "Trust saved SSH hosts"), isOn: $sshUseKnownHosts)
                         .frame(minHeight: 34)
                 }
             }
             .tint(.secondary)
             .frame(minHeight: 34)
         } header: {
-            sectionTitle("More")
+            sectionTitle(l10n.tr(.editorSectionMore, fallback: "More"))
         }
         .listRowBackground(VersyxTheme.groupedBackground)
     }
@@ -679,7 +751,10 @@ struct HostEditorSheet: View {
                 secretsLoadFailed = false
             } catch {
                 secretsLoadFailed = true
-                errorMessage = "Could not load saved credentials for this PC. Saving is disabled so your existing login details aren't overwritten."
+                errorMessage = l10n.tr(
+                    .editorErrLoadSecrets,
+                    fallback: "Could not load saved credentials for this PC. Saving is disabled so your existing login details aren't overwritten."
+                )
             }
 
             if let draft = pairingDraft {
@@ -728,16 +803,28 @@ struct HostEditorSheet: View {
         do {
             let probe = try await coreBridge.probeSshHostKey(jumpHost: host, jumpPort: port, timeoutMs: 5000)
             sshPinnedHostKey = probe.fingerprintSha256
-            infoMessage = "Verified server fingerprint for \(probe.jumpHost)."
+            infoMessage = l10n.trFmt(
+                .editorInfoSshVerified,
+                fallback: "Verified server fingerprint for {host}.",
+                args: [("host", probe.jumpHost)]
+            )
         } catch {
-            errorMessage = "Couldn't verify SSH server: \(error.localizedDescription)"
+            errorMessage = l10n.trFmt(
+                .editorErrSshVerify,
+                fallback: "Couldn't verify SSH server: {error}",
+                args: [("error", error.localizedDescription)]
+            )
         }
     }
 
     private func importPemKey(_ result: Result<[URL], Error>) {
         switch result {
         case .failure(let err):
-            errorMessage = "Could not import private key: \(err.localizedDescription)"
+            errorMessage = l10n.trFmt(
+                .editorErrKeyImport,
+                fallback: "Could not import private key: {error}",
+                args: [("error", err.localizedDescription)]
+            )
         case .success(let urls):
             guard let url = urls.first else { return }
             let accessed = url.startAccessingSecurityScopedResource()
@@ -745,17 +832,25 @@ struct HostEditorSheet: View {
             do {
                 let data = try Data(contentsOf: url)
                 guard data.count <= SavedHostSecrets.maxSshPrivateKeyBytes else {
-                    errorMessage = "Private key file is too large (maximum 1 MB)."
+                    errorMessage = l10n.tr(.editorErrKeyTooLarge, fallback: "Private key file is too large (maximum 1 MB).")
                     return
                 }
                 guard let pem = String(data: data, encoding: .utf8), !pem.isEmpty else {
-                    errorMessage = "Selected file isn't a valid private key."
+                    errorMessage = l10n.tr(.editorErrKeyInvalid, fallback: "Selected file isn't a valid private key.")
                     return
                 }
                 sshPrivateKeyPem = pem
-                infoMessage = "Loaded private key (\(url.lastPathComponent))."
+                infoMessage = l10n.trFmt(
+                    .editorInfoKeyLoaded,
+                    fallback: "Loaded private key ({file}).",
+                    args: [("file", url.lastPathComponent)]
+                )
             } catch {
-                errorMessage = "Failed reading private key file: \(error.localizedDescription)"
+                errorMessage = l10n.trFmt(
+                    .editorErrKeyRead,
+                    fallback: "Failed reading private key file: {error}",
+                    args: [("error", error.localizedDescription)]
+                )
             }
         }
     }
@@ -764,11 +859,11 @@ struct HostEditorSheet: View {
         errorMessage = nil
         let cleanHost = hostname.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanHost.isEmpty else {
-            errorMessage = "Address is required."
+            errorMessage = l10n.tr(.editorErrAddressRequired, fallback: "Address is required.")
             return
         }
         guard let port = UInt16(portText.trimmingCharacters(in: .whitespacesAndNewlines)), port > 0 else {
-            errorMessage = "Port must be between 1 and 65535."
+            errorMessage = l10n.tr(.editorErrPortRange, fallback: "Port must be between 1 and 65535.")
             return
         }
 
@@ -776,7 +871,7 @@ struct HostEditorSheet: View {
         if sshEnabled {
             let jh = sshJumpHost.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !jh.isEmpty else {
-                errorMessage = "Enter an SSH jump host address or turn off SSH jump host."
+                errorMessage = l10n.tr(.editorErrSshHostRequired, fallback: "Enter an SSH jump host address or turn off SSH jump host.")
                 return
             }
             let jp = UInt16(sshJumpPortText.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 22

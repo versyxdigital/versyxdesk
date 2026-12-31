@@ -10,6 +10,7 @@ struct CompanionThreadView: View {
     let initialThreadId: String
 
     @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var l10n: LocalizationStore
     @EnvironmentObject private var vault: VaultCoordinator
 
     @State private var currentThreadId: String
@@ -44,7 +45,7 @@ struct CompanionThreadView: View {
             VStack(spacing: 0) {
                 if let detail = threadDetail {
                     if matchingSessionId == nil {
-                        noLiveSessionBanner(hostName: hostDisplayName ?? "this PC")
+                        noLiveSessionBanner(hostName: hostDisplayName ?? l10n.tr(.companionThisPc, fallback: "this PC"))
                     }
 
                     if let err = sendError {
@@ -87,7 +88,7 @@ struct CompanionThreadView: View {
                         Image(systemName: "arrowshape.turn.up.left")
                             .font(.caption)
                             .foregroundStyle(VersyxTheme.liveGreen)
-                        Text("Replying to: \(reply.content.prefix(64))")
+                        Text(l10n.trFmt(.companionReplyingTo, fallback: "Replying to: {preview}", args: [("preview", String(reply.content.prefix(64)))]))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -107,7 +108,7 @@ struct CompanionThreadView: View {
                 }
 
                 HStack(alignment: .bottom, spacing: 10) {
-                    TextField("Ask AI Co-Pilot…", text: $draftGoal, axis: .vertical)
+                    TextField(l10n.tr(.companionAskPlaceholder, fallback: "Ask AI Co-Pilot…"), text: $draftGoal, axis: .vertical)
                         .lineLimit(1...5)
                         .font(.body)
                         .foregroundStyle(.primary)
@@ -138,18 +139,18 @@ struct CompanionThreadView: View {
                     }
                     .buttonStyle(.plain)
                     .disabled(!canSend)
-                    .accessibilityLabel("Send message")
+                    .accessibilityLabel(l10n.tr(.companionSendMessage, fallback: "Send message"))
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
                 .background(VersyxTheme.stage)
             }
             .background(VersyxTheme.stage)
-            .navigationTitle(threadDetail?.title ?? "Thread")
+            .navigationTitle(threadDetail?.title ?? l10n.tr(.companionThreadDefaultTitle, fallback: "Thread"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
+                    Button(l10n.common(.done, fallback: "Done")) { dismiss() }
                 }
             }
         }
@@ -181,7 +182,7 @@ struct CompanionThreadView: View {
         HStack(spacing: 10) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .foregroundStyle(VersyxTheme.warningAmber)
-            Text("Connect to \(hostName) in VersyxDesk on your PC to send instructions in this thread.")
+            Text(l10n.trFmt(.companionThreadNoSessionBanner, fallback: "Connect to {host} in VersyxDesk on your PC to send instructions in this thread.", args: [("host", hostName)]))
                 .font(.footnote)
                 .foregroundStyle(.secondary)
             Spacer()
@@ -219,10 +220,13 @@ struct CompanionThreadView: View {
             Image(systemName: "sparkles")
                 .font(.system(size: 34, weight: .light))
                 .foregroundStyle(.secondary)
-            Text(hostName.map { "Ready to help on \($0)" } ?? "Start a conversation")
+            Text(
+                hostName.map { l10n.trFmt(.companionThreadReadyHost, fallback: "Ready to help on {host}", args: [("host", $0)]) }
+                    ?? l10n.tr(.companionThreadEmptyTitle, fallback: "Start a conversation")
+            )
                 .font(.headline)
                 .foregroundStyle(.primary)
-            Text("Type an instruction below to run an AI agent on your connected desktop session.")
+            Text(l10n.tr(.companionThreadEmptySubtitle, fallback: "Type an instruction below to run an AI agent on your connected desktop session."))
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -245,7 +249,7 @@ struct CompanionThreadView: View {
 
         return VStack(alignment: isUser ? .trailing : .leading, spacing: 5) {
             HStack(spacing: 6) {
-                Text(msg.agentLabel ?? (isUser ? "You" : "Co-Pilot"))
+                Text(msg.agentLabel ?? (isUser ? l10n.tr(.companionRoleYou, fallback: "You") : l10n.tr(.navCompanion, fallback: "Co-Pilot")))
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(isUser ? .secondary : VersyxTheme.liveGreen)
                 if let model = msg.model, !model.isEmpty {
@@ -281,8 +285,10 @@ struct CompanionThreadView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             let stepCount = activeRun?.stepCount ?? Int(msg.executionSummary?.stepCount ?? 0)
                             let statusLabel = activeRun?.status == "awaiting_approval"
-                                ? "Waiting for your approval…"
-                                : (stepCount > 0 ? "Working… Step \(stepCount)" : "Starting agent…")
+                                ? l10n.tr(.companionStatusAwaitingApproval, fallback: "Waiting for your approval…")
+                                : (stepCount > 0
+                                    ? l10n.trFmt(.companionStatusWorkingStep, fallback: "Working… Step {count}", args: [("count", String(stepCount))])
+                                    : l10n.tr(.companionStatusStartingAgent, fallback: "Starting agent…"))
                             Text(statusLabel)
                                 .font(.footnote.weight(.medium))
                                 .foregroundStyle(.secondary)
@@ -295,7 +301,7 @@ struct CompanionThreadView: View {
                         }
                         Spacer(minLength: 8)
                         if let runId = msg.runId {
-                            Button("Stop", role: .destructive) {
+                            Button(l10n.tr(.commonStop, fallback: "Stop"), role: .destructive) {
                                 Task {
                                     await companionStore.stopRuns(
                                         sessionId: activeRun?.sessionId ?? matchingSessionId,
@@ -320,7 +326,11 @@ struct CompanionThreadView: View {
                                 .foregroundStyle(VersyxTheme.errorRed)
                         }
                     } else if trimmedContent.isEmpty {
-                        Text(summary.status == "stopped" ? "Stopped." : "Finished.")
+                        Text(
+                            summary.status == "stopped"
+                                ? l10n.tr(.companionStatusStoppedPeriod, fallback: "Stopped.")
+                                : l10n.tr(.companionStatusFinishedPeriod, fallback: "Finished.")
+                        )
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
@@ -344,12 +354,12 @@ struct CompanionThreadView: View {
                     Button {
                         UIPasteboard.general.string = trimmedContent
                     } label: {
-                        Label("Copy", systemImage: "doc.on.doc")
+                        Label(l10n.common(.copy, fallback: "Copy"), systemImage: "doc.on.doc")
                     }
                     Button {
                         replyToMessage = msg
                     } label: {
-                        Label("Reply", systemImage: "arrowshape.turn.up.left")
+                        Label(l10n.tr(.companionReply, fallback: "Reply"), systemImage: "arrowshape.turn.up.left")
                     }
                 }
                 Button {
@@ -360,7 +370,7 @@ struct CompanionThreadView: View {
                         }
                     }
                 } label: {
-                    Label("Branch Thread Here", systemImage: "arrow.triangle.branch")
+                    Label(l10n.tr(.companionBranchThread, fallback: "Branch Thread Here"), systemImage: "arrow.triangle.branch")
                 }
             }
         }
@@ -382,16 +392,30 @@ struct CompanionThreadView: View {
     private func executionFooterParts(_ summary: CompanionExecutionSummaryDTO) -> [String] {
         var parts: [String] = []
         switch summary.status {
-        case "completed": parts.append("Completed")
-        case "stopped": parts.append("Stopped")
-        case "error": parts.append("Failed")
+        case "completed": parts.append(l10n.tr(.companionStatusCompleted, fallback: "Completed"))
+        case "stopped": parts.append(l10n.tr(.companionStatusStopped, fallback: "Stopped"))
+        case "error": parts.append(l10n.tr(.companionStatusFailed, fallback: "Failed"))
         default: break
         }
         if let steps = summary.stepCount, steps > 0 {
-            parts.append("\(steps) \(steps == 1 ? "step" : "steps")")
+            parts.append(
+                l10n.trPlural(
+                    .companionStepsCount,
+                    count: UInt64(steps),
+                    fallbackSingular: "{count} step",
+                    fallbackPlural: "{count} steps"
+                )
+            )
         }
         if let tools = summary.toolCallCount, tools > 0 {
-            parts.append("\(tools) \(tools == 1 ? "action" : "actions")")
+            parts.append(
+                l10n.trPlural(
+                    .companionActionsCount,
+                    count: UInt64(tools),
+                    fallbackSingular: "{count} action",
+                    fallbackPlural: "{count} actions"
+                )
+            )
         }
         if let ms = summary.durationMs, ms >= 1000 {
             let secs = Int((Double(ms) / 1000.0).rounded())
@@ -404,7 +428,7 @@ struct CompanionThreadView: View {
         let goal = draftGoal.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !goal.isEmpty else { return }
         guard let targetSessionId = matchingSessionId else {
-            sendError = "No live remote desktop session is open on your PC for this computer."
+            sendError = l10n.tr(.companionErrNoLiveSession, fallback: "No live remote desktop session is open on your PC for this computer.")
             return
         }
         let replyId = replyToMessage?.id
@@ -422,7 +446,7 @@ struct CompanionThreadView: View {
                 draftGoal = ""
                 replyToMessage = nil
             } else {
-                sendError = companionStore.errorMessage ?? "Couldn't send message to your desktop."
+                sendError = companionStore.errorMessage ?? l10n.tr(.companionErrSendFailed, fallback: "Couldn't send message to your desktop.")
             }
         }
     }

@@ -7,6 +7,7 @@ import VersyxDeskLogic
 /// overlay appends smooth segments cleanly without overlap or hitting `MAX_POINTS_PER_STROKE`.
 struct AnnotationOverlayView: View {
     @ObservedObject var viewModel: SessionViewModel
+    @EnvironmentObject private var l10n: LocalizationStore
 
     @State private var currentStrokeId: UInt64?
     @State private var previewPoints: [CGPoint] = []
@@ -133,7 +134,7 @@ struct AnnotationOverlayView: View {
                 }
             }
 
-            Button("Clear") {
+            Button(l10n.common(.clear, fallback: "Clear")) {
                 previewPoints.removeAll()
                 lastSentPointIndex = 0
                 currentStrokeId = nil

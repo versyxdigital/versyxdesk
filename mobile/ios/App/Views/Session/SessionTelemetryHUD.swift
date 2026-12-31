@@ -5,6 +5,7 @@ import VersyxDeskLogic
 /// expanding on tap to expose native codec picker, cellular data saving toggle, and host metrics.
 struct SessionTelemetryHUD: View {
     @ObservedObject var viewModel: SessionViewModel
+    @EnvironmentObject private var l10n: LocalizationStore
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -73,15 +74,15 @@ struct SessionTelemetryHUD: View {
             }
 
             HStack(spacing: 14) {
-                metricCell("Resolution", "\(viewModel.desktopWidth)×\(viewModel.desktopHeight)")
+                metricCell(l10n.tr(.sessionMetricResolution, fallback: "Resolution"), "\(viewModel.desktopWidth)×\(viewModel.desktopHeight)")
                 if let cpu = viewModel.telemetry.hostCpuPercent {
-                    metricCell("CPU", String(format: "%.0f%%", cpu))
+                    metricCell(l10n.tr(.sessionMetricCpu, fallback: "CPU"), String(format: "%.0f%%", cpu))
                 }
                 if let ramPct = viewModel.telemetry.hostRamPercent {
-                    metricCell("Memory", String(format: "%.0f%%", ramPct))
+                    metricCell(l10n.tr(.sessionMetricMemory, fallback: "Memory"), String(format: "%.0f%%", ramPct))
                 }
                 if let lost = viewModel.telemetry.quicLostPackets {
-                    metricCell("Loss", "\(lost)")
+                    metricCell(l10n.tr(.sessionMetricLoss, fallback: "Loss"), "\(lost)")
                 }
             }
 
@@ -89,11 +90,11 @@ struct SessionTelemetryHUD: View {
                 Divider()
 
                 HStack {
-                    Text("Video codec")
+                    Text(l10n.tr(.sessionVideoCodec, fallback: "Video codec"))
                         .font(.subheadline)
                         .foregroundStyle(.primary)
                     Spacer()
-                    Picker("Video codec", selection: Binding(
+                    Picker(l10n.tr(.sessionVideoCodec, fallback: "Video codec"), selection: Binding(
                         get: { viewModel.selectedCodecMode },
                         set: { viewModel.setVideoCodecMode($0) }
                     )) {
@@ -110,7 +111,7 @@ struct SessionTelemetryHUD: View {
                     get: { viewModel.lowBandwidthAbr },
                     set: { viewModel.setLowBandwidthAbr($0) }
                 )) {
-                    Text("Save data on cellular")
+                    Text(l10n.tr(.sessionLowBandwidthAbr, fallback: "Save data on cellular"))
                         .font(.subheadline)
                         .foregroundStyle(.primary)
                 }

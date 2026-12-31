@@ -40,7 +40,7 @@ struct FileTransferSheet: View {
     var body: some View {
         NavigationStack {
             List {
-                Section("Send to \(viewModel.host.name)") {
+                Section(l10n.trFmt(.sessionFilesSendTo, fallback: "Send to {host}", args: [("host", viewModel.host.name)])) {
                     Button {
                         showFileImporter = true
                     } label: {
@@ -54,7 +54,7 @@ struct FileTransferSheet: View {
                     .listRowBackground(VersyxTheme.surface)
 
                     PhotosPicker(selection: $selectedPhotoForUpload, matching: .any(of: [.images, .videos])) {
-                        Label("Upload Photo / Video", systemImage: "photo.on.rectangle.angled")
+                        Label(l10n.tr(.sessionFilesUploadMedia, fallback: "Upload Photo / Video"), systemImage: "photo.on.rectangle.angled")
                             .foregroundStyle(VersyxTheme.textPrimary)
                     }
                     .disabled(!viewModel.capabilities.filesAllowed)
@@ -75,16 +75,16 @@ struct FileTransferSheet: View {
                         Button {
                             viewModel.requestSheetTransition(to: .remoteFileBrowser)
                         } label: {
-                            Label("Open Remote File Browser", systemImage: "folder")
+                            Label(l10n.tr(.sessionFilesOpenBrowser, fallback: "Open Remote File Browser"), systemImage: "folder")
                                 .foregroundStyle(VersyxTheme.liveGreen)
                         }
                         .listRowBackground(VersyxTheme.surface)
                     }
                 }
 
-                Section("Transfers") {
+                Section(l10n.tr(.sessionFilesTransfers, fallback: "Transfers")) {
                     if viewModel.activeTransfers.isEmpty {
-                        Text("No transfers yet. You can send or download files up to 2 GB, verified automatically.")
+                        Text(l10n.tr(.sessionFilesEmpty, fallback: "No transfers yet. You can send or download files up to 2 GB, verified automatically."))
                             .font(VersyxTheme.ui(12))
                             .foregroundStyle(VersyxTheme.textMuted)
                             .listRowBackground(VersyxTheme.surface)
@@ -100,7 +100,7 @@ struct FileTransferSheet: View {
                                         .lineLimit(1)
                                     Spacer()
                                     if !item.completed && item.failedMessage == nil {
-                                        Button("Cancel") {
+                                        Button(l10n.common(.cancel, fallback: "Cancel")) {
                                             viewModel.cancelTransfer(id: item.id)
                                         }
                                         .font(VersyxTheme.mono(11))
@@ -114,11 +114,17 @@ struct FileTransferSheet: View {
                                         .foregroundStyle(VersyxTheme.errorRed)
                                 } else if item.completed {
                                     HStack(spacing: 6) {
-                                        Text("Completed · \(Self.formatBytes(item.bytesTransferred))")
+                                        Text(
+                                            l10n.trFmt(
+                                                .sessionFilesCompletedSize,
+                                                fallback: "Completed · {size}",
+                                                args: [("size", Self.formatBytes(item.bytesTransferred))]
+                                            )
+                                        )
                                             .font(VersyxTheme.mono(10))
                                             .foregroundStyle(VersyxTheme.liveGreen)
                                         if item.sha256Hex != nil {
-                                            Text("· Verified")
+                                            Text(l10n.tr(.sessionFilesVerified, fallback: "· Verified"))
                                                 .font(VersyxTheme.mono(10))
                                                 .foregroundStyle(VersyxTheme.textDim)
                                         }
@@ -144,7 +150,7 @@ struct FileTransferSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
+                    Button(l10n.common(.done, fallback: "Done")) { dismiss() }
                 }
             }
         }

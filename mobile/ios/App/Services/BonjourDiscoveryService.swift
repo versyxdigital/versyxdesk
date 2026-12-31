@@ -39,11 +39,17 @@ final class BonjourDiscoveryService: ObservableObject {
                 case .ready:
                     self.errorMessage = nil
                 case .waiting:
-                    self.errorMessage = "Local network access is turned off. Enable Local Network in iOS Settings → VersyxDesk to discover nearby PCs."
+                    self.errorMessage = L10n.shared.tr(
+                        .editorBonjourDenied,
+                        fallback: "Local network access is turned off. Enable Local Network in iOS Settings → VersyxDesk to discover nearby PCs."
+                    )
                     self.hasCompletedInitialSweep = true
                     self.isScanning = false
                 case .failed:
-                    self.errorMessage = "Couldn't scan your local network right now. Try again or enter your PC's address manually."
+                    self.errorMessage = L10n.shared.tr(
+                        .editorBonjourFailed,
+                        fallback: "Couldn't scan your local network right now. Try again or enter your PC's address manually."
+                    )
                     self.hasCompletedInitialSweep = true
                     self.isScanning = false
                 case .cancelled:

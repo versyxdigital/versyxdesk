@@ -9,11 +9,11 @@ public enum ScopedTokenRole: String, Codable, Hashable, Sendable {
 
     public var displayBadge: String {
         switch self {
-        case .owner: return "Owner"
-        case .supportGuest: return "Guest"
-        case .aiAgent: return "AI Agent"
-        case .viewOnly: return "View-Only"
-        case .custom: return "Custom"
+        case .owner: return L10n.shared.common(.roleOwner, fallback: "Owner")
+        case .supportGuest: return L10n.shared.common(.roleSupportGuest, fallback: "Support Guest")
+        case .aiAgent: return L10n.shared.common(.roleAiAgent, fallback: "AI Agent")
+        case .viewOnly: return L10n.shared.common(.roleViewOnly, fallback: "View-Only")
+        case .custom: return L10n.shared.common(.roleCustom, fallback: "Custom")
         }
     }
 
@@ -63,17 +63,36 @@ public struct ParsedHostPairing: Equatable, Sendable, CustomStringConvertible, C
     public func expiryBadgeText(now: Date = Date()) -> String? {
         guard let remaining = remainingSeconds(now: now) else { return nil }
         if remaining <= 0 {
-            return "Expired link"
+            return L10n.shared.tr(.editorExpiryExpired, fallback: "Expired link")
         }
         if remaining < 60 {
-            return "Expires in \(remaining)s"
+            return L10n.shared.trFmt(
+                .editorExpirySecs,
+                fallback: "Expires in {seconds}s",
+                args: [("seconds", String(remaining))]
+            )
         }
         if remaining < 3600 {
-            return "Expires in \(remaining / 60)m"
+            return L10n.shared.trFmt(
+                .editorExpiryMins,
+                fallback: "Expires in {minutes}m",
+                args: [("minutes", String(remaining / 60))]
+            )
         }
         let hours = remaining / 3600
         let mins = (remaining % 3600) / 60
-        return mins > 0 ? "Expires in \(hours)h \(mins)m" : "Expires in \(hours)h"
+        if mins > 0 {
+            return L10n.shared.trFmt(
+                .editorExpiryHoursMins,
+                fallback: "Expires in {hours}h {minutes}m",
+                args: [("hours", String(hours)), ("minutes", String(mins))]
+            )
+        }
+        return L10n.shared.trFmt(
+            .editorExpiryHours,
+            fallback: "Expires in {hours}h",
+            args: [("hours", String(hours))]
+        )
     }
 
     public var description: String { debugDescription }
@@ -130,8 +149,8 @@ public enum BackupImportModeChoice: String, CaseIterable, Hashable, Sendable {
 
     public var label: String {
         switch self {
-        case .merge: return "Merge"
-        case .replace: return "Replace"
+        case .merge: return L10n.shared.tr(.backupModeMerge, fallback: "Merge")
+        case .replace: return L10n.shared.tr(.backupModeReplace, fallback: "Replace")
         }
     }
 }

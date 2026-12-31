@@ -61,7 +61,7 @@ VersyxDesk is a 4-crate Cargo workspace (Rust 2024 edition; Windows 10/11 MSVC d
     │   │   │  # dvr_cache (two-tier 1920px), dvr_export (WebP/GIF/MP4/MD), session_recorder (MP4/MKV muxer), keysyms, protocol, visual_diff, watchers, guardrails, session_manager
     │   │   ├── agent/                 # runner, threads (per-host threads, replies & branching), tools, providers/{anthropic,openai_sub,gemini,openai_compat,ollama,harness}
     │   │   ├── diagnostics.rs         # Zero-secret Markdown diagnostics builder, MCP setup snippets, local probe
-    │   │   ├── i18n/                  # Pure-Rust 12-locale engine (mod.rs, keys.rs [2,831 keys, incl. 76 mobile.*], names.rs, catalog.rs) + 12 embedded locales/*.json (EN + 8 European + 3 CJK)
+    │   │   ├── i18n/                  # Pure-Rust 12-locale engine (mod.rs, keys.rs [3,181 keys, incl. 425 mobile.*], names.rs, catalog.rs) + 12 embedded locales/*.json (EN + 8 European + 3 CJK)
     │   │   ├── fleet.rs               # Multi-host Fleet Playbook dispatcher (Prompt & ActionSequence fan-out, human-only)
     │   │   ├── playbooks.rs           # Reusable Prompt & ActionSequence workflows (up to 24 steps), {{param}} interpolation, built-ins
     │   │   ├── recorder.rs            # Pure-Rust Record-to-Playbook workflow recorder, UIA snap & password masking compiler

@@ -6,6 +6,7 @@ import VersyxDeskLogic
 struct VaultLockOverlayView: View {
     @ObservedObject var vault: VaultCoordinator
     let showUnlockPrompt: Bool
+    @EnvironmentObject private var l10n: LocalizationStore
 
     var body: some View {
         ZStack {
@@ -20,7 +21,11 @@ struct VaultLockOverlayView: View {
                     Text("VersyxDesk")
                         .font(VersyxTheme.ui(22, weight: .semibold))
                         .foregroundStyle(VersyxTheme.textPrimary)
-                    Text(showUnlockPrompt ? "VersyxDesk Locked" : "Protected")
+                    Text(
+                        showUnlockPrompt
+                            ? l10n.tr(.vaultOverlayLocked, fallback: "VersyxDesk Locked")
+                            : l10n.tr(.vaultOverlayProtected, fallback: "Protected")
+                    )
                         .font(VersyxTheme.mono(12, weight: .regular))
                         .foregroundStyle(VersyxTheme.textMuted)
                 }
@@ -37,7 +42,14 @@ struct VaultLockOverlayView: View {
                     Button {
                         Task { await vault.unlock() }
                     } label: {
-                        Label("Unlock with \(vault.availableBiometry.displayName)", systemImage: iconName)
+                        Label(
+                            l10n.trFmt(
+                                .vaultUnlockWithName,
+                                fallback: "Unlock with {biometry}",
+                                args: [("biometry", vault.availableBiometry.displayName)]
+                            ),
+                            systemImage: iconName
+                        )
                             .frame(minWidth: 220)
                     }
                     .buttonStyle(.borderedProminent)

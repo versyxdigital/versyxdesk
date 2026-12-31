@@ -215,7 +215,13 @@ public final class MissionControlStore: ObservableObject {
             }
 
         if !untagged.isEmpty {
-            groups.append(HostTagGroup(title: "Untagged", tag: nil, hosts: untagged))
+            groups.append(
+                HostTagGroup(
+                    title: L10n.shared.common(.untagged, fallback: "Untagged"),
+                    tag: nil,
+                    hosts: untagged
+                )
+            )
         }
         return groups
     }
@@ -343,14 +349,27 @@ public final class MissionControlStore: ObservableObject {
 
     public func wakeHost(_ host: SavedHostMetadata) {
         guard let mac = host.macAddress, !mac.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            showToast("Add a MAC address in this PC's settings to use Wake-on-LAN.", tone: .warning)
+            showToast(
+                L10n.shared.tr(.hostsWolMissingMac, fallback: "Add a MAC address in this PC's settings to use Wake-on-LAN."),
+                tone: .warning
+            )
             return
         }
         do {
             _ = try coreBridge.sendWakeOnLan(macAddress: mac, broadcastOverride: host.wolBroadcast)
-            showToast("Sent wake signal to \(host.name).", tone: .success)
+            showToast(
+                L10n.shared.trFmt(.hostsWolSent, fallback: "Sent wake signal to {name}.", args: [("name", host.name)]),
+                tone: .success
+            )
         } catch {
-            showToast("Couldn't wake \(host.name): \(error.localizedDescription)", tone: .error)
+            showToast(
+                L10n.shared.trFmt(
+                    .hostsWolFailed,
+                    fallback: "Couldn't wake {name}: {error}",
+                    args: [("name", host.name), ("error", error.localizedDescription)]
+                ),
+                tone: .error
+            )
         }
     }
 
@@ -392,7 +411,10 @@ public final class MissionControlStore: ObservableObject {
             case .host(let hostUri):
                 pendingHostPairing = hostUri
                 if hostUri.isExpired() {
-                    showToast("Warning: pairing link has expired.", tone: .warning)
+                    showToast(
+                        L10n.shared.tr(.hostsPairingExpiredToast, fallback: "Warning: pairing link has expired."),
+                        tone: .warning
+                    )
                 }
                 return true
             case .companion(let companionUri):
@@ -401,7 +423,14 @@ public final class MissionControlStore: ObservableObject {
                 return true
             }
         } catch {
-            showToast("Invalid pairing link: \(error.localizedDescription)", tone: .error)
+            showToast(
+                L10n.shared.trFmt(
+                    .hostsPairingInvalidToast,
+                    fallback: "Invalid pairing link: {error}",
+                    args: [("error", error.localizedDescription)]
+                ),
+                tone: .error
+            )
             return false
         }
     }
@@ -452,7 +481,15 @@ public final class MissionControlStore: ObservableObject {
         }
 
         try persistCatalog()
-        showToast("Imported \(importedCount) \(importedCount == 1 ? "PC" : "PCs") from backup.", tone: .success)
+        showToast(
+            L10n.shared.trPlural(
+                .hostsBackupImportedCount,
+                count: UInt64(max(0, importedCount)),
+                fallbackSingular: "Imported {count} PC from backup.",
+                fallbackPlural: "Imported {count} PCs from backup."
+            ),
+            tone: .success
+        )
         return importedCount
     }
 

@@ -61,7 +61,7 @@ struct RemoteShellDrawer: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Copy shell output")
+                .accessibilityLabel(l10n.tr(.sessionShellCopyOutput, fallback: "Copy shell output"))
 
                 Button {
                     isCommandFocused = false
@@ -74,7 +74,7 @@ struct RemoteShellDrawer: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Close remote shell")
+                .accessibilityLabel(l10n.tr(.sessionShellClose, fallback: "Close remote shell"))
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 8)
@@ -94,7 +94,7 @@ struct RemoteShellDrawer: View {
                                     .textSelection(.enabled)
                             }
                         } else {
-                            Text("Starting \(viewModel.activeShellKind.label)…")
+                            Text(l10n.trFmt(.sessionShellStarting, fallback: "Starting {shell}…", args: [("shell", viewModel.activeShellKind.label)]))
                                 .font(VersyxTheme.mono(11.5))
                                 .foregroundStyle(.secondary)
                         }
@@ -131,7 +131,7 @@ struct RemoteShellDrawer: View {
                         shellChip("↓") { viewModel.sendShellKeystroke(key: "down") }
                         shellChip("←") { viewModel.sendShellKeystroke(key: "left") }
                         shellChip("→") { viewModel.sendShellKeystroke(key: "right") }
-                        shellChip("Paste") {
+                        shellChip(l10n.common(.paste, fallback: "Paste")) {
                             if let str = UIPasteboard.general.string, !str.isEmpty {
                                 viewModel.sendShellText(str)
                             }
@@ -161,14 +161,14 @@ struct RemoteShellDrawer: View {
                     }
                     .buttonStyle(.plain)
                     .padding(.horizontal, 10)
-                    .accessibilityLabel("Dismiss keyboard")
+                    .accessibilityLabel(l10n.tr(.sessionShellDismissKeyboard, fallback: "Dismiss keyboard"))
                 }
             }
             .background(VersyxTheme.groupedBackground)
 
             // Command entry bar
             HStack(spacing: 10) {
-                TextField("Type command…", text: $commandInput)
+                TextField(l10n.tr(.sessionShellPlaceholder, fallback: "Type command…"), text: $commandInput)
                     .font(VersyxTheme.mono(13))
                     .foregroundStyle(.primary)
                     .textInputAutocapitalization(.never)
@@ -183,7 +183,7 @@ struct RemoteShellDrawer: View {
                             .fill(VersyxTheme.groupedElevated)
                     )
 
-                Button("Send", action: submitCommand)
+                Button(l10n.common(.send, fallback: "Send"), action: submitCommand)
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
             }

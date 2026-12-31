@@ -52,7 +52,7 @@ struct MissionControlView: View {
             }
             .navigationTitle("VersyxDesk")
             .navigationBarTitleDisplayMode(.large)
-            .searchable(text: $store.searchQuery, prompt: "Search computers")
+            .searchable(text: $store.searchQuery, prompt: l10n.tr(.hostsSearchPlaceholder, fallback: "Search computers"))
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     HStack(spacing: 14) {
@@ -65,12 +65,12 @@ struct MissionControlView: View {
                             Button {
                                 Task { await store.refreshReachability() }
                             } label: {
-                                Label("Refresh Status", systemImage: "arrow.clockwise")
+                                Label(l10n.tr(.hostsRefreshStatus, fallback: "Refresh Status"), systemImage: "arrow.clockwise")
                             }
 
                             if !store.allTagsWithCounts.isEmpty {
                                 Toggle(isOn: $store.groupByTag) {
-                                    Label("Group by Tag", systemImage: "rectangle.3.group")
+                                    Label(l10n.tr(.hostsGroupByTag, fallback: "Group by Tag"), systemImage: "rectangle.3.group")
                                 }
 
                                 Menu {
@@ -78,9 +78,9 @@ struct MissionControlView: View {
                                         store.selectedTag = nil
                                     } label: {
                                         if store.selectedTag == nil {
-                                            Label("All Computers", systemImage: "checkmark")
+                                            Label(l10n.tr(.hostsAllComputers, fallback: "All Computers"), systemImage: "checkmark")
                                         } else {
-                                            Text("All Computers")
+                                            Text(l10n.tr(.hostsAllComputers, fallback: "All Computers"))
                                         }
                                     }
                                     ForEach(store.allTagsWithCounts, id: \.tag) { item in
@@ -97,7 +97,9 @@ struct MissionControlView: View {
                                     }
                                 } label: {
                                     Label(
-                                        store.selectedTag.map { "Tag: #\($0)" } ?? "Filter by Tag",
+                                        store.selectedTag.map {
+                                            l10n.trFmt(.hostsTagFilterActive, fallback: "Tag: #{tag}", args: [("tag", $0)])
+                                        } ?? l10n.tr(.hostsFilterByTag, fallback: "Filter by Tag"),
                                         systemImage: "tag"
                                     )
                                 }
@@ -109,7 +111,7 @@ struct MissionControlView: View {
                                 showVaultSheet = true
                             } label: {
                                 Label(
-                                    "Security Vault",
+                                    l10n.tr(.hostsSecurityVault, fallback: "Security Vault"),
                                     systemImage: store.vault.biometricLockEnabled ? "lock.shield.fill" : "lock.shield"
                                 )
                             }
@@ -117,7 +119,7 @@ struct MissionControlView: View {
                             Button {
                                 showBackupSheet = true
                             } label: {
-                                Label("Backup & Restore", systemImage: "archivebox")
+                                Label(l10n.tr(.hostsBackupRestore, fallback: "Backup & Restore"), systemImage: "archivebox")
                             }
 
                             Button {
@@ -128,7 +130,7 @@ struct MissionControlView: View {
                         } label: {
                             Image(systemName: "ellipsis.circle")
                         }
-                        .accessibilityLabel("More options")
+                        .accessibilityLabel(l10n.tr(.commonMoreOptions, fallback: "More options"))
 
                         Button {
                             editorContext = EditorSheetContext(editingHost: nil, pairingDraft: nil)
@@ -136,7 +138,7 @@ struct MissionControlView: View {
                             Image(systemName: "plus")
                                 .fontWeight(.semibold)
                         }
-                        .accessibilityLabel("Add Windows PC")
+                        .accessibilityLabel(l10n.tr(.hostsAddWindowsPc, fallback: "Add Windows PC"))
                     }
                 }
             }
@@ -148,39 +150,59 @@ struct MissionControlView: View {
                 editingHost: ctx.editingHost,
                 pairingDraft: ctx.pairingDraft
             )
+            .environmentObject(l10n)
+            .environment(\.locale, l10n.swiftUILocale)
         }
         .sheet(isPresented: $showVaultSheet) {
             SecurityVaultSheet(store: store, vault: store.vault)
+                .environmentObject(l10n)
+                .environment(\.locale, l10n.swiftUILocale)
         }
         .sheet(isPresented: $showBackupSheet) {
             BackupAndRestoreSheet(store: store, vault: store.vault)
+                .environmentObject(l10n)
+                .environment(\.locale, l10n.swiftUILocale)
         }
         .sheet(isPresented: $showLanguagePicker) {
             LanguagePickerSheet(store: store)
                 .environmentObject(l10n)
                 .environmentObject(vault)
+                .environment(\.locale, l10n.swiftUILocale)
         }
         .alert(
-            "Remove PC?",
+            l10n.tr(.hostsRemoveTitle, fallback: "Remove PC?"),
             isPresented: Binding(
                 get: { pendingDeleteHost != nil },
                 set: { if !$0 { pendingDeleteHost = nil } }
             ),
             presenting: pendingDeleteHost
         ) { target in
-            Button("Remove", role: .destructive) {
+            Button(l10n.tr(.commonRemove, fallback: "Remove"), role: .destructive) {
                 do {
                     try store.deleteHost(id: target.id)
                 } catch {
-                    store.showToast("Couldn't remove \(target.name): \(error.localizedDescription)", tone: .error)
+                    store.showToast(
+                        l10n.trFmt(
+                            .hostsRemoveFailed,
+                            fallback: "Couldn't remove {name}: {error}",
+                            args: [("name", target.name), ("error", error.localizedDescription)]
+                        ),
+                        tone: .error
+                    )
                 }
                 pendingDeleteHost = nil
             }
-            Button("Cancel", role: .cancel) {
+            Button(l10n.common(.cancel, fallback: "Cancel"), role: .cancel) {
                 pendingDeleteHost = nil
             }
         } message: { target in
-            Text("This removes \(target.name) and its saved credentials from this device.")
+            Text(
+                l10n.trFmt(
+                    .hostsRemoveMessage,
+                    fallback: "This removes {name} and its saved credentials from this device.",
+                    args: [("name", target.name)]
+                )
+            )
         }
         .onChange(of: store.pendingHostPairing) { _, _ in
             consumePendingPairingIfReady()
@@ -211,11 +233,14 @@ struct MissionControlView: View {
             if let activeTag = store.selectedTag {
                 Section {
                     HStack {
-                        Label("Filtered by #\(activeTag)", systemImage: "tag")
+                        Label(
+                            l10n.trFmt(.hostsFilteredByTag, fallback: "Filtered by #{tag}", args: [("tag", activeTag)]),
+                            systemImage: "tag"
+                        )
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                         Spacer()
-                        Button("Clear") {
+                        Button(l10n.common(.clear, fallback: "Clear")) {
                             store.selectedTag = nil
                         }
                         .font(.subheadline)
@@ -227,13 +252,13 @@ struct MissionControlView: View {
             if store.groupedHosts.isEmpty {
                 Section {
                     VStack(spacing: 10) {
-                        Text("No matching computers")
+                        Text(l10n.tr(.hostsNoMatchingTitle, fallback: "No matching computers"))
                             .font(.headline)
                             .foregroundStyle(.primary)
-                        Text("Try clearing your search or tag filter.")
+                        Text(l10n.tr(.hostsNoMatchingSubtitle, fallback: "Try clearing your search or tag filter."))
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
-                        Button("Reset Filters") {
+                        Button(l10n.tr(.hostsResetFilters, fallback: "Reset Filters")) {
                             store.searchQuery = ""
                             store.selectedTag = nil
                         }
@@ -262,26 +287,26 @@ struct MissionControlView: View {
                                 Button {
                                     pendingDeleteHost = host
                                 } label: {
-                                    Label("Remove", systemImage: "trash")
+                                    Label(l10n.tr(.commonRemove, fallback: "Remove"), systemImage: "trash")
                                 }
                                 .tint(VersyxTheme.errorRed)
 
                                 Button {
                                     editorContext = EditorSheetContext(editingHost: host, pairingDraft: nil)
                                 } label: {
-                                    Label("Edit", systemImage: "gearshape")
+                                    Label(l10n.tr(.commonEdit, fallback: "Edit"), systemImage: "gearshape")
                                 }
                                 .tint(Color(uiColor: .systemGray2))
                             }
                         }
                     } header: {
                         if store.groupByTag {
-                            Text(group.title)
+                            Text(group.tag == nil ? l10n.common(.untagged, fallback: "Untagged") : group.title)
                                 .font(VersyxTheme.sectionHeaderFont)
                                 .foregroundStyle(.secondary)
                                 .textCase(nil)
                         } else {
-                            Text("Computers")
+                            Text(l10n.tr(.hostsSectionComputers, fallback: "Computers"))
                                 .font(VersyxTheme.sectionHeaderFont)
                                 .foregroundStyle(.secondary)
                                 .textCase(nil)
@@ -317,7 +342,7 @@ struct MissionControlView: View {
                     )
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.primary)
-                    Text("Connect to any Windows PC below to send automatically.")
+                    Text(l10n.tr(.hostsShareQueueHint, fallback: "Connect to any Windows PC below to send automatically."))
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
@@ -345,11 +370,11 @@ struct MissionControlView: View {
                 .foregroundStyle(.secondary)
 
             VStack(spacing: 6) {
-                Text("No Windows PCs Yet")
+                Text(l10n.tr(.hostsEmptyTitle, fallback: "No Windows PCs Yet"))
                     .font(.title3.weight(.semibold))
                     .foregroundStyle(.primary)
 
-                Text("Scan the QR code in VersyxDesk Host for quick setup, or add a Windows PC manually.")
+                Text(l10n.tr(.hostsEmptySubtitle, fallback: "Scan the QR code in VersyxDesk Host for quick setup, or add a Windows PC manually."))
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
@@ -368,7 +393,7 @@ struct MissionControlView: View {
                 Button {
                     editorContext = EditorSheetContext(editingHost: nil, pairingDraft: nil)
                 } label: {
-                    Label("Add PC", systemImage: "plus")
+                    Label(l10n.tr(.hostsAddPc, fallback: "Add PC"), systemImage: "plus")
                         .lineLimit(1)
                         .frame(maxWidth: .infinity)
                 }

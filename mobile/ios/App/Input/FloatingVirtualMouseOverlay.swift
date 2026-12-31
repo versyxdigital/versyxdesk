@@ -9,6 +9,7 @@ struct FloatingVirtualMouseOverlay: View {
     let containerSize: CGSize
     let safeAreaInsets: EdgeInsets
 
+    @EnvironmentObject private var l10n: LocalizationStore
     @State private var normalizedCenter: CGPoint = CGPoint(x: 0.28, y: 0.72)
     @State private var dragStartCenter: CGPoint?
     @State private var scrollLastY: CGFloat?
@@ -52,7 +53,7 @@ struct FloatingVirtualMouseOverlay: View {
                     .fill(VersyxTheme.hairlineStrong)
                     .frame(width: 28, height: 3.5)
                 Spacer()
-                Text("MOUSE")
+                Text(l10n.tr(.keymapVirtualMouseTitle, fallback: "MOUSE"))
                     .font(VersyxTheme.mono(9, weight: .semibold))
                     .foregroundStyle(VersyxTheme.textDim)
                 Spacer()
@@ -90,7 +91,7 @@ struct FloatingVirtualMouseOverlay: View {
             // LMB | MMB / Drag-Lock | RMB
             HStack(spacing: 5) {
                 VirtualMouseHoldButton(
-                    label: "LMB",
+                    label: l10n.tr(.inputMouseLmb, fallback: "LMB"),
                     isLatched: viewModel.isDragLocked,
                     accent: VersyxTheme.textPrimary
                 ) { pressed in
@@ -101,9 +102,9 @@ struct FloatingVirtualMouseOverlay: View {
                 // Mutually exclusive LongPress (Drag-Lock toggle) vs Tap (Middle Click) so
                 // releasing a long press never fires an unintended middle mouse button click.
                 VStack(spacing: 1) {
-                    Text(viewModel.isDragLocked ? "DRAG" : "MMB")
+                    Text(viewModel.isDragLocked ? l10n.tr(.keymapVirtualDrag, fallback: "DRAG") : l10n.tr(.inputMouseMmb, fallback: "MMB"))
                         .font(VersyxTheme.mono(10, weight: .semibold))
-                    Text(viewModel.isDragLocked ? "LOCK" : "HOLD")
+                    Text(viewModel.isDragLocked ? l10n.tr(.keymapVirtualLock, fallback: "LOCK") : l10n.tr(.keymapVirtualHold, fallback: "HOLD"))
                         .font(VersyxTheme.mono(8, weight: .regular))
                         .foregroundStyle(viewModel.isDragLocked ? VersyxTheme.warningAmber : VersyxTheme.textDim)
                 }
@@ -139,7 +140,7 @@ struct FloatingVirtualMouseOverlay: View {
                 )
 
                 VirtualMouseHoldButton(
-                    label: "RMB",
+                    label: l10n.tr(.inputMouseRmb, fallback: "RMB"),
                     isLatched: false,
                     accent: VersyxTheme.textPrimary
                 ) { pressed in

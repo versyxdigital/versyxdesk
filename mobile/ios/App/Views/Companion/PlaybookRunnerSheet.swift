@@ -14,6 +14,7 @@ struct PlaybookRunnerSheet: View {
     let onOpenThread: (String) -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var l10n: LocalizationStore
     @EnvironmentObject private var vault: VaultCoordinator
 
     @State private var paramValues: [String: String] = [:]
@@ -47,7 +48,7 @@ struct PlaybookRunnerSheet: View {
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
                         } header: {
-                            sectionTitle("About this playbook")
+                            sectionTitle(l10n.tr(.companionPlaybookAbout, fallback: "About this playbook"))
                         }
                         .listRowBackground(VersyxTheme.groupedBackground)
                     }
@@ -66,7 +67,7 @@ struct PlaybookRunnerSheet: View {
                                         }
                                         Spacer()
                                         if param.secret == true {
-                                            Text("Secret")
+                                            Text(l10n.tr(.companionPlaybookSecret, fallback: "Secret"))
                                                 .font(.caption.weight(.medium))
                                                 .foregroundStyle(VersyxTheme.warningAmber)
                                         }
@@ -77,12 +78,12 @@ struct PlaybookRunnerSheet: View {
                                         set: { paramValues[param.name] = $0 }
                                     )
                                     if param.secret == true {
-                                        SecureField("Required", text: binding)
+                                        SecureField(l10n.tr(.commonRequired, fallback: "Required"), text: binding)
                                             .textInputAutocapitalization(.never)
                                             .autocorrectionDisabled()
                                             .foregroundStyle(.secondary)
                                     } else {
-                                        TextField(param.defaultValue ?? "Enter value…", text: binding)
+                                        TextField(param.defaultValue ?? l10n.tr(.companionPlaybookEnterValue, fallback: "Enter value…"), text: binding)
                                             .textInputAutocapitalization(.never)
                                             .autocorrectionDisabled()
                                             .foregroundStyle(.secondary)
@@ -91,7 +92,7 @@ struct PlaybookRunnerSheet: View {
                                 .padding(.vertical, 2)
                             }
                         } header: {
-                            sectionTitle("Details")
+                            sectionTitle(l10n.tr(.companionPlaybookDetails, fallback: "Details"))
                         }
                         .listRowBackground(VersyxTheme.groupedBackground)
                     }
@@ -105,7 +106,7 @@ struct PlaybookRunnerSheet: View {
                                 if isRunning {
                                     ProgressView()
                                 } else {
-                                    Label("Run Playbook", systemImage: "play.fill")
+                                    Label(l10n.tr(.companionPlaybookRun, fallback: "Run Playbook"), systemImage: "play.fill")
                                         .font(.body.weight(.semibold))
                                 }
                                 Spacer()
@@ -115,7 +116,7 @@ struct PlaybookRunnerSheet: View {
                         .frame(minHeight: 36)
                     } footer: {
                         if defaultSessionId == nil {
-                            Text("Open a remote desktop session in VersyxDesk on your PC before running a Playbook.")
+                            Text(l10n.tr(.companionPlaybookNoSession, fallback: "Open a remote desktop session in VersyxDesk on your PC before running a Playbook."))
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                         }
@@ -129,7 +130,7 @@ struct PlaybookRunnerSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(sequenceResult == nil ? "Cancel" : "Done") {
+                    Button(sequenceResult == nil ? l10n.common(.cancel, fallback: "Cancel") : l10n.common(.done, fallback: "Done")) {
                         scrubDraftValues()
                         dismiss()
                     }
@@ -166,21 +167,29 @@ struct PlaybookRunnerSheet: View {
 
                 VStack(alignment: .leading, spacing: 3) {
                     if result.pausedBeforeSubmit == true {
-                        Text("Paused before submit")
+                        Text(l10n.tr(.companionPlaybookPausedSubmit, fallback: "Paused before submit"))
                             .font(.body.weight(.semibold))
                             .foregroundStyle(.primary)
                     } else if result.ok {
-                        Text("Playbook completed")
+                        Text(l10n.tr(.companionPlaybookCompleted, fallback: "Playbook completed"))
                             .font(.body.weight(.semibold))
                             .foregroundStyle(.primary)
                     } else {
-                        Text("Playbook finished with issues")
+                        Text(l10n.tr(.companionPlaybookIssues, fallback: "Playbook finished with issues"))
                             .font(.body.weight(.semibold))
                             .foregroundStyle(.primary)
                     }
 
                     if let done = result.completedSteps, let total = result.totalSteps {
-                        Text("Completed \(done) of \(total) \(total == 1 ? "step" : "steps") on your PC.")
+                        Text(
+                            l10n.trPlural(
+                                .companionPlaybookStepsProgress,
+                                count: UInt64(max(0, total)),
+                                fallbackSingular: "Completed {done} of {count} step on your PC.",
+                                fallbackPlural: "Completed {done} of {count} steps on your PC.",
+                                extraArgs: [("done", String(done))]
+                            )
+                        )
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     } else if let status = result.status, !status.isEmpty {
@@ -192,14 +201,14 @@ struct PlaybookRunnerSheet: View {
             }
             .padding(.vertical, 4)
 
-            Button("Done") {
+            Button(l10n.common(.done, fallback: "Done")) {
                 scrubDraftValues()
                 dismiss()
             }
             .fontWeight(.semibold)
             .frame(minHeight: 34)
         } header: {
-            sectionTitle("Result")
+            sectionTitle(l10n.tr(.companionPlaybookResult, fallback: "Result"))
         }
         .listRowBackground(VersyxTheme.groupedBackground)
     }
@@ -233,7 +242,7 @@ struct PlaybookRunnerSheet: View {
             isRunning = false
 
             guard let result else {
-                runError = companionStore.errorMessage ?? "Couldn't run this Playbook."
+                runError = companionStore.errorMessage ?? l10n.tr(.companionPlaybookRunFailed, fallback: "Couldn't run this Playbook.")
                 return
             }
 

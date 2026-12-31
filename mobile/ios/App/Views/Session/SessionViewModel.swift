@@ -11,9 +11,9 @@ enum KeyboardBarMode: String, CaseIterable, Equatable {
 
     var label: String {
         switch self {
-        case .input: return "Input"
-        case .shortcuts: return "Shortcuts"
-        case .pcKeyboard: return "PC Keys"
+        case .input: return L10n.shared.tr(.inputModeInput, fallback: "Input")
+        case .shortcuts: return L10n.shared.tr(.inputModeShortcuts, fallback: "Shortcuts")
+        case .pcKeyboard: return L10n.shared.tr(.inputModePcKeys, fallback: "PC Keys")
         }
     }
 }
@@ -36,9 +36,9 @@ enum AnnotationToolMode: String, CaseIterable, Equatable {
 
     var label: String {
         switch self {
-        case .off: return "Off"
-        case .laser: return "Laser"
-        case .draw: return "Draw"
+        case .off: return L10n.shared.common(.off, fallback: "Off")
+        case .laser: return L10n.shared.tr(.sessionAnnotationLaser, fallback: "Laser")
+        case .draw: return L10n.shared.tr(.sessionAnnotationDraw, fallback: "Draw")
         }
     }
 }
@@ -857,7 +857,9 @@ final class SessionViewModel: ObservableObject {
                 sendText: { driver.sendClipboardText($0) },
                 sendImagePng: { try driver.sendClipboardImage(pngBytes: $0) }
             )
-            statusBanner = sent ? "Clipboard sent to remote PC" : "Clipboard already in sync"
+            statusBanner = sent
+                ? L10n.shared.tr(.sessionClipboardSent, fallback: "Clipboard sent to remote PC")
+                : L10n.shared.tr(.sessionClipboardSynced, fallback: "Clipboard already in sync")
         }
     }
 
@@ -865,12 +867,12 @@ final class SessionViewModel: ObservableObject {
         guard capabilities.clipboardAllowed && capabilities.clipboardImageSupported,
               let driver = sessionDriver else { return }
         guard let png = clipboardService.preparePngForUpload(from: rawData) else {
-            statusBanner = "Image could not be encoded within 16 MiB limit."
+            statusBanner = L10n.shared.tr(.sessionClipboardImageLimit, fallback: "Image could not be encoded within 16 MiB limit.")
             return
         }
         do {
             try driver.sendClipboardImage(pngBytes: png)
-            statusBanner = "Photo copied to remote clipboard."
+            statusBanner = L10n.shared.tr(.sessionClipboardPhotoCopied, fallback: "Photo copied to remote clipboard.")
         } catch {
             statusBanner = error.localizedDescription
         }
@@ -960,7 +962,7 @@ final class SessionViewModel: ObservableObject {
         let shellId = nextShellId
         nextShellId &+= 1
         activeShellId = shellId
-        shellStatusText = "Opening \(chosen.label)…"
+        shellStatusText = L10n.shared.trFmt(.sessionShellOpening, fallback: "Opening {shell}…", args: [("shell", chosen.label)])
         do {
             try driver.shellOpen(shellId: shellId, kind: chosen, cols: cols, rows: rows, initialCwd: nil)
             terminalSnapshot = emu.snapshot(scrollOffsetFromBottom: 0)
@@ -995,7 +997,7 @@ final class SessionViewModel: ObservableObject {
     func copyShellOutputToClipboard() {
         if let plain = terminalEmulator?.extractPlainText(maxLines: 400), !plain.isEmpty {
             UIPasteboard.general.string = plain
-            statusBanner = "Copied terminal output."
+            statusBanner = L10n.shared.tr(.sessionShellCopied, fallback: "Copied terminal output.")
         }
     }
 
@@ -1102,7 +1104,7 @@ final class SessionViewModel: ObservableObject {
 
     func cancelTransfer(id: UInt64) {
         try? sessionDriver?.cancelFileTransfer(transferId: id)
-        markTransferFailed(transferId: id, cancelled: true, detail: "Cancelled")
+        markTransferFailed(transferId: id, cancelled: true, detail: L10n.shared.tr(.companionStatusStopped, fallback: "Stopped"))
     }
 
     func cancelAllActiveTransfers() {
@@ -1280,13 +1282,14 @@ final class SessionViewModel: ObservableObject {
             }
         case .exited(let shellId, let code, let reason):
             guard shellId == activeShellId else { return }
-            shellStatusText = "Exited (\(code.map(String.init) ?? "?"))\(reason.map { " · \($0)" } ?? "")"
+            let exited = L10n.shared.trFmt(.sessionShellExited, fallback: "Exited ({code})", args: [("code", code.map(String.init) ?? "?")])
+            shellStatusText = exited + (reason.map { " · \($0)" } ?? "")
             activeShellId = nil
         case .policyChanged(let allowed, let message):
             capabilities.remoteShellAllowed = allowed
             if !allowed {
                 closeRemoteShell()
-                statusBanner = message ?? "Remote Shell disabled by host."
+                statusBanner = message ?? L10n.shared.tr(.sessionShellDisabled, fallback: "Remote Shell disabled by host.")
             }
         case .error(_, let message):
             shellStatusText = message
@@ -1298,7 +1301,11 @@ final class SessionViewModel: ObservableObject {
 
     fileprivate func applyFileTransferAck(_ ack: FileTransferAckModel) {
         if !ack.ok, let err = ack.error {
-            statusBanner = "Transfer failed (\(ack.filename)): \(err)"
+            statusBanner = L10n.shared.trFmt(
+                .sessionFilesTransferFailed,
+                fallback: "Transfer failed ({file}): {error}",
+                args: [("file", ack.filename), ("error", err)]
+            )
         }
     }
 
@@ -1331,7 +1338,7 @@ final class SessionViewModel: ObservableObject {
 
     fileprivate func markTransferFailed(transferId: UInt64, cancelled: Bool, detail: String) {
         guard let idx = activeTransfers.firstIndex(where: { $0.id == transferId }) else { return }
-        activeTransfers[idx].failedMessage = cancelled ? "Cancelled" : detail
+        activeTransfers[idx].failedMessage = cancelled ? L10n.shared.tr(.companionStatusStopped, fallback: "Stopped") : detail
         cleanupTransferResources(transferId: transferId, succeeded: false)
     }
 

@@ -11,6 +11,8 @@ struct SessionStateOverlay: View {
     let onRetryNow: () -> Void
     let onClose: () -> Void
 
+    @EnvironmentObject private var l10n: LocalizationStore
+
     var body: some View {
         ZStack {
             Color.black.opacity(0.76)
@@ -21,13 +23,13 @@ struct SessionStateOverlay: View {
                 case .connecting:
                     ProgressView()
                         .controlSize(.large)
-                    Text("Connecting to \(host.name)")
+                    Text(l10n.commonFmt(.connectingHost, fallback: "Connecting to {host}…", args: [("host", host.name)]))
                         .font(.headline)
                         .foregroundStyle(.primary)
                     Text(host.endpointDisplay)
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
-                    Button("Cancel", action: onClose)
+                    Button(l10n.common(.cancel, fallback: "Cancel"), action: onClose)
                         .buttonStyle(.bordered)
                         .padding(.top, 2)
 
@@ -36,35 +38,53 @@ struct SessionStateOverlay: View {
                     Image(systemName: "hand.raised.fill")
                         .font(.system(size: 32))
                         .foregroundStyle(VersyxTheme.warningAmber)
-                    Text("Waiting for Approval")
+                    Text(l10n.tr(.sessionWaitingApproval, fallback: "Waiting for Approval"))
                         .font(.headline)
                         .foregroundStyle(.primary)
                     Text("\(secs)s")
                         .font(.title2.weight(.semibold).monospacedDigit())
                         .foregroundStyle(VersyxTheme.warningAmber)
-                    Text("Approval is required on \(host.name). Approve this connection on the PC to continue.")
+                    Text(
+                        l10n.trFmt(
+                            .sessionWaitingApprovalBody,
+                            fallback: "Approval is required on {host}. Approve this connection on the PC to continue.",
+                            args: [("host", host.name)]
+                        )
+                    )
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
-                    Button("Cancel", action: onClose)
+                    Button(l10n.common(.cancel, fallback: "Cancel"), action: onClose)
                         .buttonStyle(.bordered)
                         .padding(.top, 2)
 
                 case .reconnecting(let attempt, let maxAttempts, let delayMs, let reason):
                     ProgressView()
                         .tint(VersyxTheme.warningAmber)
-                    Text("Reconnecting (\(attempt)/\(maxAttempts))")
+                    Text(
+                        l10n.trFmt(
+                            .sessionReconnectingAttempt,
+                            fallback: "Reconnecting ({attempt}/{max})",
+                            args: [("attempt", String(attempt)), ("max", String(maxAttempts))]
+                        )
+                    )
                         .font(.headline)
                         .foregroundStyle(.primary)
-                    Text(String(format: "Retrying in %.1fs · %@", Double(delayMs) / 1000.0, reason))
+                    Text(
+                        l10n.trFmt(
+                            .sessionRetryingIn,
+                            fallback: "Retrying in {seconds}s · {reason}",
+                            args: [("seconds", String(format: "%.1f", Double(delayMs) / 1000.0)), ("reason", reason)]
+                        )
+                    )
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
                         .lineLimit(3)
                     HStack(spacing: 10) {
-                        Button("Retry Now", action: onRetryNow)
+                        Button(l10n.tr(.sessionRetryNow, fallback: "Retry Now"), action: onRetryNow)
                             .buttonStyle(.borderedProminent)
-                        Button("Cancel", action: onClose)
+                        Button(l10n.common(.cancel, fallback: "Cancel"), action: onClose)
                             .buttonStyle(.bordered)
                     }
                     .padding(.top, 2)
@@ -73,7 +93,11 @@ struct SessionStateOverlay: View {
                     Image(systemName: isTlsPinMismatch ? "shield.slash.fill" : "bolt.slash")
                         .font(.system(size: 30))
                         .foregroundStyle(isTlsPinMismatch ? VersyxTheme.errorRed : .secondary)
-                    Text(isTlsPinMismatch ? "Security Certificate Changed" : "Disconnected")
+                    Text(
+                        isTlsPinMismatch
+                            ? l10n.tr(.sessionCertChanged, fallback: "Security Certificate Changed")
+                            : l10n.common(.disconnected, fallback: "Disconnected")
+                    )
                         .font(.headline)
                         .foregroundStyle(isTlsPinMismatch ? VersyxTheme.errorRed : .primary)
                     if let reason, !reason.isEmpty {
@@ -85,10 +109,10 @@ struct SessionStateOverlay: View {
                     }
                     HStack(spacing: 10) {
                         if recoverable && !isTlsPinMismatch {
-                            Button("Reconnect", action: onRetryNow)
+                            Button(l10n.common(.reconnect, fallback: "Reconnect"), action: onRetryNow)
                                 .buttonStyle(.borderedProminent)
                         }
-                        Button("Done", action: onClose)
+                        Button(l10n.common(.done, fallback: "Done"), action: onClose)
                             .buttonStyle(.bordered)
                     }
                     .padding(.top, 2)

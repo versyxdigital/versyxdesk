@@ -215,13 +215,14 @@ private struct MarkdownCodeBlockView: View {
     let language: String?
     let code: String
 
+    @EnvironmentObject private var l10n: LocalizationStore
     @State private var copied: Bool = false
     @State private var copyResetTask: Task<Void, Never>?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
-                Text(language?.isEmpty == false ? language! : "Code")
+                Text(language?.isEmpty == false ? language! : l10n.tr(.commonCode, fallback: "Code"))
                     .font(VersyxTheme.mono(10.5, weight: .medium))
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -238,7 +239,7 @@ private struct MarkdownCodeBlockView: View {
                     HStack(spacing: 4) {
                         Image(systemName: copied ? "checkmark" : "doc.on.doc")
                             .font(.system(size: 11, weight: .medium))
-                        Text(copied ? "Copied" : "Copy")
+                        Text(copied ? l10n.common(.copied, fallback: "Copied") : l10n.common(.copy, fallback: "Copy"))
                             .font(.caption2.weight(.medium))
                     }
                     .foregroundStyle(copied ? VersyxTheme.liveGreen : .secondary)

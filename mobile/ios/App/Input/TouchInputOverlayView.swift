@@ -84,6 +84,7 @@ final class ViewportHostUIView: UIView {
     private let inputOverlay: TouchInputOverlayView
     private weak var viewModel: SessionViewModel?
     private var lastReportedSize: CGSize = .zero
+    private var lastReportedScale: CGFloat = 0
 
     init(viewModel: SessionViewModel) {
         self.viewModel = viewModel
@@ -116,11 +117,25 @@ final class ViewportHostUIView: UIView {
         fatalError("init(coder:) has not been implemented")
     }
 
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        guard window != nil else { return }
+        viewModel?.renderer?.refreshDisplayLinkRate(for: mtkView)
+        reportViewportGeometryIfNeeded()
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
-        if bounds.size != lastReportedSize, bounds.width > 1, bounds.height > 1 {
+        reportViewportGeometryIfNeeded()
+    }
+
+    private func reportViewportGeometryIfNeeded() {
+        guard bounds.width > 1, bounds.height > 1 else { return }
+        let scale = max(1.0, window?.screen.scale ?? traitCollection.displayScale)
+        if bounds.size != lastReportedSize || scale != lastReportedScale {
             lastReportedSize = bounds.size
-            viewModel?.updateViewportSize(bounds.size)
+            lastReportedScale = scale
+            viewModel?.updateViewportSize(bounds.size, displayScale: scale)
         }
     }
 
@@ -145,10 +160,16 @@ final class ViewportHostUIView: UIView {
 final class TouchInputOverlayView: UIView, UIGestureRecognizerDelegate, UIPencilInteractionDelegate, UIPointerInteractionDelegate {
     private weak var viewModel: SessionViewModel?
     var touchMode: TouchInputMode = .trackpad {
-        didSet { updateGestureAvailability() }
+        didSet {
+            guard touchMode != oldValue else { return }
+            updateGestureAvailability()
+        }
     }
     var viewportPanZoomMode: Bool = false {
-        didSet { updateGestureAvailability() }
+        didSet {
+            guard viewportPanZoomMode != oldValue else { return }
+            updateGestureAvailability()
+        }
     }
     var captureHardwareKeys: Bool = true
 

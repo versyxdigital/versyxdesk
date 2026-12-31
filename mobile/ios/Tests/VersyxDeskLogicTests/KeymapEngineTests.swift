@@ -81,6 +81,22 @@ final class KeymapEngineTests: XCTestCase {
 
         let fired = engine.endRadialMenu(controlId: "rad-1", slices: slices)
         XCTAssertEqual(fired, [.hotkey(keys: ["4"])])
+
+        // Cancelled radial gesture clears selection without firing
+        engine.beginRadialMenu(controlId: "rad-2")
+        XCTAssertEqual(engine.updateRadialSelection(controlId: "rad-2", dx: 60, dy: 0, sliceCount: 4), 1)
+        engine.cancelRadialMenu(controlId: "rad-2")
+        XCTAssertTrue(engine.endRadialMenu(controlId: "rad-2", slices: slices).isEmpty)
+    }
+
+    func testTouchLookResidualAccumulationPreservesSubPixelMicroAim() {
+        let engine = KeymapRuntimeEngine()
+        // 0.2 pt * 1.0 * 2.2 = 0.44 px per tick -> first two ticks accumulate 0.88 -> third emits 1 px!
+        XCTAssertTrue(engine.handleTouchLookDrag(deltaPointsX: 0.2, deltaPointsY: 0, sensitivity: 1.0, invertY: false).isEmpty)
+        XCTAssertTrue(engine.handleTouchLookDrag(deltaPointsX: 0.2, deltaPointsY: 0, sensitivity: 1.0, invertY: false).isEmpty)
+        let third = engine.handleTouchLookDrag(deltaPointsX: 0.2, deltaPointsY: 0, sensitivity: 1.0, invertY: false)
+        XCTAssertEqual(third, [.relativeMouse(dx: 1, dy: 0, buttonMask: 0)])
+        engine.resetTouchLookResiduals()
     }
 
     func testTouchLookInvertYAndToggleHoldButton() {

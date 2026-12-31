@@ -97,6 +97,7 @@ pub trait MobileCompanionObserver: Send + Sync {
 }
 
 struct StreamState {
+    stream_gen: u64,
     shutdown_tx: Option<watch::Sender<bool>>,
     observer: Option<Arc<dyn MobileCompanionObserver>>,
 }
@@ -202,6 +203,7 @@ impl MobileCompanionClient {
         Ok(Arc::new(Self {
             client,
             stream_state: Arc::new(Mutex::new(StreamState {
+                stream_gen: 0,
                 shutdown_tx: None,
                 observer: None,
             })),
@@ -233,16 +235,26 @@ impl MobileCompanionClient {
             .map_err(|e| self.map_err_and_notify(e))?;
 
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-        {
+        let my_gen = {
             let mut st = self.stream_state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(prev) = st.shutdown_tx.take() {
                 let _ = prev.send(true);
             }
+            st.stream_gen = st.stream_gen.wrapping_add(1);
             st.shutdown_tx = Some(shutdown_tx);
             st.observer = Some(observer.clone());
-        }
+            st.stream_gen
+        };
+        let state_ref = self.stream_state.clone();
 
         tokio::spawn(async move {
+            let is_current = || {
+                state_ref
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .stream_gen
+                    == my_gen
+            };
             let mut vault_lock_reported = false;
             loop {
                 tokio::select! {
@@ -254,6 +266,10 @@ impl MobileCompanionClient {
                         }
                     }
                     frame = ws.next_event_or_close() => {
+                        if !is_current() {
+                            ws.close().await;
+                            break;
+                        }
                         match frame {
                             Ok(CompanionWsFrame::Event(ev)) => {
                                 let is_vault_lock = matches!(
@@ -311,6 +327,7 @@ impl MobileCompanionClient {
 
     pub fn stop_events_stream(&self) {
         if let Ok(mut st) = self.stream_state.lock() {
+            st.stream_gen = st.stream_gen.wrapping_add(1);
             if let Some(tx) = st.shutdown_tx.take() {
                 let _ = tx.send(true);
             }

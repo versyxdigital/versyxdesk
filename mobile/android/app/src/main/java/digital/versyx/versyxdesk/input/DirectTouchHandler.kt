@@ -1,9 +1,11 @@
 package digital.versyx.versyxdesk.input
 
+import digital.versyx.versyxdesk.core.DesktopCoordinate
 import digital.versyx.versyxdesk.core.MobileCoreBridge
 import digital.versyx.versyxdesk.core.RemoteTouchContact
 import digital.versyx.versyxdesk.core.TouchContactPhase
 import digital.versyx.versyxdesk.core.ViewportLayoutRect
+import kotlin.math.floor
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
@@ -27,7 +29,7 @@ data class TouchPointerSample(
  *   scroll/pinch.
  */
 class DirectTouchHandler(
-    private val coreBridge: MobileCoreBridge,
+    @Suppress("unused") private val coreBridge: MobileCoreBridge,
     private val inputController: RemoteInputController,
     private val onPinchZoomPan: (scaleFactor: Float, focusX: Float, focusY: Float, panDx: Float, panDy: Float) -> Unit = { _, _, _, _, _ -> },
     private val clockMs: () -> Long = { System.currentTimeMillis() },
@@ -116,7 +118,7 @@ class DirectTouchHandler(
 
     private fun handleNativeTouchDown(sample: TouchPointerSample, layout: ViewportLayoutRect) {
         if (activeNativeContacts.size >= MAX_TOUCH_CONTACTS) return
-        val pt = coreBridge.viewportPointToDesktop(sample.viewX, sample.viewY, layout)
+        val pt = mapViewPointToDesktop(sample.viewX, sample.viewY, layout)
         val cid = nextContactId++
         if (nextContactId > 60_000) nextContactId = 1
         if (primaryPointerId == null) {
@@ -156,7 +158,7 @@ class DirectTouchHandler(
         val batch = mutableListOf<RemoteTouchContact>()
         for ((ptrId, c) in activeNativeContacts) {
             val sample = byId[ptrId] ?: continue
-            val pt = coreBridge.viewportPointToDesktop(sample.viewX, sample.viewY, layout)
+            val pt = mapViewPointToDesktop(sample.viewX, sample.viewY, layout)
             val (cw, ch) = contactSizeDesktopPx(sample, layout)
             c.desktopX = pt.x
             c.desktopY = pt.y
@@ -181,7 +183,7 @@ class DirectTouchHandler(
 
     private fun handleNativeTouchUp(sample: TouchPointerSample, layout: ViewportLayoutRect) {
         val lifted = activeNativeContacts[sample.pointerId] ?: return
-        val pt = coreBridge.viewportPointToDesktop(sample.viewX, sample.viewY, layout)
+        val pt = mapViewPointToDesktop(sample.viewX, sample.viewY, layout)
         lifted.desktopX = pt.x
         lifted.desktopY = pt.y
         val batch = activeNativeContacts.entries.map { (ptrId, c) ->
@@ -210,7 +212,7 @@ class DirectTouchHandler(
         layout: ViewportLayoutRect,
     ) {
         if (allActive.size == 1) {
-            val pt = coreBridge.viewportPointToDesktop(sample.viewX, sample.viewY, layout)
+            val pt = mapViewPointToDesktop(sample.viewX, sample.viewY, layout)
             fallbackDownMs = clockMs()
             fallbackDownViewX = sample.viewX
             fallbackDownViewY = sample.viewY
@@ -238,7 +240,7 @@ class DirectTouchHandler(
                 fallbackTravel,
                 hypot(s.viewX - fallbackDownViewX, s.viewY - fallbackDownViewY),
             )
-            val pt = coreBridge.viewportPointToDesktop(s.viewX, s.viewY, layout)
+            val pt = mapViewPointToDesktop(s.viewX, s.viewY, layout)
             val elapsed = clockMs() - fallbackDownMs
             if (!fallbackLongPressFired && elapsed >= LONG_PRESS_RMB_MS && fallbackTravel <= LONG_PRESS_SLOP_PX) {
                 fallbackLongPressFired = true
@@ -271,7 +273,7 @@ class DirectTouchHandler(
         layout: ViewportLayoutRect,
     ) {
         if (remaining.isEmpty()) {
-            val pt = coreBridge.viewportPointToDesktop(sample.viewX, sample.viewY, layout)
+            val pt = mapViewPointToDesktop(sample.viewX, sample.viewY, layout)
             val elapsed = clockMs() - fallbackDownMs
             if (!fallbackLongPressFired && elapsed >= LONG_PRESS_RMB_MS && fallbackTravel <= LONG_PRESS_SLOP_PX) {
                 inputController.setMouseButton(RemoteInputController.BUTTON_LEFT, false, pt.x, pt.y)
@@ -304,6 +306,32 @@ class DirectTouchHandler(
 
     private fun normalizePressure(raw: Float): Int =
         if (raw.isFinite()) (raw.coerceIn(0f, 1f) * 1024f).roundToInt().coerceIn(0, 1024) else 512
+
+    /**
+     * Pure-Kotlin zero-JNA viewport-to-desktop mapping matching `versyxdesk-mobile-core/src/viewport.rs`
+     * so 10-finger 120 Hz Direct Touch never incurs per-finger FFI crossings on the UI thread.
+     */
+    private fun mapViewPointToDesktop(
+        viewX: Float,
+        viewY: Float,
+        layout: ViewportLayoutRect,
+    ): DesktopCoordinate {
+        val dw = layout.desktopW.coerceAtLeast(1)
+        val dh = layout.desktopH.coerceAtLeast(1)
+        val scale = if (layout.effectiveScale.isFinite() && layout.effectiveScale > 0.0001f) {
+            layout.effectiveScale
+        } else {
+            1f
+        }
+        val vx = if (viewX.isFinite()) viewX else 0f
+        val vy = if (viewY.isFinite()) viewY else 0f
+        val rawX = (vx - layout.offsetX) / scale
+        val rawY = (vy - layout.offsetY) / scale
+        val inBounds = rawX >= 0f && rawX < dw.toFloat() && rawY >= 0f && rawY < dh.toFloat()
+        val x = floor(rawX).toInt().coerceIn(0, dw - 1)
+        val y = floor(rawY).toInt().coerceIn(0, dh - 1)
+        return DesktopCoordinate(x = x, y = y, inBounds = inBounds)
+    }
 
     companion object {
         const val MAX_TOUCH_CONTACTS = 10

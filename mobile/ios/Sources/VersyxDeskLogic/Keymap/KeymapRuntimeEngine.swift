@@ -31,6 +31,8 @@ public final class KeymapRuntimeEngine {
     private var gamepadSeq: UInt16 = 0
     private var activeRadialControlId: String?
     private var activeRadialSliceIndex: Int?
+    private var touchLookResidualX: Float = 0
+    private var touchLookResidualY: Float = 0
 
     public init(inputAllowed: Bool = true) {
         self.inputAllowed = inputAllowed
@@ -190,6 +192,12 @@ public final class KeymapRuntimeEngine {
         return idx
     }
 
+    public func cancelRadialMenu(controlId: String) {
+        guard activeRadialControlId == controlId else { return }
+        activeRadialControlId = nil
+        activeRadialSliceIndex = nil
+    }
+
     public func endRadialMenu(controlId: String, slices: [KeymapRadialSliceModel]) -> [KeymapRuntimeAction] {
         guard activeRadialControlId == controlId else { return [] }
         defer {
@@ -229,11 +237,20 @@ public final class KeymapRuntimeEngine {
     ) -> [KeymapRuntimeAction] {
         guard inputAllowed else { return [] }
         let sens = max(0.1, min(sensitivity, 5.0))
-        let dx = Int32((deltaPointsX * sens * 2.2).rounded())
+        let scaledX = deltaPointsX * sens * 2.2 + touchLookResidualX
         let rawY = invertY ? -deltaPointsY : deltaPointsY
-        let dy = Int32((rawY * sens * 2.2).rounded())
+        let scaledY = rawY * sens * 2.2 + touchLookResidualY
+        let dx = Int32(scaledX.rounded(.towardZero))
+        let dy = Int32(scaledY.rounded(.towardZero))
+        touchLookResidualX = scaledX - Float(dx)
+        touchLookResidualY = scaledY - Float(dy)
         guard dx != 0 || dy != 0 else { return [] }
         return [.relativeMouse(dx: dx, dy: dy, buttonMask: currentMouseButtonMask)]
+    }
+
+    public func resetTouchLookResiduals() {
+        touchLookResidualX = 0
+        touchLookResidualY = 0
     }
 
     // MARK: - Deterministic Cleanup
@@ -282,6 +299,8 @@ public final class KeymapRuntimeEngine {
 
         activeRadialControlId = nil
         activeRadialSliceIndex = nil
+        touchLookResidualX = 0
+        touchLookResidualY = 0
         return out
     }
 

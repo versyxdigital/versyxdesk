@@ -70,6 +70,12 @@ fn find_next_start_code(data: &[u8], from: usize) -> Option<(usize, usize)> {
     None
 }
 
+fn push_unique_param_set(list: &mut Vec<Vec<u8>>, nal: &[u8]) {
+    if !list.iter().any(|existing| existing.as_slice() == nal) {
+        list.push(nal.to_vec());
+    }
+}
+
 fn push_avcc_nal(dst: &mut Vec<u8>, nal: &[u8]) -> Result<(), MobileError> {
     let len = u32::try_from(nal.len())
         .map_err(|_| MobileError::invalid("NAL unit exceeds 32-bit AVCC length prefix."))?;
@@ -153,8 +159,9 @@ pub fn parse_annex_b_access_unit(
                     MobileActiveVideoCodec::H264 => {
                         let nal_type = nal[0] & 0x1F;
                         match nal_type {
-                            7 => sps.push(nal.to_vec()),
-                            8 => pps.push(nal.to_vec()),
+                            // Require at least 1 RBSP byte after the 1-byte H.264 NAL header.
+                            7 if nal.len() >= 2 => push_unique_param_set(&mut sps, nal),
+                            8 if nal.len() >= 2 => push_unique_param_set(&mut pps, nal),
                             5 => {
                                 is_idr = true;
                                 vcl_nal_count += 1;
@@ -177,9 +184,10 @@ pub fn parse_annex_b_access_unit(
                         if nal.len() >= 2 {
                             let nal_type = (nal[0] >> 1) & 0x3F;
                             match nal_type {
-                                32 => vps.push(nal.to_vec()),
-                                33 => sps.push(nal.to_vec()),
-                                34 => pps.push(nal.to_vec()),
+                                // Require at least 1 RBSP byte after the 2-byte HEVC NAL header.
+                                32 if nal.len() >= 3 => push_unique_param_set(&mut vps, nal),
+                                33 if nal.len() >= 3 => push_unique_param_set(&mut sps, nal),
+                                34 if nal.len() >= 3 => push_unique_param_set(&mut pps, nal),
                                 16..=21 => {
                                     // IRAP random access pictures (BLA, IDR_W_RADL, IDR_N_LP, CRA).
                                     is_idr = true;
@@ -209,17 +217,20 @@ pub fn parse_annex_b_access_unit(
 
     let (has_parameter_sets, csd0, csd1) = match codec {
         MobileActiveVideoCodec::H264 => {
+            let complete = !sps.is_empty() && !pps.is_empty();
             let mut c0 = Vec::new();
-            for s in &sps {
-                c0.extend_from_slice(&ANNEX_B_START_CODE_4);
-                c0.extend_from_slice(s);
-            }
             let mut c1 = Vec::new();
-            for p in &pps {
-                c1.extend_from_slice(&ANNEX_B_START_CODE_4);
-                c1.extend_from_slice(p);
+            if complete {
+                for s in &sps {
+                    c0.extend_from_slice(&ANNEX_B_START_CODE_4);
+                    c0.extend_from_slice(s);
+                }
+                for p in &pps {
+                    c1.extend_from_slice(&ANNEX_B_START_CODE_4);
+                    c1.extend_from_slice(p);
+                }
             }
-            (!sps.is_empty() && !pps.is_empty(), c0, c1)
+            (complete, c0, c1)
         }
         MobileActiveVideoCodec::Hevc => {
             let complete = !vps.is_empty() && !sps.is_empty() && !pps.is_empty();
@@ -256,4 +267,43 @@ pub fn parse_annex_b_access_unit(
         vcl_nal_count,
         total_nal_count,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deduplicates_param_sets_rejects_empty_rbsp_and_clears_incomplete_h264_csd() {
+        // Duplicate SPS + 1-byte empty-RBSP PPS (0x68 alone) -> PPS rejected -> incomplete CSD.
+        let incomplete = vec![
+            0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1E, // SPS #1
+            0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1E, // Duplicate SPS
+            0, 0, 0, 1, 0x68, // Truncated 1-byte PPS (empty RBSP)
+            0, 0, 0, 1, 0x65, 0x88, // IDR slice
+        ];
+        let parsed = parse_annex_b_access_unit(MobileActiveVideoCodec::H264, incomplete)
+            .expect("parse incomplete H264");
+        assert_eq!(parsed.sps.len(), 1, "duplicate SPS must be deduplicated");
+        assert!(parsed.pps.is_empty(), "1-byte PPS with empty RBSP must be dropped");
+        assert!(!parsed.has_parameter_sets);
+        assert!(parsed.csd0.is_empty(), "incomplete H264 must not leak partial csd0");
+        assert!(parsed.csd1.is_empty());
+
+        // Complete SPS + PPS (with duplicates) produces clean single-copy CSD0 & CSD1.
+        let complete = vec![
+            0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1E,
+            0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1E,
+            0, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80,
+            0, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80,
+            0, 0, 0, 1, 0x65, 0x88,
+        ];
+        let parsed_ok = parse_annex_b_access_unit(MobileActiveVideoCodec::H264, complete)
+            .expect("parse complete H264");
+        assert_eq!(parsed_ok.sps.len(), 1);
+        assert_eq!(parsed_ok.pps.len(), 1);
+        assert!(parsed_ok.has_parameter_sets);
+        assert_eq!(parsed_ok.csd0, vec![0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1E]);
+        assert_eq!(parsed_ok.csd1, vec![0, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80]);
+    }
 }

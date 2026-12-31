@@ -52,4 +52,38 @@ final class AudioRingBufferTests: XCTestCase {
         ring.reset()
         XCTAssertEqual(ring.availableToRead, 0)
     }
+
+    func testHighWaterLatencyTrimPreservesNewestWholeFramesAndAtomicBoolFlag() {
+        let flag = AtomicBoolFlag(false)
+        XCTAssertFalse(flag.value)
+        flag.value = true
+        XCTAssertTrue(flag.value)
+        flag.value = false
+        XCTAssertFalse(flag.value)
+
+        // Default capacity 65,536, high-water 13,440 (140 ms), trim target 3,840 (40 ms).
+        let ring = AudioRingBuffer()
+        // Write 10 Opus frames (19,200 samples = 200 ms) with distinct ramp values.
+        for frameIdx in 0..<10 {
+            let val = Float(frameIdx + 1) * 0.1
+            let chunk = [Float](repeating: val, count: AudioRingBuffer.opusFrameSamples)
+            XCTAssertEqual(ring.write(chunk), AudioRingBuffer.opusFrameSamples)
+        }
+        XCTAssertEqual(ring.availableToRead, 19_200)
+
+        // Next consumer read trims oldest backlog down to ~40 ms (3,840 samples) before reading
+        // 240 frames (480 samples), so newest audio plays cleanly without silent gap.
+        var left = [Float](repeating: 0, count: 240)
+        var right = [Float](repeating: 0, count: 240)
+        let readFrames = left.withUnsafeMutableBufferPointer { lBuf in
+            right.withUnsafeMutableBufferPointer { rBuf in
+                ring.readDeinterleaved(left: lBuf.baseAddress!, right: rBuf.baseAddress!, frameCount: 240)
+            }
+        }
+        XCTAssertEqual(readFrames, 240)
+        // Newest 3,840 samples correspond to frames 8 & 9 (0.9 and 1.0).
+        XCTAssertEqual(left[0], 0.9, accuracy: 0.0001)
+        XCTAssertEqual(right[0], 0.9, accuracy: 0.0001)
+        XCTAssertEqual(ring.availableToRead, AudioRingBuffer.defaultTrimTargetSamples - 480)
+    }
 }

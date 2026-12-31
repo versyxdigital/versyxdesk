@@ -19,17 +19,19 @@ constexpr int32_t kChannelCount = 2;
 // Power-of-two capacity: 32,768 interleaved stereo floats (~341 ms @ 48 kHz stereo).
 constexpr size_t kRingCapacitySamples = 32768;
 constexpr size_t kRingMask = kRingCapacitySamples - 1;
-// Maximum queued latency target before producer requests flush (~140 ms).
+// Maximum queued latency target before producer requests smooth latency trim (~140 ms).
 constexpr size_t kMaxTargetQueuedSamples = 13440; // 140 ms * 48 * 2
+// Smooth trim target keeping newest ~35 ms buffered so jitter spikes never create silent gaps.
+constexpr size_t kTargetKeepSamples = 3360; // 35 ms * 48 * 2 (stereo aligned)
 
 class LockFreePcmRingBuffer {
 public:
     LockFreePcmRingBuffer() : buffer_(kRingCapacitySamples, 0.0f) {}
 
     size_t availableToRead() const {
-        const size_t r = readIndex_.load(std::memory_order_acquire);
-        const size_t w = writeIndex_.load(std::memory_order_acquire);
-        return w >= r ? (w - r) : 0;
+        const uint64_t r = readIndex_.load(std::memory_order_acquire);
+        const uint64_t w = writeIndex_.load(std::memory_order_acquire);
+        return w >= r ? static_cast<size_t>(w - r) : 0;
     }
 
     size_t write(const float* src, size_t sampleCount) {
@@ -38,9 +40,9 @@ public:
         }
         // Align to stereo frame boundary.
         sampleCount &= ~static_cast<size_t>(1);
-        const size_t r = readIndex_.load(std::memory_order_acquire);
-        const size_t w = writeIndex_.load(std::memory_order_relaxed);
-        const size_t queued = w >= r ? (w - r) : 0;
+        const uint64_t r = readIndex_.load(std::memory_order_acquire);
+        const uint64_t w = writeIndex_.load(std::memory_order_relaxed);
+        const size_t queued = w >= r ? static_cast<size_t>(w - r) : 0;
         const size_t freeSpace = (kRingCapacitySamples - 2) > queued
             ? (kRingCapacitySamples - 2) - queued
             : 0;
@@ -49,14 +51,14 @@ public:
             return 0;
         }
 
-        const size_t start = w & kRingMask;
+        const size_t start = static_cast<size_t>(w & kRingMask);
         const size_t firstChunk = std::min(toWrite, kRingCapacitySamples - start);
         std::memcpy(&buffer_[start], src, firstChunk * sizeof(float));
         if (toWrite > firstChunk) {
             std::memcpy(&buffer_[0], src + firstChunk, (toWrite - firstChunk) * sizeof(float));
         }
 
-        writeIndex_.store(w + toWrite, std::memory_order_release);
+        writeIndex_.store(w + static_cast<uint64_t>(toWrite), std::memory_order_release);
         return toWrite;
     }
 
@@ -64,13 +66,13 @@ public:
         if (dst == nullptr || sampleCount == 0) {
             return 0;
         }
-        const size_t r = readIndex_.load(std::memory_order_relaxed);
-        const size_t w = writeIndex_.load(std::memory_order_acquire);
-        const size_t avail = w >= r ? (w - r) : 0;
+        const uint64_t r = readIndex_.load(std::memory_order_relaxed);
+        const uint64_t w = writeIndex_.load(std::memory_order_acquire);
+        const size_t avail = w >= r ? static_cast<size_t>(w - r) : 0;
         const size_t toRead = std::min(sampleCount, avail);
 
         if (toRead > 0) {
-            const size_t start = r & kRingMask;
+            const size_t start = static_cast<size_t>(r & kRingMask);
             const size_t firstChunk = std::min(toRead, kRingCapacitySamples - start);
             for (size_t i = 0; i < firstChunk; ++i) {
                 dst[i] = std::clamp(buffer_[start + i] * gain, -1.0f, 1.0f);
@@ -79,7 +81,7 @@ public:
             for (size_t i = 0; i < secondChunk; ++i) {
                 dst[firstChunk + i] = std::clamp(buffer_[i] * gain, -1.0f, 1.0f);
             }
-            readIndex_.store(r + toRead, std::memory_order_release);
+            readIndex_.store(r + static_cast<uint64_t>(toRead), std::memory_order_release);
         }
 
         if (toRead < sampleCount) {
@@ -92,24 +94,41 @@ public:
         flushRequested_.store(true, std::memory_order_release);
     }
 
-    void applyFlushIfRequestedOnConsumer() {
+    void requestLatencyTrim() {
+        trimRequested_.store(true, std::memory_order_release);
+    }
+
+    void applyMaintenanceOnConsumer() {
         if (flushRequested_.exchange(false, std::memory_order_acq_rel)) {
-            const size_t w = writeIndex_.load(std::memory_order_acquire);
+            trimRequested_.store(false, std::memory_order_relaxed);
+            const uint64_t w = writeIndex_.load(std::memory_order_acquire);
             readIndex_.store(w, std::memory_order_release);
+            return;
+        }
+        if (trimRequested_.exchange(false, std::memory_order_acq_rel)) {
+            const uint64_t r = readIndex_.load(std::memory_order_relaxed);
+            const uint64_t w = writeIndex_.load(std::memory_order_acquire);
+            const uint64_t avail = w >= r ? (w - r) : 0;
+            if (avail > kTargetKeepSamples) {
+                const uint64_t drop = (avail - kTargetKeepSamples) & ~static_cast<uint64_t>(1);
+                readIndex_.store(r + drop, std::memory_order_release);
+            }
         }
     }
 
     void resetUnlocked() {
         flushRequested_.store(false, std::memory_order_relaxed);
+        trimRequested_.store(false, std::memory_order_relaxed);
         readIndex_.store(0, std::memory_order_relaxed);
         writeIndex_.store(0, std::memory_order_relaxed);
     }
 
 private:
     std::vector<float> buffer_;
-    alignas(64) std::atomic<size_t> readIndex_{0};
-    alignas(64) std::atomic<size_t> writeIndex_{0};
+    alignas(64) std::atomic<uint64_t> readIndex_{0};
+    alignas(64) std::atomic<uint64_t> writeIndex_{0};
     std::atomic<bool> flushRequested_{false};
+    std::atomic<bool> trimRequested_{false};
 };
 
 class OboeAudioEngine final : public std::enable_shared_from_this<OboeAudioEngine>,
@@ -140,7 +159,7 @@ public:
             return 0;
         }
         if (ring_.availableToRead() > kMaxTargetQueuedSamples) {
-            ring_.requestFlush();
+            ring_.requestLatencyTrim();
         }
         return static_cast<int32_t>(ring_.write(samples, sampleCount));
     }
@@ -169,7 +188,7 @@ public:
         if (numFrames <= 0 || audioData == nullptr) {
             return oboe::DataCallbackResult::Continue;
         }
-        ring_.applyFlushIfRequestedOnConsumer();
+        ring_.applyMaintenanceOnConsumer();
         auto* out = static_cast<float*>(audioData);
         const size_t neededSamples = static_cast<size_t>(numFrames) * kChannelCount;
         const float gain = gain_.load(std::memory_order_relaxed);

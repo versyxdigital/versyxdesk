@@ -11,6 +11,8 @@ struct QuadUniforms {
 struct YCbCrUniforms {
     float3x3 matrix;
     float3 offset;
+    float2 yMaxUv;
+    float2 uvMaxUv;
 };
 
 struct VertexOut {
@@ -45,11 +47,16 @@ fragment float4 versyx_nv12_fragment(
     VertexOut in [[stage_in]],
     texture2d<float> yPlane [[texture(0)]],
     texture2d<float> uvPlane [[texture(1)]],
-    sampler texSampler [[sampler(0)]],
+    sampler ySampler [[sampler(0)]],
+    sampler uvSampler [[sampler(1)]],
     constant YCbCrUniforms &color [[buffer(0)]]
 ) {
-    float y = yPlane.sample(texSampler, in.texCoord).r;
-    float2 cbcr = uvPlane.sample(texSampler, in.texCoord).rg;
+    // Clamp coordinates to the last active texel center so padded macroblock rows/cols
+    // (e.g. 1088 vs 1080) never bleed during linear filtering while keeping exact geometry.
+    float2 yCoord = min(in.texCoord, color.yMaxUv);
+    float2 uvCoord = min(in.texCoord, color.uvMaxUv);
+    float y = yPlane.sample(ySampler, yCoord).r;
+    float2 cbcr = uvPlane.sample(uvSampler, uvCoord).rg;
     float3 yuv = float3(y, cbcr.x, cbcr.y) + color.offset;
     float3 rgb = saturate(color.matrix * yuv);
     return float4(rgb, 1.0);

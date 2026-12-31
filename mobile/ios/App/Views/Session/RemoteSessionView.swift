@@ -7,7 +7,6 @@ import VersyxDeskLogic
 /// countdown banner, compact edge-docked Session Menu, and Power-User sheets.
 struct RemoteSessionView: View {
     @Environment(\.scenePhase) private var scenePhase
-    @Environment(\.displayScale) private var displayScale
     @EnvironmentObject private var l10n: LocalizationStore
     @EnvironmentObject private var vault: VaultCoordinator
 
@@ -73,7 +72,10 @@ struct RemoteSessionView: View {
                 if viewModel.state.isConnected {
                     VStack(spacing: 8) {
                         HStack(alignment: .center, spacing: 8) {
-                            SessionTelemetryHUD(viewModel: viewModel)
+                            SessionTelemetryHUD(
+                                viewModel: viewModel,
+                                telemetryStore: viewModel.telemetryStore
+                            )
                             Spacer(minLength: 6)
                             if !viewModel.isKeymapEditMode {
                                 SessionTopControlsCluster(
@@ -189,12 +191,6 @@ struct RemoteSessionView: View {
                         )
                     }
                 }
-            }
-            .onChange(of: geo.size) { _, next in
-                viewModel.updateViewportSize(next, displayScale: displayScale)
-            }
-            .onAppear {
-                viewModel.updateViewportSize(geo.size, displayScale: displayScale)
             }
         }
         .statusBarHidden(true)

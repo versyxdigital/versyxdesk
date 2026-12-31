@@ -44,7 +44,10 @@ jobs:
             throw "Could not parse [workspace.package] version from Cargo.toml"
           }
           if ($version -match '^(\d+)\.(\d+)\.(\d+)') {
-            $versionCode = ([int]$Matches[1] * 10000) + ([int]$Matches[2] * 100) + [int]$Matches[3]
+            # Match mobile-release.yml's `base_code * 1000` scale so Play Store / dev builds and
+            # GitHub Release APKs share a single monotonic versionCode namespace.
+            $baseCode = ([int]$Matches[1] * 10000) + ([int]$Matches[2] * 100) + [int]$Matches[3]
+            $versionCode = $baseCode * 1000
           } else {
             throw "Unsupported SemVer format '$version' for Android versionCode computation"
           }

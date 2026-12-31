@@ -607,11 +607,14 @@ pub fn render_vault_modal(
                                     })
                                     .hover(|s| s.text_color(theme::text_white()))
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.vault_modal_tab = tab;
-                                        if tab == VaultModalTab::MobileCompanion {
-                                            this.refresh_companion_tab_data_async(cx);
+                                        if this.vault_modal_tab != tab {
+                                            this.companion_clear_transient_state();
+                                            this.vault_modal_tab = tab;
+                                            if tab == VaultModalTab::MobileCompanion {
+                                                this.refresh_companion_tab_data_async(cx);
+                                            }
+                                            cx.notify();
                                         }
-                                        cx.notify();
                                     }))
                                     .child(label)
                             })),
@@ -1778,11 +1781,7 @@ fn render_qr_canvas(matrix: Arc<QrMatrix>, size_px: f32) -> impl IntoElement {
 
 fn format_companion_timestamp(iso: &str) -> String {
     let trimmed = iso.trim();
-    if trimmed.len() >= 16 {
-        trimmed[..16].replace('T', " ")
-    } else {
-        trimmed.to_string()
-    }
+    trimmed.chars().take(16).collect::<String>().replace('T', " ")
 }
 
 fn render_companion_bridge_tab(
@@ -1905,6 +1904,7 @@ fn render_companion_bridge_tab(
                                 )
                                 .child(
                                     div()
+                                        .min_w_0()
                                         .truncate()
                                         .text_size(px(theme::TEXT_SM))
                                         .font_weight(FontWeight::MEDIUM)
@@ -2579,6 +2579,7 @@ fn render_companion_bridge_tab(
                                         .gap(px(6.))
                                         .child(
                                             div()
+                                                .min_w_0()
                                                 .truncate()
                                                 .text_size(px(theme::TEXT_SM))
                                                 .font_weight(FontWeight::MEDIUM)

@@ -110,4 +110,40 @@ class TrackpadGestureEngineTest {
         engine.onPointerUp(5L)
         assertTrue(session.mouseCalls.isEmpty())
     }
+
+    @Test
+    fun absoluteTrackpadModeAvoidsRelativeMouseDriftWhilePreservingGamingRelativeMouse() {
+        var now = 1_000L
+        val session = FakeDesktopSessionHandle(allowRelativeMouse = true)
+        val controller = RemoteInputController({ session }).apply {
+            relativeMouseSupported = true
+            trackpadUseAbsoluteCoordinates = true
+            updateDesktopGeometry(1920, 1080)
+        }
+        val engine = TrackpadGestureEngine(controller, { _, _, _, _, _ -> }, clockMs = { now })
+
+        // Trackpad drag, click, drag-lock, scroll, and button release all emit absolute/wheel events.
+        engine.onPointerDown(1L, 100f, 100f)
+        engine.onPointerMove(1L, 120f, 110f)
+        engine.onPointerUp(1L)
+        assertTrue("Trackpad drag should use absolute mouse calls", session.mouseCalls.isNotEmpty())
+        assertTrue("Trackpad drag must not emit relative mouse calls", session.relativeMouseCalls.isEmpty())
+
+        controller.setDragLock(true)
+        assertTrue(session.relativeMouseCalls.isEmpty())
+        assertEquals(RemoteInputController.BUTTON_LEFT, session.mouseCalls.last().buttonMask)
+
+        controller.sendScroll(deltaY = 120, deltaX = 0)
+        assertTrue(session.wheelCalls.isNotEmpty())
+        assertTrue(session.relativeMouseCalls.isEmpty())
+
+        controller.releaseAllHeldMouseButtons()
+        assertEquals(0, session.mouseCalls.last().buttonMask)
+        assertTrue(session.relativeMouseCalls.isEmpty())
+
+        // Direct pointer-capture / touch-look `moveRelative` still uses true 0x36 RelativeMouse.
+        controller.moveRelative(15, -10)
+        assertEquals(1, session.relativeMouseCalls.size)
+        assertEquals(15, session.relativeMouseCalls.first().dx)
+    }
 }

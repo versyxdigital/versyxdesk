@@ -5,28 +5,37 @@ import VersyxDeskLogic
 /// Low-latency 48 kHz stereo remote audio player powered by `AVAudioEngine` + `AVAudioSourceNode`
 /// and a lock-free C11 SPSC `AudioRingBuffer`.
 ///
-/// Real-time audio thread guarantees:
+/// Real-time & lifecycle guarantees:
 /// - `MobileOpusDecoder` runs exclusively on a serial `.userInteractive` decode queue (never on
 ///   CoreAudio's RT render thread), synthesizing up to 3 PLC frames on Opus sequence gaps.
-/// - `AVAudioSourceNode` render block reads directly from `AudioRingBuffer` with zero locks, zero
-///   heap allocations, jitter pre-roll, and 5 ms fade-out on underrun.
-/// - Observes `AVAudioSession` interruptions and route changes and deactivates cleanly on mute/stop.
+/// - `enqueue(_:)` checks a lock-free atomic `mutedFlag` without ever touching lifecycle locks.
+/// - All `AVAudioSession` & `AVAudioEngine` lifecycle operations run on a dedicated serial
+///   `lifecycleQueue` off `@MainActor` so UI interactions never hitch on CoreAudio IPC.
+/// - Observes interruptions, route changes (without recursive `.categoryChange` loops), engine
+///   configuration changes, and media services resets.
 final class MobileAudioPlayer: @unchecked Sendable {
     private static let maxPlcFramesPerGap: UInt32 = 3
 
+    private let lifecycleQueue = DispatchQueue(label: "digital.versyx.audio.lifecycle", qos: .userInitiated)
     private let decodeQueue = DispatchQueue(label: "digital.versyx.audio.decode", qos: .userInteractive)
     private let ringBuffer: AudioRingBuffer
     private let opusDecoder: OpusDecoderDriverProtocol?
+    private let mutedFlag = AtomicBoolFlag(false)
 
-    private let engineLock = NSLock()
+    // Accessed strictly on `lifecycleQueue`.
     private var audioEngine: AVAudioEngine?
     private var sourceNode: AVAudioSourceNode?
     private var isRunning: Bool = false
     private var isMuted: Bool = false
     private var pausedByInterruption: Bool = false
+
+    // Accessed strictly on `decodeQueue`.
     private var lastOpusSeq: UInt32?
+
     private var interruptionObserver: NSObjectProtocol?
     private var routeChangeObserver: NSObjectProtocol?
+    private var configChangeObserver: NSObjectProtocol?
+    private var mediaResetObserver: NSObjectProtocol?
 
     init(
         opusDecoder: OpusDecoderDriverProtocol?,
@@ -39,89 +48,84 @@ final class MobileAudioPlayer: @unchecked Sendable {
 
     deinit {
         removeAudioSessionObservers()
-        stop()
+        stopSyncForDeinit()
     }
 
     func start() {
-        engineLock.lock()
-        guard !isRunning else {
-            engineLock.unlock()
-            return
+        lifecycleQueue.async { [weak self] in
+            guard let self, !self.isRunning else { return }
+            self.isRunning = true
+            self.pausedByInterruption = false
+            self.mutedFlag.value = self.isMuted
+            if !self.isMuted {
+                self.configureAudioSession(active: true)
+                _ = self.startEngineOnLifecycleQueue()
+            }
         }
-        isRunning = true
-        pausedByInterruption = false
-        let muted = isMuted
-        if !muted {
-            configureAudioSession(active: true)
-            _ = startEngineLocked()
-        }
-        engineLock.unlock()
     }
 
     func stop() {
-        engineLock.lock()
-        let hadActiveEngine = (audioEngine != nil)
-        let wasRunning = isRunning
-        isRunning = false
-        pausedByInterruption = false
-        tearDownEngineLocked()
-        engineLock.unlock()
-
-        // Consumer CoreAudio render thread is now guaranteed stopped and `engineLock` is released,
-        // so resetting producer state and the SPSC ring buffer synchronously is strictly race-free.
-        decodeQueue.sync {
-            self.lastOpusSeq = nil
-            try? self.opusDecoder?.reset()
-            self.ringBuffer.reset()
+        mutedFlag.value = true
+        // Capture `self` strongly for async teardown so `disconnect()` releasing the last
+        // reference performs `AVAudioSession.setActive(false)` off `@MainActor` instead of
+        // synchronously inside `deinit`.
+        lifecycleQueue.async {
+            let hadActiveEngine = (self.audioEngine != nil)
+            let wasRunning = self.isRunning
+            self.isRunning = false
+            self.pausedByInterruption = false
+            self.tearDownEngineOnLifecycleQueue()
+            self.resetDecoderAndRingBufferSync()
+            if wasRunning && hadActiveEngine {
+                self.configureAudioSession(active: false)
+            }
         }
+    }
 
-        if wasRunning && hadActiveEngine {
-            configureAudioSession(active: false)
+    /// Re-engages playback when returning to the foreground if an earlier interruption ended
+    /// without `.shouldResume` or media services restarted while backgrounded.
+    func resumeIfNeeded() {
+        lifecycleQueue.async { [weak self] in
+            guard let self, self.isRunning, !self.isMuted else { return }
+            self.pausedByInterruption = false
+            if self.audioEngine?.isRunning != true {
+                self.tearDownEngineOnLifecycleQueue()
+                self.resetDecoderAndRingBufferSync()
+                self.configureAudioSession(active: true)
+                _ = self.startEngineOnLifecycleQueue()
+            }
         }
     }
 
     func setMuted(_ muted: Bool) {
-        engineLock.lock()
-        let changed = (isMuted != muted)
-        isMuted = muted
-        let hadActiveEngine = (audioEngine != nil)
-        if changed && muted {
-            tearDownEngineLocked()
-        }
-        let shouldStartNow = (changed && !muted && isRunning && !pausedByInterruption)
-        engineLock.unlock()
+        mutedFlag.value = muted
+        lifecycleQueue.async { [weak self] in
+            guard let self else { return }
+            let changed = (self.isMuted != muted)
+            self.isMuted = muted
+            guard changed else { return }
 
-        guard changed else { return }
-
-        if muted {
-            // Engine is torn down and lock released: drain/reset safely before returning.
-            decodeQueue.sync {
-                self.lastOpusSeq = nil
-                try? self.opusDecoder?.reset()
-                self.ringBuffer.reset()
+            if muted {
+                let hadActiveEngine = (self.audioEngine != nil)
+                self.tearDownEngineOnLifecycleQueue()
+                self.resetDecoderAndRingBufferSync()
+                if hadActiveEngine {
+                    self.configureAudioSession(active: false)
+                }
+            } else if self.isRunning {
+                self.pausedByInterruption = false
+                self.configureAudioSession(active: true)
+                _ = self.startEngineOnLifecycleQueue()
             }
-            if hadActiveEngine {
-                configureAudioSession(active: false)
-            }
-        } else if shouldStartNow {
-            engineLock.lock()
-            if isRunning && !isMuted && !pausedByInterruption {
-                configureAudioSession(active: true)
-                _ = startEngineLocked()
-            }
-            engineLock.unlock()
         }
     }
 
     /// Feeds incoming Opus or 48 kHz stereo PCM audio packets from Rust off the main thread.
     func enqueue(_ packet: AudioPacketModel) {
-        engineLock.lock()
-        let muted = isMuted
-        engineLock.unlock()
-        guard !muted else { return }
-
+        guard !mutedFlag.value else { return }
         decodeQueue.async { [weak self] in
-            self?.decodeOnQueue(packet)
+            guard let self, !self.mutedFlag.value else { return }
+            self.decodeOnQueue(packet)
         }
     }
 
@@ -158,27 +162,47 @@ final class MobileAudioPlayer: @unchecked Sendable {
         }
     }
 
-    // MARK: - AVAudioEngine & AVAudioSession Lifecycle
-
-    private func configureAudioSession(active: Bool) {
-        let session = AVAudioSession.sharedInstance()
-        do {
-            if active {
-                try session.setCategory(.playback, mode: .default, options: [])
-                try session.setPreferredSampleRate(Double(AudioRingBuffer.sampleRate))
-                try session.setPreferredIOBufferDuration(0.005)
-                try session.setActive(true)
-            } else {
-                try session.setActive(false, options: [.notifyOthersOnDeactivation])
-            }
-        } catch {
-            // Non-fatal: Simulator or restricted audio route may reject preferred buffer duration.
+    /// Safe to invoke strictly while `audioEngine` is stopped/paused on `lifecycleQueue`.
+    private func resetDecoderAndRingBufferSync() {
+        decodeQueue.sync {
+            self.lastOpusSeq = nil
+            try? self.opusDecoder?.reset()
+            self.ringBuffer.reset()
         }
     }
 
-    private func startEngineLocked() -> Bool {
+    private func stopSyncForDeinit() {
+        mutedFlag.value = true
+        let engine = audioEngine
+        let node = sourceNode
+        audioEngine = nil
+        sourceNode = nil
+        if let engine {
+            engine.stop()
+            if let node { engine.detach(node) }
+            try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+        }
+    }
+
+    // MARK: - AVAudioEngine & AVAudioSession Lifecycle (Runs on `lifecycleQueue`)
+
+    private func configureAudioSession(active: Bool) {
+        let session = AVAudioSession.sharedInstance()
+        if active {
+            // Isolate preferred sample-rate / IO-buffer hints so Simulator or restricted Bluetooth
+            // routes never prevent `setActive(true)` from executing.
+            try? session.setCategory(.playback, mode: .default, options: [])
+            try? session.setPreferredSampleRate(Double(AudioRingBuffer.sampleRate))
+            try? session.setPreferredIOBufferDuration(0.005)
+            try? session.setActive(true)
+        } else {
+            try? session.setActive(false, options: [.notifyOthersOnDeactivation])
+        }
+    }
+
+    private func startEngineOnLifecycleQueue() -> Bool {
         guard !isMuted else { return false }
-        tearDownEngineLocked()
+        tearDownEngineOnLifecycleQueue()
 
         guard let format = AVAudioFormat(
             commonFormat: .pcmFormatFloat32,
@@ -215,6 +239,7 @@ final class MobileAudioPlayer: @unchecked Sendable {
             try engine.start()
             self.audioEngine = engine
             self.sourceNode = node
+            installConfigChangeObserver(for: engine)
             return true
         } catch {
             engine.stop()
@@ -222,7 +247,11 @@ final class MobileAudioPlayer: @unchecked Sendable {
         }
     }
 
-    private func tearDownEngineLocked() {
+    private func tearDownEngineOnLifecycleQueue() {
+        if let obs = configChangeObserver {
+            NotificationCenter.default.removeObserver(obs)
+            configChangeObserver = nil
+        }
         if let engine = audioEngine {
             engine.stop()
             if let node = sourceNode {
@@ -233,21 +262,63 @@ final class MobileAudioPlayer: @unchecked Sendable {
         audioEngine = nil
     }
 
+    private func installConfigChangeObserver(for engine: AVAudioEngine) {
+        if let obs = configChangeObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        configChangeObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: engine,
+            queue: nil
+        ) { [weak self] _ in
+            self?.lifecycleQueue.async { [weak self] in
+                guard let self, self.isRunning, !self.isMuted, !self.pausedByInterruption else { return }
+                self.tearDownEngineOnLifecycleQueue()
+                self.resetDecoderAndRingBufferSync()
+                self.configureAudioSession(active: true)
+                _ = self.startEngineOnLifecycleQueue()
+            }
+        }
+    }
+
     private func installAudioSessionObservers() {
         let center = NotificationCenter.default
+        let session = AVAudioSession.sharedInstance()
         interruptionObserver = center.addObserver(
             forName: AVAudioSession.interruptionNotification,
-            object: AVAudioSession.sharedInstance(),
+            object: session,
             queue: nil
         ) { [weak self] notification in
-            self?.handleInterruption(notification)
+            let rawType = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            let rawOpts = (notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt) ?? 0
+            self?.lifecycleQueue.async { [weak self] in
+                self?.handleInterruption(rawType: rawType, rawOpts: rawOpts)
+            }
         }
         routeChangeObserver = center.addObserver(
             forName: AVAudioSession.routeChangeNotification,
-            object: AVAudioSession.sharedInstance(),
+            object: session,
             queue: nil
         ) { [weak self] notification in
-            self?.handleRouteChange(notification)
+            let rawReason = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+            self?.lifecycleQueue.async { [weak self] in
+                self?.handleRouteChange(rawReason: rawReason)
+            }
+        }
+        mediaResetObserver = center.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification,
+            object: session,
+            queue: nil
+        ) { [weak self] _ in
+            self?.lifecycleQueue.async { [weak self] in
+                guard let self else { return }
+                self.tearDownEngineOnLifecycleQueue()
+                self.resetDecoderAndRingBufferSync()
+                if self.isRunning && !self.isMuted && !self.pausedByInterruption {
+                    self.configureAudioSession(active: true)
+                    _ = self.startEngineOnLifecycleQueue()
+                }
+            }
         }
     }
 
@@ -255,52 +326,52 @@ final class MobileAudioPlayer: @unchecked Sendable {
         let center = NotificationCenter.default
         if let obs = interruptionObserver { center.removeObserver(obs) }
         if let obs = routeChangeObserver { center.removeObserver(obs) }
+        if let obs = configChangeObserver { center.removeObserver(obs) }
+        if let obs = mediaResetObserver { center.removeObserver(obs) }
         interruptionObserver = nil
         routeChangeObserver = nil
+        configChangeObserver = nil
+        mediaResetObserver = nil
     }
 
-    private func handleInterruption(_ notification: Notification) {
-        guard let info = notification.userInfo,
-              let rawType = info[AVAudioSessionInterruptionTypeKey] as? UInt,
-              let type = AVAudioSession.InterruptionType(rawValue: rawType)
-        else { return }
-
-        engineLock.lock()
-        defer { engineLock.unlock() }
+    private func handleInterruption(rawType: UInt?, rawOpts: UInt) {
+        guard let rawType, let type = AVAudioSession.InterruptionType(rawValue: rawType) else { return }
         switch type {
         case .began:
             if isRunning {
                 pausedByInterruption = true
                 audioEngine?.pause()
+                resetDecoderAndRingBufferSync()
             }
         case .ended:
-            let rawOpts = (info[AVAudioSessionInterruptionOptionKey] as? UInt) ?? 0
+            let wasPaused = pausedByInterruption
+            // Always clear `pausedByInterruption` on `.ended` so audio never gets stuck muted
+            // when iOS omits `.shouldResume` (e.g. after Siri or a transient notification).
+            pausedByInterruption = false
             let opts = AVAudioSession.InterruptionOptions(rawValue: rawOpts)
-            if pausedByInterruption && isRunning && !isMuted && opts.contains(.shouldResume) {
-                pausedByInterruption = false
+            if wasPaused && isRunning && !isMuted && opts.contains(.shouldResume) {
+                resetDecoderAndRingBufferSync()
                 configureAudioSession(active: true)
-                _ = startEngineLocked()
+                _ = startEngineOnLifecycleQueue()
             }
         @unknown default:
             break
         }
     }
 
-    private func handleRouteChange(_ notification: Notification) {
-        guard let info = notification.userInfo,
-              let rawReason = info[AVAudioSessionRouteChangeReasonKey] as? UInt,
-              let reason = AVAudioSession.RouteChangeReason(rawValue: rawReason)
-        else { return }
-
-        engineLock.lock()
-        defer { engineLock.unlock() }
+    private func handleRouteChange(rawReason: UInt?) {
+        guard let rawReason, let reason = AVAudioSession.RouteChangeReason(rawValue: rawReason) else { return }
         guard isRunning && !isMuted && !pausedByInterruption else { return }
 
         switch reason {
-        case .oldDeviceUnavailable, .newDeviceAvailable, .categoryChange:
-            // Rebuild cleanly so hardware sample rate / channel route updates take effect without glitches.
+        case .oldDeviceUnavailable, .newDeviceAvailable:
+            // Rebuild cleanly when Bluetooth / wired audio output connects or disconnects.
+            // Stop the active AVAudioEngine BEFORE resetting the SPSC ring buffer so CoreAudio's
+            // RT render thread is guaranteed idle. Never call `setCategory` on `.categoryChange`.
+            tearDownEngineOnLifecycleQueue()
+            resetDecoderAndRingBufferSync()
             configureAudioSession(active: true)
-            _ = startEngineLocked()
+            _ = startEngineOnLifecycleQueue()
         default:
             break
         }

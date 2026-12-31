@@ -12,21 +12,21 @@ use crate::types::{
     MobileTouchContact, MobileVideoCodecConfig, MobileVideoCodecMode, MobileVideoCodecStatus,
     MobileVideoFrame,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{Notify, broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 use versyxdesk_core::desktop::audio::SessionAudioPacket;
 use versyxdesk_core::desktop::clipboard_image::decode_raw_png_to_clipboard_image;
 use versyxdesk_core::desktop::direct_native::{
-    AudioSinkSlot, CursorSinkSlot, DirectNativeEvent, DirectNativeHandle, ExternalVideoConfig,
-    FileTransferWireMessage, GamepadStatusSinkSlot, NativeClientOptions, RawVideoFrame,
-    RawVideoSinkSlot, RemoteShellUpdate, ShellSinkSlot, TileOverlaySinkSlot,
-    connect_direct_native_with_options,
+    AudioSinkSlot, CursorSinkSlot, DecodedTileOverlay, DirectNativeEvent, DirectNativeHandle,
+    ExternalMediaFrame, ExternalMediaSinkSlot, ExternalVideoConfig, FileTransferWireMessage,
+    GamepadStatusSinkSlot, NativeClientOptions, RawVideoFrame, RawVideoSinkSlot, RemoteShellUpdate,
+    ShellSinkSlot, connect_direct_native_with_options,
 };
 use versyxdesk_core::desktop::direct_rdp::{
     DirectRdpEvent, DirectRdpHandle, connect_direct_rdp_with_audio,
@@ -52,6 +52,11 @@ const POWER_RPC_TIMEOUT: Duration = Duration::from_secs(15);
 const TRANSFER_ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
 const TRANSFER_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const VIDEO_DECODE_STEPDOWN_THRESHOLD: u32 = 5;
+const VIDEO_STEPDOWN_GRACE_WINDOW: Duration = Duration::from_millis(1_500);
+const MEDIA_QUEUE_IDR_FLUSH_AGE: Duration = Duration::from_millis(60);
+const MEDIA_QUEUE_PFRAME_SHED_AGE: Duration = Duration::from_millis(120);
+const MEDIA_QUEUE_HARD_MAX_ITEMS: usize = 256;
+const MEDIA_QUEUE_KEYFRAME_REQ_COOLDOWN: Duration = Duration::from_millis(500);
 
 /// Foreign callback trait implemented by iOS (`Swift`) and Android (`Kotlin`) clients to observe
 /// streaming `256 KiB` chunked file uploads and resumable downloads (`<= 2 GiB`) without loading
@@ -99,7 +104,7 @@ pub trait MobileSessionObserver: Send + Sync {
 
 #[derive(Clone)]
 enum ActiveSessionHandle {
-    Native(Box<DirectNativeHandle>),
+    Native(Arc<DirectNativeHandle>),
     Rdp(DirectRdpHandle),
     Vnc(DirectVncHandle),
 }
@@ -115,10 +120,308 @@ impl ActiveSessionHandle {
 }
 
 struct VideoDecodeTracker {
-    config: MobileVideoCodecConfig,
+    /// User's preferred video codec config (restored automatically on reconnect).
+    user_preferred_config: MobileVideoCodecConfig,
+    /// Active runtime video codec config (may reflect transient decode step-down).
+    active_config: MobileVideoCodecConfig,
     active_codec: MobileActiveVideoCodec,
-    consecutive_errors: u32,
+    monitor_errors: HashMap<u32, u32>,
+    /// Post-stepdown grace window ignoring stale errors from the superseded codec until
+    /// `VideoCodecStatus` confirms the new codec or `report_video_decode_ok()` fires.
+    stepdown_grace: Option<(MobileActiveVideoCodec, Instant)>,
     h264_capable: bool,
+}
+
+enum MobileMediaWorkItem {
+    Video(RawVideoFrame),
+    TileOverlay(DecodedTileOverlay),
+    RgbaFrame(MobileRgbaFrame),
+}
+
+impl MobileMediaWorkItem {
+    fn monitor_index(&self) -> u32 {
+        match self {
+            Self::Video(v) => v.monitor_index,
+            Self::TileOverlay(o) => o.monitor_index,
+            Self::RgbaFrame(r) => r.monitor_index,
+        }
+    }
+}
+
+#[derive(Default)]
+struct MobileMediaQueueState {
+    queue: VecDeque<(Instant, MobileMediaWorkItem)>,
+    awaiting_idr: HashSet<u32>,
+    last_kf_req_at: Option<Instant>,
+    closed: bool,
+}
+
+/// Wire-ordered, GOP-aware media dispatch queue driving a dedicated OS worker thread so Swift /
+/// Kotlin video & tile FFI callbacks never run on Tokio worker threads and never stall `reader_task`.
+struct MobileMediaQueue {
+    inner: Arc<(Mutex<MobileMediaQueueState>, Condvar)>,
+}
+
+impl MobileMediaQueue {
+    fn spawn(
+        observer: Arc<dyn MobileSessionObserver>,
+    ) -> (Arc<Self>, Option<std::thread::JoinHandle<()>>) {
+        let inner = Arc::new((Mutex::new(MobileMediaQueueState::default()), Condvar::new()));
+        let worker_inner = inner.clone();
+        let join = std::thread::Builder::new()
+            .name("vxd-mob-media".into())
+            .spawn(move || {
+                let (lock, cvar) = &*worker_inner;
+                loop {
+                    let item = {
+                        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while st.queue.is_empty() && !st.closed {
+                            st = cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+                        }
+                        if let Some((_, next)) = st.queue.pop_front() {
+                            next
+                        } else if st.closed {
+                            break;
+                        } else {
+                            continue;
+                        }
+                    };
+                    match item {
+                        MobileMediaWorkItem::Video(frame) => {
+                            observer.on_video_frame(MobileVideoFrame {
+                                monitor_index: frame.monitor_index,
+                                codec: frame.codec.into(),
+                                width: frame.width,
+                                height: frame.height,
+                                seq: frame.seq,
+                                is_keyframe: frame.is_keyframe,
+                                bitrate_kbps: frame.bitrate_kbps,
+                                annex_b: frame.annex_b,
+                            });
+                        }
+                        MobileMediaWorkItem::TileOverlay(overlay) => {
+                            observer.on_tile_overlay(MobileTileOverlay {
+                                monitor_index: overlay.monitor_index,
+                                frame_width: overlay.frame_width,
+                                frame_height: overlay.frame_height,
+                                seq: overlay.seq,
+                                is_full_frame: overlay.is_full_frame,
+                                moves: overlay
+                                    .moves
+                                    .into_iter()
+                                    .map(|m| MobileMoveRect {
+                                        src_x: m.src_x,
+                                        src_y: m.src_y,
+                                        dst_x: m.dst_x,
+                                        dst_y: m.dst_y,
+                                        width: m.w,
+                                        height: m.h,
+                                    })
+                                    .collect(),
+                                tiles: overlay
+                                    .tiles
+                                    .into_iter()
+                                    .map(|t| MobileTilePatch {
+                                        x: t.x,
+                                        y: t.y,
+                                        width: t.width,
+                                        height: t.height,
+                                        rgba: t.rgba,
+                                    })
+                                    .collect(),
+                            });
+                        }
+                        MobileMediaWorkItem::RgbaFrame(frame) => {
+                            observer.on_rgba_frame(frame);
+                        }
+                    }
+                }
+            })
+            .ok();
+        (Arc::new(Self { inner }), join)
+    }
+
+    fn push_external(&self, item: ExternalMediaFrame, on_request_keyframe: &(dyn Fn() + Send + Sync)) {
+        let mut request_kf = false;
+        let (lock, cvar) = &*self.inner;
+        {
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if st.closed {
+                return;
+            }
+            let now = Instant::now();
+            match item {
+                ExternalMediaFrame::Video(vf) => {
+                    let mon = vf.monitor_index;
+                    if vf.is_keyframe {
+                        st.awaiting_idr.remove(&mon);
+                        let oldest_age = st
+                            .queue
+                            .iter()
+                            .find(|(_, it)| it.monitor_index() == mon)
+                            .map(|(ts, _)| now.saturating_duration_since(*ts));
+                        if oldest_age.is_some_and(|age| age >= MEDIA_QUEUE_IDR_FLUSH_AGE)
+                            || st.queue.len() >= MEDIA_QUEUE_HARD_MAX_ITEMS
+                        {
+                            st.queue.retain(|(_, it)| it.monitor_index() != mon);
+                        }
+                        while st.queue.len() >= MEDIA_QUEUE_HARD_MAX_ITEMS {
+                            st.queue.pop_front();
+                        }
+                        st.queue.push_back((now, MobileMediaWorkItem::Video(vf)));
+                    } else {
+                        if st.awaiting_idr.contains(&mon) {
+                            return;
+                        }
+                        let mut mon_count = 0usize;
+                        let mut oldest_ts: Option<Instant> = None;
+                        for (ts, it) in &st.queue {
+                            if it.monitor_index() == mon {
+                                mon_count += 1;
+                                if oldest_ts.is_none() {
+                                    oldest_ts = Some(*ts);
+                                }
+                            }
+                        }
+                        let stalled = mon_count >= 4
+                            && oldest_ts.is_some_and(|ts| {
+                                now.saturating_duration_since(ts) >= MEDIA_QUEUE_PFRAME_SHED_AGE
+                            });
+                        if stalled || st.queue.len() >= MEDIA_QUEUE_HARD_MAX_ITEMS {
+                            st.queue.retain(|(_, it)| it.monitor_index() != mon);
+                            st.awaiting_idr.insert(mon);
+                            if st.last_kf_req_at.is_none_or(|t| {
+                                now.saturating_duration_since(t) >= MEDIA_QUEUE_KEYFRAME_REQ_COOLDOWN
+                            }) {
+                                st.last_kf_req_at = Some(now);
+                                request_kf = true;
+                            }
+                            drop(st);
+                            if request_kf {
+                                on_request_keyframe();
+                            }
+                            return;
+                        }
+                        st.queue.push_back((now, MobileMediaWorkItem::Video(vf)));
+                    }
+                }
+                ExternalMediaFrame::TileOverlay(ov) => {
+                    let mon = ov.monitor_index;
+                    if !ov.is_full_frame && st.awaiting_idr.contains(&mon) {
+                        return;
+                    }
+                    if ov.is_full_frame {
+                        st.awaiting_idr.remove(&mon);
+                        let oldest_age = st
+                            .queue
+                            .iter()
+                            .find(|(_, it)| it.monitor_index() == mon)
+                            .map(|(ts, _)| now.saturating_duration_since(*ts));
+                        if oldest_age.is_some_and(|age| age >= MEDIA_QUEUE_IDR_FLUSH_AGE)
+                            || st.queue.len() >= MEDIA_QUEUE_HARD_MAX_ITEMS
+                        {
+                            st.queue.retain(|(_, it)| it.monitor_index() != mon);
+                        }
+                        while st.queue.len() >= MEDIA_QUEUE_HARD_MAX_ITEMS {
+                            st.queue.pop_front();
+                        }
+                    } else if st.queue.len() >= MEDIA_QUEUE_HARD_MAX_ITEMS {
+                        st.queue.retain(|(_, it)| it.monitor_index() != mon);
+                        st.awaiting_idr.insert(mon);
+                        if st.last_kf_req_at.is_none_or(|t| {
+                            now.saturating_duration_since(t) >= MEDIA_QUEUE_KEYFRAME_REQ_COOLDOWN
+                        }) {
+                            st.last_kf_req_at = Some(now);
+                            request_kf = true;
+                        }
+                        drop(st);
+                        if request_kf {
+                            on_request_keyframe();
+                        }
+                        return;
+                    }
+                    st.queue
+                        .push_back((now, MobileMediaWorkItem::TileOverlay(ov)));
+                }
+            }
+            cvar.notify_one();
+        }
+    }
+
+    fn push_rgba(&self, frame: MobileRgbaFrame) {
+        let (lock, cvar) = &*self.inner;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if st.closed {
+            return;
+        }
+        let now = Instant::now();
+        let mon = frame.monitor_index;
+        let rgba_count = st
+            .queue
+            .iter()
+            .filter(|(_, it)| matches!(it, MobileMediaWorkItem::RgbaFrame(r) if r.monitor_index == mon))
+            .count();
+        let oldest_rgba_stale = st
+            .queue
+            .iter()
+            .find(|(_, it)| matches!(it, MobileMediaWorkItem::RgbaFrame(r) if r.monitor_index == mon))
+            .is_some_and(|(ts, _)| now.saturating_duration_since(*ts) >= MEDIA_QUEUE_IDR_FLUSH_AGE);
+        if rgba_count >= 4 || oldest_rgba_stale {
+            st.queue.retain(|(_, it)| {
+                !matches!(it, MobileMediaWorkItem::RgbaFrame(r) if r.monitor_index == mon)
+            });
+        }
+        st.queue
+            .push_back((now, MobileMediaWorkItem::RgbaFrame(frame)));
+        cvar.notify_one();
+    }
+
+    fn close(&self, discard_pending: bool) {
+        let (lock, cvar) = &*self.inner;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.closed = true;
+        if discard_pending {
+            st.queue.clear();
+        }
+        cvar.notify_all();
+    }
+}
+
+fn spawn_audio_dispatch_thread(
+    mut audio_rx: mpsc::Receiver<SessionAudioPacket>,
+    observer: Arc<dyn MobileSessionObserver>,
+) -> Option<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("vxd-mob-audio".into())
+        .spawn(move || {
+            while let Some(pkt) = audio_rx.blocking_recv() {
+                match pkt {
+                    SessionAudioPacket::Opus(frame) => {
+                        observer.on_audio_packet(MobileAudioPacket::Opus {
+                            seq: frame.seq,
+                            payload: frame.payload,
+                        });
+                    }
+                    SessionAudioPacket::PcmStereo48k { seq, samples } => {
+                        observer.on_audio_packet(MobileAudioPacket::PcmStereo48k {
+                            seq,
+                            samples: samples.to_vec(),
+                        });
+                    }
+                    SessionAudioPacket::FlushBarrier(_) => {}
+                }
+            }
+        })
+        .ok()
+}
+
+async fn join_worker_thread(join: Option<std::thread::JoinHandle<()>>) {
+    if let Some(handle) = join {
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = handle.join();
+        })
+        .await;
+    }
 }
 
 struct AttemptOutcome {
@@ -147,7 +450,7 @@ impl Drop for TransferCancelGuard {
 pub struct MobileDesktopSession {
     active_handle: Arc<Mutex<Option<ActiveSessionHandle>>>,
     shutdown_tx: watch::Sender<bool>,
-    network_wake: Arc<Notify>,
+    network_gen_tx: watch::Sender<u64>,
     video_tracker: Arc<Mutex<VideoDecodeTracker>>,
     next_transfer_id: Arc<AtomicU64>,
     active_transfer_cancels: Arc<Mutex<HashMap<u64, watch::Sender<bool>>>>,
@@ -156,7 +459,7 @@ pub struct MobileDesktopSession {
 impl Drop for MobileDesktopSession {
     fn drop(&mut self) {
         let _ = self.shutdown_tx.send(true);
-        self.network_wake.notify_waiters();
+        self.network_gen_tx.send_modify(|v| *v = v.wrapping_add(1));
         if let Ok(mut cancels) = self.active_transfer_cancels.lock() {
             for (_, tx) in cancels.drain() {
                 let _ = tx.send(true);
@@ -178,9 +481,9 @@ impl MobileDesktopSession {
             .clone()
     }
 
-    fn require_native_handle(&self) -> Result<DirectNativeHandle, MobileError> {
+    fn require_native_handle(&self) -> Result<Arc<DirectNativeHandle>, MobileError> {
         match self.current_handle() {
-            Some(ActiveSessionHandle::Native(h)) => Ok(*h),
+            Some(ActiveSessionHandle::Native(h)) => Ok(h),
             Some(_) => Err(MobileError::UnsupportedByHost {
                 detail: "This capability requires a Versyx Native v2 session.".into(),
             }),
@@ -215,31 +518,34 @@ impl MobileDesktopSession {
                 min_bitrate_kbps: 0,
                 max_fps: 0,
                 keyframe_interval_secs: 0,
-                low_bandwidth_profile: config.enable_mobile_abr,
+                // Never force cellular 300 kbps / 15 FPS throttling on Wi-Fi merely because the
+                // client advertises mobile ABR capability; clients explicitly enable it on cellular.
+                low_bandwidth_profile: false,
             });
 
         let active_handle = Arc::new(Mutex::new(None));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let network_wake = Arc::new(Notify::new());
+        let (network_gen_tx, network_gen_rx) = watch::channel(0u64);
         let active_conn_id = Arc::new(AtomicU64::new(0));
         let video_tracker = Arc::new(Mutex::new(VideoDecodeTracker {
-            config: initial_vcfg,
+            user_preferred_config: initial_vcfg.clone(),
+            active_config: initial_vcfg,
             active_codec: MobileActiveVideoCodec::Tiles,
-            consecutive_errors: 0,
+            monitor_errors: HashMap::new(),
+            stepdown_grace: None,
             h264_capable: config.hardware_video_h264,
         }));
 
         let session = Arc::new(Self {
             active_handle: active_handle.clone(),
             shutdown_tx,
-            network_wake: network_wake.clone(),
+            network_gen_tx,
             video_tracker: video_tracker.clone(),
             next_transfer_id: Arc::new(AtomicU64::new(1)),
             active_transfer_cancels: Arc::new(Mutex::new(HashMap::new())),
         });
 
         let sup_handle = active_handle;
-        let sup_wake = network_wake;
         let sup_conn_id = active_conn_id;
         let sup_vtracker = video_tracker;
         mobile_runtime().handle().spawn(async move {
@@ -251,7 +557,7 @@ impl MobileDesktopSession {
                 sup_conn_id,
                 sup_vtracker,
                 shutdown_rx,
-                sup_wake,
+                network_gen_rx,
             )
             .await;
         });
@@ -262,7 +568,7 @@ impl MobileDesktopSession {
     /// Permanently disconnects the session and cancels any pending auto-reconnect backoff.
     pub fn disconnect(&self) {
         let _ = self.shutdown_tx.send(true);
-        self.network_wake.notify_waiters();
+        self.network_gen_tx.send_modify(|v| *v = v.wrapping_add(1));
         if let Ok(mut cancels) = self.active_transfer_cancels.lock() {
             for (_, tx) in cancels.drain() {
                 let _ = tx.send(true);
@@ -275,13 +581,23 @@ impl MobileDesktopSession {
         }
     }
 
-    /// Signals a mobile network transition (Wi-Fi ↔ 5G / Tailscale handoff): immediately wakes
-    /// any pending reconnect backoff sleep (storing a permit if fired right before backoff starts),
-    /// or requests a fresh video keyframe if connected.
+    /// Signals a mobile network transition (Wi-Fi ↔ 5G / Tailscale handoff):
+    /// - Monotonically bumps the reconnect wake generation so any pending backoff wakes immediately
+    ///   (zero lost `Notify` permits).
+    /// - On an active Versyx Native v2 session, triggers immediate QUIC RFC 9000 socket migration +
+    ///   2 s dead-path probe + fresh IDR keyframe so Wi-Fi ↔ 5G transitions never hang for 30 s.
+    /// - On an active Direct RDP / VNC TCP session, closes the stale interface socket so
+    ///   `auto_reconnect` re-establishes immediately on the new interface.
     pub fn set_network_changed(&self) {
-        self.network_wake.notify_one();
-        if let Some(ActiveSessionHandle::Native(h)) = self.current_handle() {
-            h.request_keyframe();
+        self.network_gen_tx.send_modify(|v| *v = v.wrapping_add(1));
+        match self.current_handle() {
+            Some(ActiveSessionHandle::Native(h)) => {
+                h.notify_network_changed();
+                h.request_keyframe();
+            }
+            Some(ActiveSessionHandle::Rdp(h)) => h.close(),
+            Some(ActiveSessionHandle::Vnc(h)) => h.close(),
+            None => {}
         }
     }
 
@@ -334,7 +650,15 @@ impl MobileDesktopSession {
             Some(ActiveSessionHandle::Rdp(h)) => {
                 h.send_monitor_mouse(monitor_index, x, y, button_mask, delta_y, delta_x)
             }
-            Some(ActiveSessionHandle::Vnc(h)) => h.send_mouse(x, y, button_mask),
+            Some(ActiveSessionHandle::Vnc(h)) => {
+                if delta_y != 0 {
+                    let bit = if delta_y > 0 { 1u32 << 3 } else { 1u32 << 4 };
+                    h.send_mouse(x, y, button_mask | bit);
+                    h.send_mouse(x, y, button_mask);
+                } else {
+                    h.send_mouse(x, y, button_mask);
+                }
+            }
             None => {}
         }
     }
@@ -407,9 +731,17 @@ impl MobileDesktopSession {
     }
 
     pub fn send_text(&self, text: String) {
+        let Some(handle) = self.current_handle() else {
+            return;
+        };
         let steps = text_to_key_events(&text, NewlineMode::Enter);
         for step in steps {
-            self.send_key(step.keysym, step.pressed != 0);
+            let pressed = step.pressed != 0;
+            match &handle {
+                ActiveSessionHandle::Native(h) => h.send_key(step.keysym, pressed),
+                ActiveSessionHandle::Rdp(h) => h.send_key(step.keysym, pressed),
+                ActiveSessionHandle::Vnc(h) => h.send_key(step.keysym, pressed),
+            }
         }
     }
 
@@ -422,9 +754,17 @@ impl MobileDesktopSession {
                 return Err(MobileError::invalid(format!("Unknown hotkey token: {k}")));
             }
         }
+        let Some(handle) = self.current_handle() else {
+            return Ok(());
+        };
         let steps = hotkey_to_key_events(&keys);
         for step in steps {
-            self.send_key(step.keysym, step.pressed != 0);
+            let pressed = step.pressed != 0;
+            match &handle {
+                ActiveSessionHandle::Native(h) => h.send_key(step.keysym, pressed),
+                ActiveSessionHandle::Rdp(h) => h.send_key(step.keysym, pressed),
+                ActiveSessionHandle::Vnc(h) => h.send_key(step.keysym, pressed),
+            }
         }
         Ok(())
     }
@@ -506,58 +846,124 @@ impl MobileDesktopSession {
         &self,
         config: MobileVideoCodecConfig,
     ) -> Result<(), MobileError> {
-        let h = self.require_native_handle()?;
-        let payload: VideoCodecConfigPayload = config.clone().into();
-        h.set_video_codec_config(payload)
-            .map_err(MobileError::from_native_err)?;
-        let mut tracker = self.video_tracker.lock().unwrap_or_else(|e| e.into_inner());
-        tracker.config = config;
-        tracker.consecutive_errors = 0;
-        Ok(())
+        match self.current_handle() {
+            Some(ActiveSessionHandle::Rdp(_) | ActiveSessionHandle::Vnc(_)) => {
+                Err(MobileError::UnsupportedByHost {
+                    detail: "This capability requires a Versyx Native v2 session.".into(),
+                })
+            }
+            Some(ActiveSessionHandle::Native(h)) => {
+                // Persist preference BEFORE sending so reconnects always retain user selection.
+                {
+                    let mut tracker = self.video_tracker.lock().unwrap_or_else(|e| e.into_inner());
+                    tracker.user_preferred_config = config.clone();
+                    tracker.active_config = config.clone();
+                    tracker.monitor_errors.clear();
+                    tracker.stepdown_grace = None;
+                }
+                let payload: VideoCodecConfigPayload = config.into();
+                h.set_video_codec_config(payload)
+                    .map_err(MobileError::from_native_err)?;
+                Ok(())
+            }
+            None => {
+                // Persist preference while connecting/reconnecting so the next handshake applies it.
+                let mut tracker = self.video_tracker.lock().unwrap_or_else(|e| e.into_inner());
+                tracker.user_preferred_config = config.clone();
+                tracker.active_config = config;
+                tracker.monitor_errors.clear();
+                tracker.stepdown_grace = None;
+                Ok(())
+            }
+        }
     }
 
-    /// Resets the consecutive hardware video decode error counter after a healthy decoded frame.
+    /// Resets consecutive hardware video decode error counters after a healthy decoded frame.
     pub fn report_video_decode_ok(&self) {
         let mut tracker = self.video_tracker.lock().unwrap_or_else(|e| e.into_inner());
-        tracker.consecutive_errors = 0;
+        tracker.monitor_errors.clear();
+        tracker.stepdown_grace = None;
     }
 
     /// Reports a hardware decoder failure (iOS VideoToolbox / Android MediaCodec) for automatic
-    /// recovery: errors 1–4 request an immediate IDR keyframe; 5 consecutive errors automatically
-    /// step down (`HEVC -> H.264 -> Lossless Tiles`) via `0x34 VideoCodecConfig`.
+    /// per-monitor recovery: errors 1–4 request an immediate IDR keyframe; 5 consecutive errors
+    /// automatically step down (`HEVC -> H.264 -> Lossless Tiles`) via `0x34 VideoCodecConfig`
+    /// while preserving `user_preferred_config` so future reconnects recover hardware video.
     pub fn report_video_decode_error(
         &self,
-        _monitor_index: u32,
+        monitor_index: u32,
     ) -> Result<MobileVideoCodecMode, MobileError> {
         let h = self.require_native_handle()?;
-        let (should_step_down, next_cfg) = {
+        let (ignore_in_grace, should_step_down, next_cfg) = {
             let mut tracker = self.video_tracker.lock().unwrap_or_else(|e| e.into_inner());
-            tracker.consecutive_errors = tracker.consecutive_errors.saturating_add(1);
-            if tracker.consecutive_errors < VIDEO_DECODE_STEPDOWN_THRESHOLD {
-                (false, tracker.config.clone())
+            let now = Instant::now();
+            if let Some((old_codec, until)) = tracker.stepdown_grace {
+                if now < until && tracker.active_codec == old_codec {
+                    (true, false, tracker.active_config.clone())
+                } else {
+                    tracker.stepdown_grace = None;
+                    let count = tracker.monitor_errors.entry(monitor_index).or_insert(0);
+                    *count = count.saturating_add(1);
+                    if *count < VIDEO_DECODE_STEPDOWN_THRESHOLD {
+                        (false, false, tracker.active_config.clone())
+                    } else {
+                        tracker.monitor_errors.clear();
+                        let prev_codec = tracker.active_codec;
+                        let next_mode = match (tracker.active_codec, tracker.active_config.mode) {
+                            (MobileActiveVideoCodec::Hevc, _) | (_, MobileVideoCodecMode::Hevc) => {
+                                if tracker.h264_capable {
+                                    MobileVideoCodecMode::H264
+                                } else {
+                                    MobileVideoCodecMode::Tiles
+                                }
+                            }
+                            (MobileActiveVideoCodec::H264, _)
+                            | (_, MobileVideoCodecMode::H264 | MobileVideoCodecMode::Auto) => {
+                                MobileVideoCodecMode::Tiles
+                            }
+                            (MobileActiveVideoCodec::Tiles, MobileVideoCodecMode::Tiles) => {
+                                MobileVideoCodecMode::Tiles
+                            }
+                        };
+                        tracker.active_config.mode = next_mode;
+                        tracker.stepdown_grace = Some((prev_codec, now + VIDEO_STEPDOWN_GRACE_WINDOW));
+                        (false, true, tracker.active_config.clone())
+                    }
+                }
             } else {
-                tracker.consecutive_errors = 0;
-                let next_mode = match (tracker.active_codec, tracker.config.mode) {
-                    (MobileActiveVideoCodec::Hevc, _) | (_, MobileVideoCodecMode::Hevc) => {
-                        if tracker.h264_capable {
-                            MobileVideoCodecMode::H264
-                        } else {
+                let count = tracker.monitor_errors.entry(monitor_index).or_insert(0);
+                *count = count.saturating_add(1);
+                if *count < VIDEO_DECODE_STEPDOWN_THRESHOLD {
+                    (false, false, tracker.active_config.clone())
+                } else {
+                    tracker.monitor_errors.clear();
+                    let prev_codec = tracker.active_codec;
+                    let next_mode = match (tracker.active_codec, tracker.active_config.mode) {
+                        (MobileActiveVideoCodec::Hevc, _) | (_, MobileVideoCodecMode::Hevc) => {
+                            if tracker.h264_capable {
+                                MobileVideoCodecMode::H264
+                            } else {
+                                MobileVideoCodecMode::Tiles
+                            }
+                        }
+                        (MobileActiveVideoCodec::H264, _)
+                        | (_, MobileVideoCodecMode::H264 | MobileVideoCodecMode::Auto) => {
                             MobileVideoCodecMode::Tiles
                         }
-                    }
-                    (MobileActiveVideoCodec::H264, _)
-                    | (_, MobileVideoCodecMode::H264 | MobileVideoCodecMode::Auto) => {
-                        MobileVideoCodecMode::Tiles
-                    }
-                    (MobileActiveVideoCodec::Tiles, MobileVideoCodecMode::Tiles) => {
-                        MobileVideoCodecMode::Tiles
-                    }
-                };
-                tracker.config.mode = next_mode;
-                (true, tracker.config.clone())
+                        (MobileActiveVideoCodec::Tiles, MobileVideoCodecMode::Tiles) => {
+                            MobileVideoCodecMode::Tiles
+                        }
+                    };
+                    tracker.active_config.mode = next_mode;
+                    tracker.stepdown_grace = Some((prev_codec, now + VIDEO_STEPDOWN_GRACE_WINDOW));
+                    (false, true, tracker.active_config.clone())
+                }
             }
         };
 
+        if ignore_in_grace {
+            return Ok(next_cfg.mode);
+        }
         if should_step_down {
             let payload: VideoCodecConfigPayload = next_cfg.clone().into();
             h.set_video_codec_config(payload)
@@ -1456,7 +1862,7 @@ impl MobileDesktopSession {
         .map_err(|e| MobileError::Internal {
             detail: format!("Failed preparing download part file: {e}"),
         });
-        let (part_file, mut hasher) = match seed_res {
+        let (part_file, hasher) = match seed_res {
             Ok(Ok(vals)) => vals,
             Ok(Err(err)) => {
                 let cancelled = *cancel_rx.borrow();
@@ -1471,7 +1877,7 @@ impl MobileDesktopSession {
                 return Err(err);
             }
         };
-        let part_file = Arc::new(Mutex::new(part_file));
+        let part_state = Arc::new(Mutex::new((part_file, hasher)));
         let mut written: u64 = accepted_offset;
         let mut last_progress = Instant::now();
 
@@ -1479,7 +1885,8 @@ impl MobileDesktopSession {
             obs.on_progress(tid, written, total_bytes);
         }
 
-        // 2. Receive incoming chunks and write directly to `.vxdpart` while updating SHA-256.
+        // 2. Receive incoming chunks and write directly to `.vxdpart` while updating SHA-256
+        //    off the Tokio async executor.
         loop {
             let next = tokio::select! {
                 biased;
@@ -1498,7 +1905,7 @@ impl MobileDesktopSession {
                 Ok(Some(FileTransferWireMessage::Chunk(chunk))) => {
                     if chunk.offset != written {
                         let _ = h.send_file_transfer_cancel(tid, Some("Out-of-order chunk.".into()));
-                        drop(part_file);
+                        drop(part_state);
                         remove_file_off_executor(part_path).await;
                         let err = MobileError::Internal {
                             detail: format!(
@@ -1512,7 +1919,7 @@ impl MobileDesktopSession {
                     let next_written = written.saturating_add(chunk.data.len() as u64);
                     if next_written > total_bytes || next_written > MAX_CHUNKED_FILE_BYTES {
                         let _ = h.send_file_transfer_cancel(tid, Some("Download overflow.".into()));
-                        drop(part_file);
+                        drop(part_state);
                         remove_file_off_executor(part_path).await;
                         let err = MobileError::Internal {
                             detail: "Incoming download chunks exceeded declared file size.".into(),
@@ -1521,14 +1928,25 @@ impl MobileDesktopSession {
                         return Err(err);
                     }
                     if !chunk.data.is_empty() {
-                        hasher.update(&chunk.data);
-                        let pf = part_file.clone();
+                        let ps = part_state.clone();
                         let bytes = chunk.data;
-                        tokio::task::spawn_blocking(move || write_file_chunk(&pf, &bytes))
-                            .await
-                            .map_err(|e| MobileError::Internal {
-                                detail: format!("Download write task failed: {e}"),
-                            })??;
+                        let write_res =
+                            tokio::task::spawn_blocking(move || write_and_hash_file_chunk(&ps, &bytes))
+                                .await
+                                .map_err(|e| MobileError::Internal {
+                                    detail: format!("Download write task failed: {e}"),
+                                });
+                        match write_res {
+                            Ok(Ok(())) => {}
+                            Ok(Err(err)) | Err(err) => {
+                                let _ = h.send_file_transfer_cancel(
+                                    tid,
+                                    Some("Failed writing local download chunk.".into()),
+                                );
+                                notify_transfer_failed(&observer, tid, false, &err);
+                                return Err(err);
+                            }
+                        }
                     }
                     written = next_written;
                     if chunk.eof || last_progress.elapsed() >= Duration::from_millis(100) {
@@ -1541,7 +1959,7 @@ impl MobileDesktopSession {
                 Ok(Some(FileTransferWireMessage::Event(ev))) => match ev.phase {
                     FileTransferPhase::Completed => {
                         if written != total_bytes {
-                            drop(part_file);
+                            drop(part_state);
                             remove_file_off_executor(part_path).await;
                             let err = MobileError::Internal {
                                 detail: format!(
@@ -1551,9 +1969,29 @@ impl MobileDesktopSession {
                             notify_transfer_failed(&observer, tid, false, &err);
                             return Err(err);
                         }
-                        let computed_sha = hasher.finalize_hex();
+                        let ps_sync = part_state.clone();
+                        let sync_res = tokio::task::spawn_blocking(move || {
+                            let mut guard = ps_sync.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.0.sync_all().map_err(|e| MobileError::Internal {
+                                detail: format!("Failed syncing downloaded file: {e}"),
+                            })?;
+                            let final_hasher =
+                                std::mem::replace(&mut guard.1, IncrementalSha256::new());
+                            Ok::<String, MobileError>(final_hasher.finalize_hex())
+                        })
+                        .await
+                        .map_err(|e| MobileError::Internal {
+                            detail: format!("Download sync task failed: {e}"),
+                        });
+                        let computed_sha = match sync_res {
+                            Ok(Ok(hex)) => hex,
+                            Ok(Err(err)) | Err(err) => {
+                                notify_transfer_failed(&observer, tid, false, &err);
+                                return Err(err);
+                            }
+                        };
                         let Some(ref expected_sha) = ev.sha256 else {
-                            drop(part_file);
+                            drop(part_state);
                             remove_file_off_executor(part_path).await;
                             let err = MobileError::Internal {
                                 detail:
@@ -1564,7 +2002,7 @@ impl MobileDesktopSession {
                             return Err(err);
                         };
                         if !computed_sha.eq_ignore_ascii_case(expected_sha) {
-                            drop(part_file);
+                            drop(part_state);
                             remove_file_off_executor(part_path).await;
                             let err = MobileError::Internal {
                                 detail: "Downloaded file SHA-256 verification mismatch.".into(),
@@ -1572,33 +2010,21 @@ impl MobileDesktopSession {
                             notify_transfer_failed(&observer, tid, false, &err);
                             return Err(err);
                         }
-                        let pf_sync = part_file.clone();
+                        // Close file handle before atomic rename (required on Windows).
+                        drop(part_state);
                         let from = part_path.clone();
                         let to = dest_path.clone();
-                        tokio::task::spawn_blocking(move || {
-                            {
-                                let guard = pf_sync.lock().unwrap_or_else(|e| e.into_inner());
-                                guard.sync_all().map_err(|e| MobileError::Internal {
-                                    detail: format!("Failed syncing downloaded file: {e}"),
-                                })?;
-                            }
-                            drop(pf_sync);
-                            // Ensure target handle is closed before atomic rename (required on Windows).
-                            Ok::<(), MobileError>(())
-                        })
-                        .await
-                        .map_err(|e| MobileError::Internal {
-                            detail: format!("Download sync task failed: {e}"),
-                        })??;
-                        drop(part_file);
-                        tokio::task::spawn_blocking(move || {
+                        let finalize_res = tokio::task::spawn_blocking(move || {
                             if let Ok(meta) = std::fs::symlink_metadata(&to) {
                                 if meta.file_type().is_symlink() || meta.is_dir() {
                                     return Err(MobileError::invalid(
                                         "Refusing to overwrite symlink or directory destination.",
                                     ));
                                 }
-                                let _ = std::fs::remove_file(&to);
+                                #[cfg(windows)]
+                                {
+                                    let _ = std::fs::remove_file(&to);
+                                }
                             }
                             std::fs::rename(&from, &to).map_err(|e| MobileError::Internal {
                                 detail: format!("Failed finalizing downloaded file: {e}"),
@@ -1607,7 +2033,14 @@ impl MobileDesktopSession {
                         .await
                         .map_err(|e| MobileError::Internal {
                             detail: format!("Download finalize task failed: {e}"),
-                        })??;
+                        });
+                        match finalize_res {
+                            Ok(Ok(())) => {}
+                            Ok(Err(err)) | Err(err) => {
+                                notify_transfer_failed(&observer, tid, false, &err);
+                                return Err(err);
+                            }
+                        }
 
                         let saved = dest_path.to_string_lossy().into_owned();
                         let res = MobileChunkedTransferResult {
@@ -1626,7 +2059,7 @@ impl MobileDesktopSession {
                     }
                     FileTransferPhase::Failed => {
                         if written == 0 {
-                            drop(part_file);
+                            drop(part_state);
                             remove_file_off_executor(part_path).await;
                         }
                         let err = MobileError::Internal {
@@ -1947,9 +2380,13 @@ fn open_and_seed_download_part(
     Ok((file, hasher))
 }
 
-fn write_file_chunk(file: &Arc<Mutex<std::fs::File>>, data: &[u8]) -> Result<(), MobileError> {
-    let mut guard = file.lock().unwrap_or_else(|e| e.into_inner());
-    guard.write_all(data).map_err(|e| MobileError::Internal {
+fn write_and_hash_file_chunk(
+    state: &Arc<Mutex<(std::fs::File, IncrementalSha256)>>,
+    data: &[u8],
+) -> Result<(), MobileError> {
+    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    guard.1.update(data);
+    guard.0.write_all(data).map_err(|e| MobileError::Internal {
         detail: format!("Failed writing download chunk: {e}"),
     })
 }
@@ -2093,9 +2530,10 @@ async fn run_session_supervisor(
     active_conn_id: Arc<AtomicU64>,
     video_tracker: Arc<Mutex<VideoDecodeTracker>>,
     mut shutdown_rx: watch::Receiver<bool>,
-    network_wake: Arc<Notify>,
+    mut network_gen_rx: watch::Receiver<u64>,
 ) {
     let mut attempt: u32 = 0;
+    let _ = network_gen_rx.borrow_and_update();
     loop {
         if *shutdown_rx.borrow() {
             observer.on_state_changed(MobileSessionState::Disconnected {
@@ -2108,8 +2546,13 @@ async fn run_session_supervisor(
         observer.on_state_changed(MobileSessionState::Connecting);
         let conn_id = active_conn_id.fetch_add(1, Ordering::AcqRel) + 1;
         {
+            // Restore user's preferred codec config and clear transient decode error / step-down
+            // state on every fresh connection attempt so reconnects recover hardware video.
             let mut tracker = video_tracker.lock().unwrap_or_else(|e| e.into_inner());
-            tracker.consecutive_errors = 0;
+            tracker.active_config = tracker.user_preferred_config.clone();
+            tracker.active_codec = MobileActiveVideoCodec::Tiles;
+            tracker.monitor_errors.clear();
+            tracker.stepdown_grace = None;
         }
 
         let outcome = match config.protocol {
@@ -2201,7 +2644,11 @@ async fn run_session_supervisor(
                     return;
                 }
             }
-            _ = network_wake.notified() => {}
+            res = network_gen_rx.changed() => {
+                if res.is_ok() {
+                    let _ = *network_gen_rx.borrow_and_update();
+                }
+            }
             _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
         }
     }
@@ -2228,7 +2675,9 @@ async fn run_native_attempt(
     let (audio_tx, audio_rx) = mpsc::channel::<SessionAudioPacket>(32);
     let audio_slot = AudioSinkSlot::new().scoped(active_conn_id.clone(), conn_id);
     audio_slot.attach(audio_tx);
-    let mut audio_rx = Some(audio_rx);
+    let audio_thread = spawn_audio_dispatch_thread(audio_rx, observer.clone());
+
+    let (media_queue, media_thread) = MobileMediaQueue::spawn(observer.clone());
 
     let (cursor_tx, mut cursor_rx) = watch::channel(None);
     let cursor_slot = CursorSinkSlot::new(cursor_tx).scoped(active_conn_id.clone(), conn_id);
@@ -2238,22 +2687,27 @@ async fn run_native_attempt(
     let shell_slot = ShellSinkSlot::new(shell_tx).scoped(active_conn_id.clone(), conn_id);
     let mut shell_open = true;
 
-    let mut raw_video_rx: Option<mpsc::Receiver<RawVideoFrame>> = None;
-    let mut tile_overlay_rx = None;
+    let kf_handle_slot: Arc<Mutex<Option<Arc<DirectNativeHandle>>>> = Arc::new(Mutex::new(None));
     let external_video = if config.hardware_video_h264 || config.hardware_video_hevc {
-        let (rv_tx, rv_rx) = mpsc::channel(8);
-        let (to_tx, to_rx) = mpsc::channel(8);
-        raw_video_rx = Some(rv_rx);
-        tile_overlay_rx = Some(to_rx);
+        let mq = media_queue.clone();
+        let kf_slot = kf_handle_slot.clone();
+        let ordered_sink = ExternalMediaSinkSlot::new(Arc::new(move |item| {
+            mq.push_external(item, &|| {
+                if let Ok(guard) = kf_slot.lock()
+                    && let Some(ref h) = *guard
+                {
+                    h.request_keyframe();
+                }
+            });
+        }))
+        .scoped(active_conn_id.clone(), conn_id);
         Some(ExternalVideoConfig {
             h264_capable: config.hardware_video_h264,
             hevc_capable: config.hardware_video_hevc,
             multi_monitor_video_capable: config.multi_monitor_video,
-            raw_video_sink: RawVideoSinkSlot::with_sender(rv_tx)
-                .scoped(active_conn_id.clone(), conn_id),
-            tile_overlay_sink: Some(
-                TileOverlaySinkSlot::with_sender(to_tx).scoped(active_conn_id.clone(), conn_id),
-            ),
+            raw_video_sink: RawVideoSinkSlot::new(),
+            tile_overlay_sink: None,
+            ordered_media_sink: Some(ordered_sink),
         })
     } else {
         None
@@ -2270,7 +2724,7 @@ async fn run_native_attempt(
 
     let initial_video_config = {
         let tracker = video_tracker.lock().unwrap_or_else(|e| e.into_inner());
-        Some(VideoCodecConfigPayload::from(tracker.config.clone()))
+        Some(VideoCodecConfigPayload::from(tracker.active_config.clone()))
     };
 
     let options = NativeClientOptions {
@@ -2283,19 +2737,22 @@ async fn run_native_attempt(
         initial_video_config,
     };
 
-    let (handle, mut ev_rx) = connect_direct_native_with_options(
+    let (raw_handle, mut ev_rx) = connect_direct_native_with_options(
         core_host,
         config.enable_audio,
-        Some(audio_slot),
+        Some(audio_slot.clone()),
         Some(cursor_slot),
         None,
         Some(shell_slot),
         options,
     );
-
+    let handle = Arc::new(raw_handle);
+    {
+        *kf_handle_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle.clone());
+    }
     {
         let mut guard = active_handle.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = Some(ActiveSessionHandle::Native(Box::new(handle.clone())));
+        *guard = Some(ActiveSessionHandle::Native(handle.clone()));
     }
 
     let mut reached_ready = false;
@@ -2422,7 +2879,7 @@ async fn run_native_attempt(
                         });
                     }
                     DirectNativeEvent::Frame(frame) => {
-                        observer.on_rgba_frame(MobileRgbaFrame {
+                        media_queue.push_rgba(MobileRgbaFrame {
                             monitor_index: 0,
                             width: frame.width,
                             height: frame.height,
@@ -2431,7 +2888,7 @@ async fn run_native_attempt(
                         });
                     }
                     DirectNativeEvent::MonitorFrame { monitor_index, frame } => {
-                        observer.on_rgba_frame(MobileRgbaFrame {
+                        media_queue.push_rgba(MobileRgbaFrame {
                             monitor_index,
                             width: frame.width,
                             height: frame.height,
@@ -2464,7 +2921,11 @@ async fn run_native_attempt(
                         let mapped: MobileVideoCodecStatus = status.into();
                         {
                             let mut tracker = video_tracker.lock().unwrap_or_else(|e| e.into_inner());
-                            tracker.active_codec = mapped.active_codec;
+                            if tracker.active_codec != mapped.active_codec {
+                                tracker.active_codec = mapped.active_codec;
+                                tracker.monitor_errors.clear();
+                                tracker.stepdown_grace = None;
+                            }
                         }
                         observer.on_video_codec_status(mapped);
                     }
@@ -2491,9 +2952,8 @@ async fn run_native_attempt(
                     DirectNativeEvent::DisplayModeUpdate { response, .. } => {
                         observer.on_display_mode_update(response.into());
                     }
-                    DirectNativeEvent::RemoteShellPolicy { allowed, message } => {
-                        observer.on_shell_event(MobileShellEvent::PolicyChanged { allowed, message });
-                    }
+                    // Deduplicated: `ShellSinkSlot` already delivers `RemoteShellUpdate::PolicyChanged`.
+                    DirectNativeEvent::RemoteShellPolicy { .. } => {}
                     DirectNativeEvent::Error(err) => {
                         last_error = Some(err.clone());
                         observer.on_error(err);
@@ -2503,78 +2963,6 @@ async fn run_native_attempt(
                     | DirectNativeEvent::FileBrowserPolicy(_)
                     | DirectNativeEvent::PowerActionsPolicy(_)
                     | DirectNativeEvent::DecoderDiag(_) => {}
-                }
-            }
-            rv = recv_opt(&mut raw_video_rx), if raw_video_rx.is_some() => {
-                match rv {
-                    Some(frame) => {
-                        observer.on_video_frame(MobileVideoFrame {
-                            monitor_index: frame.monitor_index,
-                            codec: frame.codec.into(),
-                            width: frame.width,
-                            height: frame.height,
-                            seq: frame.seq,
-                            is_keyframe: frame.is_keyframe,
-                            bitrate_kbps: frame.bitrate_kbps,
-                            annex_b: frame.annex_b,
-                        });
-                    }
-                    None => raw_video_rx = None,
-                }
-            }
-            ov = recv_opt(&mut tile_overlay_rx), if tile_overlay_rx.is_some() => {
-                match ov {
-                    Some(overlay) => {
-                        observer.on_tile_overlay(MobileTileOverlay {
-                            monitor_index: overlay.monitor_index,
-                            frame_width: overlay.frame_width,
-                            frame_height: overlay.frame_height,
-                            seq: overlay.seq,
-                            is_full_frame: overlay.is_full_frame,
-                            moves: overlay
-                                .moves
-                                .into_iter()
-                                .map(|m| MobileMoveRect {
-                                    src_x: m.src_x,
-                                    src_y: m.src_y,
-                                    dst_x: m.dst_x,
-                                    dst_y: m.dst_y,
-                                    width: m.w,
-                                    height: m.h,
-                                })
-                                .collect(),
-                            tiles: overlay
-                                .tiles
-                                .into_iter()
-                                .map(|t| MobileTilePatch {
-                                    x: t.x,
-                                    y: t.y,
-                                    width: t.width,
-                                    height: t.height,
-                                    rgba: t.rgba,
-                                })
-                                .collect(),
-                        });
-                    }
-                    None => tile_overlay_rx = None,
-                }
-            }
-            pkt = recv_opt(&mut audio_rx), if audio_rx.is_some() => {
-                match pkt {
-                    Some(SessionAudioPacket::Opus(frame)) => {
-                        observer.on_audio_packet(MobileAudioPacket::Opus {
-                            seq: frame.seq,
-                            payload: frame.payload,
-                        });
-                    }
-                    Some(SessionAudioPacket::PcmStereo48k { seq, samples }) => {
-                        observer.on_audio_packet(MobileAudioPacket::PcmStereo48k {
-                            seq,
-                            samples: samples.to_vec(),
-                        });
-                    }
-                    Some(SessionAudioPacket::FlushBarrier(_)) => {}
-                    None => audio_rx = None,
                 }
             }
             gs = recv_opt(&mut gamepad_status_rx), if gamepad_status_rx.is_some() => {
@@ -2637,7 +3025,15 @@ async fn run_native_attempt(
         }
     }
 
+    let discard = *shutdown_rx.borrow();
+    audio_slot.detach();
+    media_queue.close(discard);
+    if let Ok(mut slot) = kf_handle_slot.lock() {
+        *slot = None;
+    }
     handle.close();
+    join_worker_thread(media_thread).await;
+    join_worker_thread(audio_thread).await;
     AttemptOutcome {
         reached_ready,
         last_error,
@@ -2656,10 +3052,11 @@ async fn run_rdp_attempt(
     let (audio_tx, audio_rx) = mpsc::channel::<SessionAudioPacket>(32);
     let audio_slot = AudioSinkSlot::new().scoped(active_conn_id.clone(), conn_id);
     audio_slot.attach(audio_tx);
-    let mut audio_rx = Some(audio_rx);
+    let audio_thread = spawn_audio_dispatch_thread(audio_rx, observer.clone());
+    let (media_queue, media_thread) = MobileMediaQueue::spawn(observer.clone());
 
     let (handle, mut ev_rx) =
-        connect_direct_rdp_with_audio(core_host, config.enable_audio, Some(audio_slot));
+        connect_direct_rdp_with_audio(core_host, config.enable_audio, Some(audio_slot.clone()));
     {
         let mut guard = active_handle.lock().unwrap_or_else(|e| e.into_inner());
         *guard = Some(ActiveSessionHandle::Rdp(handle.clone()));
@@ -2748,7 +3145,7 @@ async fn run_rdp_attempt(
                         });
                     }
                     DirectRdpEvent::Frame(frame) => {
-                        observer.on_rgba_frame(MobileRgbaFrame {
+                        media_queue.push_rgba(MobileRgbaFrame {
                             monitor_index: 0,
                             width: frame.width,
                             height: frame.height,
@@ -2757,7 +3154,7 @@ async fn run_rdp_attempt(
                         });
                     }
                     DirectRdpEvent::MonitorFrame { monitor_index, frame } => {
-                        observer.on_rgba_frame(MobileRgbaFrame {
+                        media_queue.push_rgba(MobileRgbaFrame {
                             monitor_index,
                             width: frame.width,
                             height: frame.height,
@@ -2796,28 +3193,15 @@ async fn run_rdp_attempt(
                     DirectRdpEvent::DriveActivity(_) => {}
                 }
             }
-            pkt = recv_opt(&mut audio_rx), if audio_rx.is_some() => {
-                match pkt {
-                    Some(SessionAudioPacket::PcmStereo48k { seq, samples }) => {
-                        observer.on_audio_packet(MobileAudioPacket::PcmStereo48k {
-                            seq,
-                            samples: samples.to_vec(),
-                        });
-                    }
-                    Some(SessionAudioPacket::Opus(frame)) => {
-                        observer.on_audio_packet(MobileAudioPacket::Opus {
-                            seq: frame.seq,
-                            payload: frame.payload,
-                        });
-                    }
-                    Some(SessionAudioPacket::FlushBarrier(_)) => {}
-                    None => audio_rx = None,
-                }
-            }
         }
     }
 
+    let discard = *shutdown_rx.borrow();
+    audio_slot.detach();
+    media_queue.close(discard);
     handle.close();
+    join_worker_thread(media_thread).await;
+    join_worker_thread(audio_thread).await;
     AttemptOutcome {
         reached_ready,
         last_error,
@@ -2831,6 +3215,7 @@ async fn run_vnc_attempt(
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> AttemptOutcome {
     let via_ssh = core_host.ssh_tunnel.as_ref().is_some_and(|s| s.enabled);
+    let (media_queue, media_thread) = MobileMediaQueue::spawn(observer.clone());
     let (handle, mut ev_rx) = connect_direct_vnc(core_host);
     {
         let mut guard = active_handle.lock().unwrap_or_else(|e| e.into_inner());
@@ -2921,7 +3306,7 @@ async fn run_vnc_attempt(
                         });
                     }
                     DirectVncEvent::Frame(frame) => {
-                        observer.on_rgba_frame(MobileRgbaFrame {
+                        media_queue.push_rgba(MobileRgbaFrame {
                             monitor_index: 0,
                             width: frame.width,
                             height: frame.height,
@@ -2943,9 +3328,169 @@ async fn run_vnc_attempt(
         }
     }
 
+    let discard = *shutdown_rx.borrow();
+    media_queue.close(discard);
     handle.close();
+    join_worker_thread(media_thread).await;
     AttemptOutcome {
         reached_ready,
         last_error,
+    }
+}
+
+#[cfg(test)]
+mod media_queue_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use versyxdesk_core::desktop::direct_native::{DecodedTileOverlay, RawVideoFrame};
+    use versyxdesk_core::desktop::native_proto::ActiveVideoCodec;
+
+    struct RecordingObserver {
+        events: Mutex<Vec<String>>,
+        gate: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    impl MobileSessionObserver for RecordingObserver {
+        fn on_state_changed(&self, _: MobileSessionState) {}
+        fn on_ready(&self, _: MobileSessionCapabilities) {}
+        fn on_video_frame(&self, frame: MobileVideoFrame) {
+            let (l, c) = &*self.gate;
+            let mut open = l.lock().unwrap();
+            while !*open {
+                open = c.wait(open).unwrap();
+            }
+            drop(open);
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("v:{}:{}", frame.seq, frame.is_keyframe));
+        }
+        fn on_tile_overlay(&self, overlay: MobileTileOverlay) {
+            let (l, c) = &*self.gate;
+            let mut open = l.lock().unwrap();
+            while !*open {
+                open = c.wait(open).unwrap();
+            }
+            drop(open);
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("t:{}:{}", overlay.seq, overlay.is_full_frame));
+        }
+        fn on_rgba_frame(&self, frame: MobileRgbaFrame) {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("r:{}", frame.seq));
+        }
+        fn on_cursor_shape(&self, _: MobileCursorShape) {}
+        fn on_audio_packet(&self, _: MobileAudioPacket) {}
+        fn on_audio_status(&self, _: MobileAudioStatus) {}
+        fn on_monitors_changed(&self, _: Vec<MobileMonitorInfo>, _: u32, _: u32, _: u32) {}
+        fn on_clipboard_text(&self, _: String) {}
+        fn on_clipboard_image(&self, _: Vec<u8>, _: u32, _: u32) {}
+        fn on_telemetry(&self, _: MobileTelemetry) {}
+        fn on_video_codec_status(&self, _: MobileVideoCodecStatus) {}
+        fn on_gamepad_status(&self, _: MobileGamepadStatus) {}
+        fn on_privacy_curtain_status(&self, _: MobilePrivacyCurtainStatus) {}
+        fn on_annotation_status(&self, _: MobileAnnotationStatus) {}
+        fn on_support_chat(&self, _: MobileSupportChatMessage) {}
+        fn on_shell_event(&self, _: MobileShellEvent) {}
+        fn on_file_transfer_ack(&self, _: MobileFileTransferAck) {}
+        fn on_display_mode_update(&self, _: MobileDisplayModeResponse) {}
+        fn on_error(&self, _: String) {}
+    }
+
+    #[test]
+    fn mobile_media_queue_preserves_wire_order_and_enforces_hard_cap() {
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let obs = Arc::new(RecordingObserver {
+            events: Mutex::new(Vec::new()),
+            gate: gate.clone(),
+        });
+        let (q, thread) = MobileMediaQueue::spawn(obs.clone());
+        let kf_reqs = Arc::new(AtomicUsize::new(0));
+        let kf_cb = {
+            let c = kf_reqs.clone();
+            move || {
+                c.fetch_add(1, Ordering::Relaxed);
+            }
+        };
+
+        // Push wire-ordered video -> tile -> video while consumer is gated.
+        let mk_v = |seq: u64, is_kf: bool| {
+            ExternalMediaFrame::Video(RawVideoFrame {
+                monitor_index: 0,
+                codec: ActiveVideoCodec::H264,
+                width: 64,
+                height: 48,
+                seq,
+                is_keyframe: is_kf,
+                bitrate_kbps: 1000,
+                annex_b: vec![0, 0, 0, 1, 0x65],
+            })
+        };
+        let mk_t = |seq: u64, full: bool| {
+            ExternalMediaFrame::TileOverlay(DecodedTileOverlay {
+                monitor_index: 0,
+                frame_width: 64,
+                frame_height: 48,
+                seq,
+                is_full_frame: full,
+                moves: vec![],
+                tiles: vec![],
+            })
+        };
+
+        q.push_external(mk_v(1, true), &kf_cb);
+        q.push_external(mk_t(2, false), &kf_cb);
+        q.push_external(mk_v(3, false), &kf_cb);
+
+        // Open gate and drain cleanly.
+        {
+            let (l, c) = &*gate;
+            *l.lock().unwrap() = true;
+            c.notify_all();
+        }
+        q.close(false);
+        if let Some(h) = thread {
+            let _ = h.join();
+        }
+        let delivered = obs.events.lock().unwrap().clone();
+        assert_eq!(delivered, vec!["v:1:true", "t:2:false", "v:3:false"]);
+
+        // Now verify MEDIA_QUEUE_HARD_MAX_ITEMS cap across partial tile & keyframe bursts.
+        let gate2 = Arc::new((Mutex::new(false), Condvar::new()));
+        let obs2 = Arc::new(RecordingObserver {
+            events: Mutex::new(Vec::new()),
+            gate: gate2.clone(),
+        });
+        let (q2, thread2) = MobileMediaQueue::spawn(obs2.clone());
+        // First item gets popped by worker and blocks on gate2; push > 256 partial tiles.
+        q2.push_external(mk_v(1, true), &kf_cb);
+        for i in 2..=(MEDIA_QUEUE_HARD_MAX_ITEMS as u64 + 20) {
+            q2.push_external(mk_t(i, false), &kf_cb);
+        }
+        assert!(
+            kf_reqs.load(Ordering::Relaxed) >= 1,
+            "hard-cap partial tile overflow must request a fresh keyframe"
+        );
+        // Keyframe clears awaiting_idr and stays strictly bounded.
+        for i in 1..=(MEDIA_QUEUE_HARD_MAX_ITEMS as u64 + 10) {
+            q2.push_external(mk_v(1000 + i, true), &kf_cb);
+        }
+        {
+            let (l, _) = &*q2.inner;
+            assert!(l.lock().unwrap().queue.len() <= MEDIA_QUEUE_HARD_MAX_ITEMS);
+        }
+        {
+            let (l, c) = &*gate2;
+            *l.lock().unwrap() = true;
+            c.notify_all();
+        }
+        q2.close(true);
+        if let Some(h) = thread2 {
+            let _ = h.join();
+        }
     }
 }

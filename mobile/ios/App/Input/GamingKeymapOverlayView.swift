@@ -110,7 +110,8 @@ struct GamingKeymapOverlayView: View {
                 onUpdate: { dx, dy in
                     viewModel.updateKeymapRadialMenu(controlId: control.id, dx: dx, dy: dy, sliceCount: slices.count)
                 },
-                onEnd: { viewModel.endKeymapRadialMenu(controlId: control.id, slices: slices) }
+                onEnd: { viewModel.endKeymapRadialMenu(controlId: control.id, slices: slices) },
+                onCancel: { viewModel.cancelKeymapRadialMenu(controlId: control.id) }
             )
 
         case .touchLookPad(let width, let height, let sensitivity, let invertY):
@@ -126,6 +127,9 @@ struct GamingKeymapOverlayView: View {
                         sensitivity: sensitivity,
                         invertY: invertY
                     )
+                },
+                onEndOrCancel: {
+                    viewModel.resetKeymapTouchLookResiduals()
                 }
             )
         }
@@ -350,6 +354,7 @@ private struct VirtualRadialMenuControl: View {
     let onBegin: () -> Void
     let onUpdate: (Float, Float) -> Int?
     let onEnd: () -> Void
+    let onCancel: () -> Void
 
     @GestureState private var isGestureActive: Bool = false
     @State private var isOpen: Bool = false
@@ -415,12 +420,14 @@ private struct VirtualRadialMenuControl: View {
             if !active && isOpen {
                 isOpen = false
                 highlightedIndex = nil
+                onCancel()
             }
         }
         .onDisappear {
             if isOpen {
                 isOpen = false
                 highlightedIndex = nil
+                onCancel()
             }
         }
     }
@@ -429,7 +436,9 @@ private struct VirtualRadialMenuControl: View {
 private struct VirtualTouchLookPadControl: View {
     let size: CGSize
     let onDelta: (Float, Float) -> Void
+    let onEndOrCancel: () -> Void
 
+    @GestureState private var isGestureActive: Bool = false
     @State private var lastPoint: CGPoint?
 
     var body: some View {
@@ -443,6 +452,7 @@ private struct VirtualTouchLookPadControl: View {
             .contentShape(Rectangle())
             .gesture(
                 DragGesture(minimumDistance: 0)
+                    .updating($isGestureActive) { _, state, _ in state = true }
                     .onChanged { value in
                         if let prev = lastPoint {
                             let dx = Float(value.location.x - prev.x)
@@ -453,10 +463,18 @@ private struct VirtualTouchLookPadControl: View {
                     }
                     .onEnded { _ in
                         lastPoint = nil
+                        onEndOrCancel()
                     }
             )
+            .onChange(of: isGestureActive) { _, active in
+                if !active {
+                    lastPoint = nil
+                    onEndOrCancel()
+                }
+            }
             .onDisappear {
                 lastPoint = nil
+                onEndOrCancel()
             }
     }
 }

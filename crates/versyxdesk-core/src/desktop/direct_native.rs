@@ -16,7 +16,7 @@ use crate::desktop::native_proto::{
     PowerActionResultPayload, PrivacyCurtainRequestPayload, PrivacyCurtainStatusPayload,
     RELATIVE_MOUSE_BUTTON_MASK, RELATIVE_MOUSE_DELTA_MAX, RemoteCursorShape, RemoteShellKind,
     ShellControlPayload, ShellEventPayload, ShellIoPayload, SubscribeMonitorsPayload,
-    SupportChatEventPayload, SupportChatMessagePayload, TokenRole, TouchEventPayload,
+    SupportChatEventPayload, SupportChatMessagePayload, TokenRole, TouchEventPayload, TouchPhase,
     VideoCodecConfigPayload, VideoCodecMode, VideoCodecStatusPayload, WindowControlRequestPayload,
     WindowControlResponsePayload, apply_frame_update_to_rgba_with_scratch,
     build_client_tls_config, cert_sha256_bytes, coalesce_pinch_scale_ppm,
@@ -33,7 +33,7 @@ use crate::desktop::quic_transport::{
     SendStream as QuicSendStream, VarInt as QuicVarInt, client_outbound_lane_for_message,
     connect_quic_peer, decode_audio_datagram, extract_quic_peer_cert_sha256,
     is_allowed_on_host_to_client_lane, read_lane_header, read_quic_connection_telemetry,
-    write_lane_header,
+    rebind_quic_client_endpoint, write_lane_header,
 };
 use crate::desktop::session_recorder::RecordingTapSlot;
 use crate::desktop::ssh_tunnel::{TransportStream, connect_host_transport};
@@ -472,6 +472,49 @@ impl GamepadStatusSinkSlot {
     }
 }
 
+/// Wire-ordered external media item emitted directly from `reader_task` to an external mobile
+/// hardware decoder / GPU compositor (`ExternalMediaSinkSlot`) without cross-channel reordering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExternalMediaFrame {
+    Video(RawVideoFrame),
+    TileOverlay(DecodedTileOverlay),
+}
+
+/// Non-blocking, connection-scoped callback sink preserving exact wire order between
+/// `0x44 VideoFrame` access units and `0x10 FrameUpdate` lossless tile overlays so a slow or
+/// backgrounded mobile hardware decoder can never stall `reader_task`.
+#[derive(Clone)]
+pub struct ExternalMediaSinkSlot {
+    handler: Arc<dyn Fn(ExternalMediaFrame) + Send + Sync>,
+    conn_gate: Option<(Arc<AtomicU64>, u64)>,
+}
+
+impl ExternalMediaSinkSlot {
+    pub fn new(handler: Arc<dyn Fn(ExternalMediaFrame) + Send + Sync>) -> Self {
+        Self {
+            handler,
+            conn_gate: None,
+        }
+    }
+
+    pub fn scoped(&self, active_conn_id: Arc<AtomicU64>, expected_conn_id: u64) -> Self {
+        Self {
+            handler: self.handler.clone(),
+            conn_gate: Some((active_conn_id, expected_conn_id)),
+        }
+    }
+
+    pub fn push(&self, item: ExternalMediaFrame) -> bool {
+        if let Some((ref active, expected)) = self.conn_gate
+            && active.load(Ordering::Acquire) != expected
+        {
+            return false;
+        }
+        (self.handler)(item);
+        true
+    }
+}
+
 /// Configures external hardware H.264 / HEVC video decoding (e.g. iOS VideoToolbox / Android
 /// MediaCodec) for [`connect_direct_native_with_options`], bypassing `MfVideoDecoder`.
 #[derive(Clone)]
@@ -481,6 +524,10 @@ pub struct ExternalVideoConfig {
     pub multi_monitor_video_capable: bool,
     pub raw_video_sink: RawVideoSinkSlot,
     pub tile_overlay_sink: Option<TileOverlaySinkSlot>,
+    /// Optional unified non-blocking wire-ordered sink receiving both `VideoFrame` and
+    /// `DecodedTileOverlay` in strict wire order (takes precedence over `raw_video_sink` /
+    /// `tile_overlay_sink` when set).
+    pub ordered_media_sink: Option<ExternalMediaSinkSlot>,
 }
 
 /// Extended client connection options for [`connect_direct_native_with_options`].
@@ -937,9 +984,13 @@ impl Drop for TransferSinkGuard {
 #[derive(Clone)]
 pub struct DirectNativeHandle {
     tx: mpsc::UnboundedSender<NativeOutbound>,
+    /// Dedicated high-priority input channel decoupled from Control/Bulk backpressure so mouse,
+    /// keyboard, touch, pen, pinch, and gamepad events never stall behind file transfers or RPCs.
+    input_tx: mpsc::UnboundedSender<NativeOutbound>,
     shell_in_tx: mpsc::Sender<ShellIoPayload>,
     bulk_tx: mpsc::Sender<FileChunkPayload>,
     shutdown_tx: watch::Sender<bool>,
+    network_changed_tx: watch::Sender<u64>,
     closed_rx: watch::Receiver<bool>,
     closed_sync: Arc<(Mutex<bool>, Condvar)>,
     ui_automation_supported: Arc<AtomicBool>,
@@ -978,7 +1029,7 @@ pub struct DirectNativeHandle {
 
 impl DirectNativeHandle {
     pub fn send_mouse(&self, x: i32, y: i32, mask: u32) {
-        let _ = self.tx.send(NativeOutbound::Mouse {
+        let _ = self.input_tx.send(NativeOutbound::Mouse {
             x,
             y,
             button_mask: (mask & 0x07) as u8,
@@ -988,7 +1039,7 @@ impl DirectNativeHandle {
     }
 
     pub fn send_wheel(&self, x: i32, y: i32, mask: u32, delta_y: i16, delta_x: i16) {
-        let _ = self.tx.send(NativeOutbound::Mouse {
+        let _ = self.input_tx.send(NativeOutbound::Mouse {
             x,
             y,
             button_mask: (mask & 0x07) as u8,
@@ -998,7 +1049,7 @@ impl DirectNativeHandle {
     }
 
     pub fn send_key(&self, keysym: u32, pressed: bool) {
-        let _ = self.tx.send(NativeOutbound::Key { keysym, pressed });
+        let _ = self.input_tx.send(NativeOutbound::Key { keysym, pressed });
     }
 
     pub fn send_clipboard(&self, text: &str) {
@@ -1027,7 +1078,7 @@ impl DirectNativeHandle {
         delta_y: i16,
         delta_x: i16,
     ) {
-        let _ = self.tx.send(NativeOutbound::MonitorMouse {
+        let _ = self.input_tx.send(NativeOutbound::MonitorMouse {
             monitor_index,
             x,
             y,
@@ -1050,7 +1101,7 @@ impl DirectNativeHandle {
         if !self.relative_mouse_supported.load(Ordering::Acquire) {
             return false;
         }
-        self.tx
+        self.input_tx
             .send(NativeOutbound::RelativeMouse {
                 dx: dx.clamp(-RELATIVE_MOUSE_DELTA_MAX, RELATIVE_MOUSE_DELTA_MAX),
                 dy: dy.clamp(-RELATIVE_MOUSE_DELTA_MAX, RELATIVE_MOUSE_DELTA_MAX),
@@ -1067,7 +1118,7 @@ impl DirectNativeHandle {
         if !self.pen_input_supported.load(Ordering::Acquire) {
             return false;
         }
-        self.tx
+        self.input_tx
             .send(NativeOutbound::PenEvent(event.sanitized()))
             .is_ok()
     }
@@ -1078,7 +1129,7 @@ impl DirectNativeHandle {
         if !self.precision_gesture_supported.load(Ordering::Acquire) {
             return false;
         }
-        self.tx
+        self.input_tx
             .send(NativeOutbound::PinchGesture(event.sanitized()))
             .is_ok()
     }
@@ -1105,7 +1156,7 @@ impl DirectNativeHandle {
             );
         }
         let clean = event.validated()?;
-        self.tx
+        self.input_tx
             .send(NativeOutbound::TouchEvent(clean))
             .map_err(|_| "Versyx Native connection is closed.".to_string())
     }
@@ -1120,7 +1171,7 @@ impl DirectNativeHandle {
             );
         }
         let clean = event.validated()?;
-        self.tx
+        self.input_tx
             .send(NativeOutbound::GamepadEvent(clean))
             .map_err(|_| "Versyx Native connection is closed.".to_string())
     }
@@ -1131,7 +1182,7 @@ impl DirectNativeHandle {
         if !self.annotations_supported.load(Ordering::Acquire) {
             return false;
         }
-        self.tx
+        self.input_tx
             .send(NativeOutbound::AnnotationEvent(event.sanitized()))
             .is_ok()
     }
@@ -1660,6 +1711,15 @@ impl DirectNativeHandle {
         }
     }
 
+    /// Signals an OS network path transition (e.g. Wi-Fi ↔ 5G) so an active QUIC connection
+    /// attempts immediate RFC 9000 socket migration and probes liveness within 2 s instead of
+    /// waiting for the 30 s keepalive timeout.
+    pub fn notify_network_changed(&self) {
+        self.network_changed_tx.send_modify(|seq| {
+            *seq = seq.wrapping_add(1);
+        });
+    }
+
     pub fn close(&self) {
         let _ = self.shutdown_tx.send(true);
         let _ = self.tx.send(NativeOutbound::Close);
@@ -1812,9 +1872,11 @@ pub fn connect_direct_native_with_options(
 ) -> (DirectNativeHandle, mpsc::Receiver<DirectNativeEvent>) {
     let (ev_tx, ev_rx) = mpsc::channel(NATIVE_EVENT_CHANNEL_CAPACITY);
     let (out_tx, out_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
     let (shell_in_tx, shell_in_rx) = mpsc::channel(CLIENT_SHELL_IN_QUEUE_CAPACITY);
     let (bulk_tx, bulk_rx) = mpsc::channel(CLIENT_BULK_CHUNK_QUEUE_CAPACITY);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (network_changed_tx, network_changed_rx) = watch::channel(0u64);
     let (closed_tx, closed_rx) = watch::channel(false);
     let closed_sync = Arc::new((Mutex::new(false), Condvar::new()));
     let ui_automation_supported = Arc::new(AtomicBool::new(false));
@@ -1896,9 +1958,11 @@ pub fn connect_direct_native_with_options(
             options,
             ev_tx.clone(),
             out_rx,
+            input_rx,
             shell_in_rx,
             bulk_rx,
             shutdown_rx,
+            network_changed_rx,
             loop_ui_supported.clone(),
             loop_remote_update_supported.clone(),
             loop_ft2_supported.clone(),
@@ -1988,9 +2052,11 @@ pub fn connect_direct_native_with_options(
     (
         DirectNativeHandle {
             tx: out_tx,
+            input_tx,
             shell_in_tx,
             bulk_tx,
             shutdown_tx,
+            network_changed_tx,
             closed_rx,
             closed_sync,
             ui_automation_supported,
@@ -2331,12 +2397,32 @@ enum ConvertedOutbound {
     Close,
 }
 
-/// Coalesces consecutive high-frequency pointer/pen/pinch updates already queued in `out_rx`
-/// while preserving exact button transitions and any trailing non-coalescable command.
+#[derive(Debug, Default, Clone, Copy)]
+struct CoalesceInputState {
+    last_abs_button_mask: u8,
+    last_mon_button_mask: Option<(u32, u8)>,
+    last_rel_button_mask: u8,
+}
+
+fn is_pure_move_touch_frame(ev: &TouchEventPayload) -> bool {
+    !ev.contacts.is_empty() && ev.contacts.iter().all(|c| c.phase == TouchPhase::Move)
+}
+
+fn touch_contact_ids_match(a: &TouchEventPayload, b: &TouchEventPayload) -> bool {
+    a.monitor_index == b.monitor_index
+        && a.contacts.len() == b.contacts.len()
+        && a.contacts
+            .iter()
+            .zip(b.contacts.iter())
+            .all(|(ca, cb)| ca.contact_id == cb.contact_id)
+}
+
+/// Coalesces consecutive high-frequency pointer/pen/pinch/touch/gamepad updates already queued
+/// while preserving exact button transitions, touch/pen down/up edges, and any trailing command.
 fn coalesce_native_outbound(
     mut cmd: NativeOutbound,
     out_rx: &mut mpsc::UnboundedReceiver<NativeOutbound>,
-    last_rel_button_mask: u8,
+    state: CoalesceInputState,
 ) -> [Option<NativeOutbound>; 2] {
     let mut trailing_cmd: Option<NativeOutbound> = None;
     if let NativeOutbound::Mouse {
@@ -2345,6 +2431,7 @@ fn coalesce_native_outbound(
         wheel_delta_x: 0,
         ..
     } = cmd
+        && mask0 == state.last_abs_button_mask
     {
         while let Ok(next_cmd) = out_rx.try_recv() {
             if let NativeOutbound::Mouse {
@@ -2368,6 +2455,7 @@ fn coalesce_native_outbound(
         wheel_delta_x: 0,
         ..
     } = cmd
+        && state.last_mon_button_mask == Some((mon0, mask0))
     {
         while let Ok(next_cmd) = out_rx.try_recv() {
             if let NativeOutbound::MonitorMouse {
@@ -2393,7 +2481,7 @@ fn coalesce_native_outbound(
         wheel_delta_y: 0,
         wheel_delta_x: 0,
     } = cmd
-        && mask0 == last_rel_button_mask
+        && mask0 == state.last_rel_button_mask
     {
         while let Ok(next_cmd) = out_rx.try_recv() {
             if let NativeOutbound::RelativeMouse {
@@ -2421,17 +2509,32 @@ fn coalesce_native_outbound(
             wheel_delta_x: 0,
         };
     } else if let NativeOutbound::PenEvent(ref pe0) = cmd
-        && pe0.phase == PenPhase::HoverMove
+        && matches!(pe0.phase, PenPhase::HoverMove | PenPhase::Move)
     {
+        let phase0 = pe0.phase;
         let mon0 = pe0.monitor_index;
         let flags0 = pe0.pen_flags;
         while let Ok(next_cmd) = out_rx.try_recv() {
             if let NativeOutbound::PenEvent(pe2) = next_cmd
-                && pe2.phase == PenPhase::HoverMove
+                && pe2.phase == phase0
                 && pe2.monitor_index == mon0
                 && pe2.pen_flags == flags0
             {
                 cmd = NativeOutbound::PenEvent(pe2);
+                continue;
+            }
+            trailing_cmd = Some(next_cmd);
+            break;
+        }
+    } else if let NativeOutbound::TouchEvent(ref te0) = cmd
+        && is_pure_move_touch_frame(te0)
+    {
+        while let Ok(next_cmd) = out_rx.try_recv() {
+            if let NativeOutbound::TouchEvent(ref te2) = next_cmd
+                && is_pure_move_touch_frame(te2)
+                && matches!(&cmd, NativeOutbound::TouchEvent(cur) if touch_contact_ids_match(cur, te2))
+            {
+                cmd = next_cmd;
                 continue;
             }
             trailing_cmd = Some(next_cmd);
@@ -2481,7 +2584,7 @@ fn coalesce_native_outbound(
 fn convert_outbound_to_wire(
     item: NativeOutbound,
     caps: OutboundCapabilityMask,
-    last_rel_button_mask: &mut u8,
+    input_state: &mut CoalesceInputState,
     subscribed_list: &Arc<Mutex<Vec<u32>>>,
     subscribed_gen: &Arc<AtomicU64>,
     last_video_cfg: &Arc<Mutex<VideoCodecConfigPayload>>,
@@ -2493,13 +2596,16 @@ fn convert_outbound_to_wire(
             button_mask,
             wheel_delta_y,
             wheel_delta_x,
-        } => NativeMessage::MouseEvent {
-            x,
-            y,
-            button_mask,
-            wheel_delta_y,
-            wheel_delta_x,
-        },
+        } => {
+            input_state.last_abs_button_mask = button_mask;
+            NativeMessage::MouseEvent {
+                x,
+                y,
+                button_mask,
+                wheel_delta_y,
+                wheel_delta_x,
+            }
+        }
         NativeOutbound::MonitorMouse {
             monitor_index,
             x,
@@ -2511,6 +2617,7 @@ fn convert_outbound_to_wire(
             if !caps.multi_monitor {
                 return ConvertedOutbound::Skip;
             }
+            input_state.last_mon_button_mask = Some((monitor_index, button_mask));
             NativeMessage::MonitorMouseEvent {
                 monitor_index,
                 x,
@@ -2531,7 +2638,7 @@ fn convert_outbound_to_wire(
                 return ConvertedOutbound::Skip;
             }
             let clean_mask = button_mask & RELATIVE_MOUSE_BUTTON_MASK;
-            *last_rel_button_mask = clean_mask;
+            input_state.last_rel_button_mask = clean_mask;
             NativeMessage::RelativeMouseEvent {
                 dx: dx.clamp(-RELATIVE_MOUSE_DELTA_MAX, RELATIVE_MOUSE_DELTA_MAX),
                 dy: dy.clamp(-RELATIVE_MOUSE_DELTA_MAX, RELATIVE_MOUSE_DELTA_MAX),
@@ -2984,9 +3091,11 @@ async fn run_direct_native_loop(
     options: NativeClientOptions,
     ev_tx: mpsc::Sender<DirectNativeEvent>,
     mut out_rx: mpsc::UnboundedReceiver<NativeOutbound>,
+    mut input_rx: mpsc::UnboundedReceiver<NativeOutbound>,
     mut shell_in_rx: mpsc::Receiver<ShellIoPayload>,
     mut bulk_rx: mpsc::Receiver<FileChunkPayload>,
     mut shutdown_rx: watch::Receiver<bool>,
+    network_changed_rx: watch::Receiver<u64>,
     ui_automation_supported_flag: Arc<AtomicBool>,
     remote_update_supported_flag: Arc<AtomicBool>,
     file_transfer_v2_supported_flag: Arc<AtomicBool>,
@@ -3037,7 +3146,15 @@ async fn run_direct_native_loop(
         return Ok(());
     };
 
-    let (active_transport_kind, server_cert_sha256, mut quic_ep_guard, quic_conn, mut reader, mut writer) =
+    let (
+        active_transport_kind,
+        server_cert_sha256,
+        mut quic_ep_guard,
+        quic_rebind_target,
+        quic_conn,
+        mut reader,
+        mut writer,
+    ) =
         match established {
             ClientNativeTransport::TcpTls {
                 tls_stream,
@@ -3056,6 +3173,7 @@ async fn run_direct_native_loop(
                     cert_sha256,
                     QuicEndpointDropGuard::new(None),
                     None,
+                    None,
                     ClientControlRead::Tcp(BufReader::with_capacity(64 * 1024, raw_reader)),
                     ClientControlWrite::Tcp(raw_writer),
                 )
@@ -3065,6 +3183,7 @@ async fn run_direct_native_loop(
                 conn,
                 cert_sha256,
             } => {
+                let rebind_target = Some((endpoint.clone(), conn.remote_address().ip()));
                 let ep_guard = QuicEndpointDropGuard::new(Some(endpoint));
                 // Enforce pre-auth TLS certificate pinning BEFORE opening any QUIC stream or sending ClientAuth.
                 if let Some(ref pinned) = host.pinned_cert_sha256
@@ -3084,6 +3203,7 @@ async fn run_direct_native_loop(
                     ActiveTransportKind::Quic,
                     cert_sha256,
                     ep_guard,
+                    rebind_target,
                     Some(conn),
                     ClientControlRead::Quic(BufReader::with_capacity(64 * 1024, ctrl_recv)),
                     ClientControlWrite::Quic(ctrl_send),
@@ -3564,6 +3684,8 @@ async fn run_direct_native_loop(
     // Over QUIC, dispatches onto 4 independent prioritized lanes (Control +30, Input +25,
     // Shell 0, Bulk -10) so 2 GiB uploads or clipboard images never delay mouse/keyboard input.
     let mut writer_shutdown = shutdown_rx.clone();
+    let mut writer_net_rx = network_changed_rx.clone();
+    let _ = writer_net_rx.borrow_and_update();
     let writer_last_ping_us = last_ping_us.clone();
     let writer_subscribed_list = subscribed_monitors_list.clone();
     let writer_subscribed_gen = subscribed_monitors_gen.clone();
@@ -3577,7 +3699,9 @@ async fn run_direct_native_loop(
 
         let mut shell_in_closed = false;
         let mut bulk_closed = false;
-        let mut last_rel_button_mask: u8 = 0;
+        let mut input_closed = false;
+        let mut net_watch_closed = false;
+        let mut input_state = CoalesceInputState::default();
 
         match writer {
             ClientControlWrite::Tcp(mut tcp_writer) => {
@@ -3587,23 +3711,68 @@ async fn run_direct_native_loop(
                         _ = wait_watch_true_or_closed(&mut writer_shutdown) => {
                             break;
                         }
+                        res = writer_net_rx.changed(), if !net_watch_closed => {
+                            if res.is_err() {
+                                net_watch_closed = true;
+                                continue;
+                            }
+                            let _ = *writer_net_rx.borrow_and_update();
+                            let sent_us = (conn_epoch.elapsed().as_micros() as u64).max(1);
+                            writer_last_ping_us.store(sent_us, Ordering::Release);
+                            write_native_message(&mut tcp_writer, &NativeMessage::Ping(sent_us)).await?;
+                        }
                         _ = keepalive.tick() => {
                             let sent_us = (conn_epoch.elapsed().as_micros() as u64).max(1);
                             writer_last_ping_us.store(sent_us, Ordering::Release);
                             write_native_message(&mut tcp_writer, &NativeMessage::Ping(sent_us)).await?;
+                        }
+                        maybe_in = input_rx.recv(), if !input_closed => {
+                            let Some(cmd) = maybe_in else {
+                                input_closed = true;
+                                continue;
+                            };
+                            let mut pending =
+                                coalesce_native_outbound(cmd, &mut input_rx, input_state);
+                            for slot in &mut pending {
+                                let Some(item) = slot.take() else { continue };
+                                match convert_outbound_to_wire(
+                                    item,
+                                    outbound_caps,
+                                    &mut input_state,
+                                    &writer_subscribed_list,
+                                    &writer_subscribed_gen,
+                                    &writer_video_cfg,
+                                ) {
+                                    ConvertedOutbound::Message(wire_msg) => {
+                                        write_native_message(&mut tcp_writer, &wire_msg).await?;
+                                    }
+                                    ConvertedOutbound::ClipboardImage(img) => {
+                                        write_clipboard_image_set(&mut tcp_writer, &img).await?;
+                                    }
+                                    ConvertedOutbound::Skip => continue,
+                                    ConvertedOutbound::Close => {
+                                        let _ = tokio::time::timeout(
+                                            Duration::from_millis(250),
+                                            tcp_writer.shutdown(),
+                                        )
+                                        .await;
+                                        return Ok::<(), String>(());
+                                    }
+                                }
+                            }
                         }
                         maybe_out = out_rx.recv() => {
                             let Some(cmd) = maybe_out else {
                                 break;
                             };
                             let mut pending =
-                                coalesce_native_outbound(cmd, &mut out_rx, last_rel_button_mask);
+                                coalesce_native_outbound(cmd, &mut out_rx, input_state);
                             for slot in &mut pending {
                                 let Some(item) = slot.take() else { continue };
                                 match convert_outbound_to_wire(
                                     item,
                                     outbound_caps,
-                                    &mut last_rel_button_mask,
+                                    &mut input_state,
                                     &writer_subscribed_list,
                                     &writer_subscribed_gen,
                                     &writer_video_cfg,
@@ -3664,25 +3833,56 @@ async fn run_direct_native_loop(
             ClientControlWrite::Quic(mut ctrl_send) => {
                 let conn = writer_quic_conn.expect("quic_conn present for Quic writer");
                 let (q_ctrl_tx, mut q_ctrl_rx) = mpsc::channel::<QuicClientCtrlItem>(64);
-                let (q_input_tx, mut q_input_rx) = mpsc::channel::<Box<NativeMessage>>(64);
                 let (q_shell_ctrl_tx, mut q_shell_ctrl_rx) = mpsc::channel::<Box<NativeMessage>>(32);
                 let (q_bulk_tx, mut q_bulk_rx) = mpsc::channel::<Box<NativeMessage>>(8);
                 let (q_err_tx, mut q_err_rx) = mpsc::channel::<String>(4);
                 let (sub_stop_tx, sub_stop_rx) = watch::channel(false);
                 let mut lane_writers = ClientAbortOnDrop::new();
 
-                // Control lane writer (+30): keepalive Pings + Control + ClipboardImage
+                // Control lane writer (+30): keepalive Pings + RFC 9000 socket migration + Control + ClipboardImage
                 {
                     let c_conn = conn.clone();
                     let c_err = q_err_tx.clone();
                     let c_ping_us = writer_last_ping_us.clone();
+                    let mut c_net_rx = writer_net_rx.clone();
+                    let c_rebind = quic_rebind_target.clone();
                     let mut stop_rx = sub_stop_rx.clone();
+                    let mut c_net_closed = false;
                     lane_writers.push(tokio::spawn(async move {
                         loop {
                             tokio::select! {
                                 biased;
                                 _ = wait_watch_true_or_closed(&mut stop_rx) => {
                                     break;
+                                }
+                                res = c_net_rx.changed(), if !c_net_closed => {
+                                    if res.is_err() {
+                                        c_net_closed = true;
+                                        continue;
+                                    }
+                                    let _ = *c_net_rx.borrow_and_update();
+                                    if let Some((ref ep, peer_ip)) = c_rebind {
+                                        if let Err(err) = rebind_quic_client_endpoint(ep, peer_ip) {
+                                            tracing::debug!("QUIC socket rebind skipped: {err}");
+                                        } else {
+                                            tracing::info!(
+                                                "Rebound QUIC client UDP socket after network change for {peer_ip}"
+                                            );
+                                        }
+                                    }
+                                    let sent_us = (conn_epoch.elapsed().as_micros() as u64).max(1);
+                                    c_ping_us.store(sent_us, Ordering::Release);
+                                    if let Err(err) = write_native_message(
+                                        &mut ctrl_send,
+                                        &NativeMessage::Ping(sent_us),
+                                    )
+                                    .await
+                                    {
+                                        if !is_graceful_quic_close(&c_conn) {
+                                            let _ = c_err.send(err).await;
+                                        }
+                                        break;
+                                    }
                                 }
                                 _ = keepalive.tick() => {
                                     let sent_us = (conn_epoch.elapsed().as_micros() as u64).max(1);
@@ -3724,54 +3924,76 @@ async fn run_direct_native_loop(
                     }));
                 }
 
-                // Input Uni lane writer (+25, lazily opened on first mouse/key/pen/pinch)
+                // Input Uni lane writer (+25, reads directly from `input_rx` so Control/Bulk
+                // backpressure can NEVER stall interactive mouse/key/touch/pen/gamepad input!)
                 {
                     let i_conn = conn.clone();
                     let i_err = q_err_tx.clone();
+                    let i_sub_list = writer_subscribed_list.clone();
+                    let i_sub_gen = writer_subscribed_gen.clone();
+                    let i_video_cfg = writer_video_cfg.clone();
                     let mut stop_rx = sub_stop_rx.clone();
                     lane_writers.push(tokio::spawn(async move {
                         let mut input_stream: Option<QuicSendStream> = None;
-                        loop {
-                            let msg = tokio::select! {
+                        let mut i_state = CoalesceInputState::default();
+                        'input_lane: loop {
+                            let cmd = tokio::select! {
                                 biased;
                                 _ = wait_watch_true_or_closed(&mut stop_rx) => {
                                     break;
                                 }
-                                opt = q_input_rx.recv() => match opt {
-                                    Some(m) => m,
+                                opt = input_rx.recv() => match opt {
+                                    Some(c) => c,
                                     None => break,
                                 },
                             };
-                            if input_stream.is_none() {
-                                match i_conn.open_uni().await {
-                                    Ok(mut s) => {
-                                        if let Err(err) =
-                                            write_lane_header(&mut s, QuicLaneId::Input).await
-                                        {
-                                            if !is_graceful_quic_close(&i_conn) {
-                                                let _ = i_err.send(err).await;
+                            let mut pending = coalesce_native_outbound(cmd, &mut input_rx, i_state);
+                            for slot in &mut pending {
+                                let Some(item) = slot.take() else { continue };
+                                let ConvertedOutbound::Message(msg) = convert_outbound_to_wire(
+                                    item,
+                                    outbound_caps,
+                                    &mut i_state,
+                                    &i_sub_list,
+                                    &i_sub_gen,
+                                    &i_video_cfg,
+                                ) else {
+                                    continue;
+                                };
+                                if client_outbound_lane_for_message(&msg) != Some(QuicLaneId::Input) {
+                                    continue;
+                                }
+                                if input_stream.is_none() {
+                                    match i_conn.open_uni().await {
+                                        Ok(mut s) => {
+                                            if let Err(err) =
+                                                write_lane_header(&mut s, QuicLaneId::Input).await
+                                            {
+                                                if !is_graceful_quic_close(&i_conn) {
+                                                    let _ = i_err.send(err).await;
+                                                }
+                                                break 'input_lane;
                                             }
-                                            break;
+                                            input_stream = Some(s);
                                         }
-                                        input_stream = Some(s);
-                                    }
-                                    Err(err) => {
-                                        if !is_graceful_quic_close(&i_conn) {
-                                            let _ = i_err
-                                                .send(format!("QUIC Input open_uni failed: {err}"))
-                                                .await;
+                                        Err(err) => {
+                                            if !is_graceful_quic_close(&i_conn) {
+                                                let _ = i_err
+                                                    .send(format!("QUIC Input open_uni failed: {err}"))
+                                                    .await;
+                                            }
+                                            break 'input_lane;
                                         }
-                                        break;
                                     }
                                 }
-                            }
-                            if let Some(ref mut s) = input_stream
-                                && let Err(err) = write_native_message(s, &msg).await
-                            {
-                                if !is_graceful_quic_close(&i_conn) {
-                                    let _ = i_err.send(err).await;
+                                if let Some(ref mut s) = input_stream
+                                    && let Err(err) = write_native_message(s, &msg).await
+                                {
+                                    if !is_graceful_quic_close(&i_conn) {
+                                        let _ = i_err.send(err).await;
+                                    }
+                                    break 'input_lane;
                                 }
-                                break;
                             }
                         }
                         if let Some(mut s) = input_stream {
@@ -3961,14 +4183,14 @@ async fn run_direct_native_loop(
                                 break;
                             };
                             let mut pending =
-                                coalesce_native_outbound(cmd, &mut out_rx, last_rel_button_mask);
+                                coalesce_native_outbound(cmd, &mut out_rx, input_state);
                             let mut should_close = false;
                             for slot in &mut pending {
                                 let Some(item) = slot.take() else { continue };
                                 let send_ok = match convert_outbound_to_wire(
                                     item,
                                     outbound_caps,
-                                    &mut last_rel_button_mask,
+                                    &mut input_state,
                                     &writer_subscribed_list,
                                     &writer_subscribed_gen,
                                     &writer_video_cfg,
@@ -3995,16 +4217,6 @@ async fn run_direct_native_loop(
                                                 send_quic_lane_or_abort(
                                                     &q_ctrl_tx,
                                                     QuicClientCtrlItem::Message(wire_msg),
-                                                    &mut writer_shutdown,
-                                                    &mut q_err_rx,
-                                                    &mut fatal_err,
-                                                )
-                                                .await
-                                            }
-                                            Some(QuicLaneId::Input) => {
-                                                send_quic_lane_or_abort(
-                                                    &q_input_tx,
-                                                    wire_msg,
                                                     &mut writer_shutdown,
                                                     &mut q_err_rx,
                                                     &mut fatal_err,
@@ -4048,7 +4260,6 @@ async fn run_direct_native_loop(
                 }
                 let _ = sub_stop_tx.send(true);
                 drop(q_ctrl_tx);
-                drop(q_input_tx);
                 drop(q_shell_ctrl_tx);
                 drop(q_bulk_tx);
                 lane_writers.finish_or_abort(Duration::from_millis(80)).await;
@@ -4075,6 +4286,8 @@ async fn run_direct_native_loop(
     // the video loop directly into their lock-free sinks for zero cross-lane head-of-line blocking!
     let reader_ev_tx = ev_tx.clone();
     let reader_shutdown = shutdown_rx.clone();
+    let mut reader_net_rx = network_changed_rx.clone();
+    let _ = reader_net_rx.borrow_and_update();
     let reader_last_ping_us = last_ping_us.clone();
     let reader_pending_ui_reqs = pending_ui_reqs.clone();
     let reader_pending_window_control = pending_window_control_reqs.clone();
@@ -4645,20 +4858,55 @@ async fn run_direct_native_loop(
         let mut last_video_luma: Option<(f32, Instant)> = None;
         let mut last_polish_delta: Option<String> = None;
         let mut last_file_browser_allowed = host_file_browser_allowed;
+        let mut reader_net_closed = false;
+        let mut network_probe_deadline: Option<tokio::time::Instant> = None;
 
         loop {
-            let next_msg = match tokio::time::timeout(
-                Duration::from_secs(30),
-                inbound_source.next_message(),
-            )
-            .await
-            {
-                Ok(res) => res,
-                Err(_) => {
-                    if is_watch_true_or_closed(&reader_shutdown) {
-                        return Ok::<(), String>(());
+            let idle_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            // Pin the inbound read future outside the inner select loop so a network-change
+            // notification never cancels a partial TCP TLS frame read mid-header/payload.
+            let next_msg_fut = inbound_source.next_message();
+            tokio::pin!(next_msg_fut);
+            let next_msg = loop {
+                let effective_deadline = match network_probe_deadline {
+                    Some(probe_dl) => probe_dl.min(idle_deadline),
+                    None => idle_deadline,
+                };
+                tokio::select! {
+                    biased;
+                    res = reader_net_rx.changed(), if !reader_net_closed => {
+                        if res.is_err() {
+                            reader_net_closed = true;
+                        } else {
+                            let _ = *reader_net_rx.borrow_and_update();
+                            // Arm a 2 s liveness probe so dead sockets after Wi-Fi ↔ 5G switch
+                            // fail fast into reconnect instead of hanging for 30 s.
+                            network_probe_deadline = Some(
+                                tokio::time::Instant::now() + Duration::from_secs(2),
+                            );
+                        }
                     }
-                    return Err("Connection timed out (host stopped responding to keepalive).".into());
+                    msg_res = &mut next_msg_fut => {
+                        network_probe_deadline = None;
+                        break msg_res;
+                    }
+                    _ = tokio::time::sleep_until(effective_deadline) => {
+                        if is_watch_true_or_closed(&reader_shutdown) {
+                            return Ok::<(), String>(());
+                        }
+                        if network_probe_deadline.is_some()
+                            && tokio::time::Instant::now() < idle_deadline
+                        {
+                            return Err(
+                                "Network path changed — host did not respond to migration probe."
+                                    .into(),
+                            );
+                        }
+                        return Err(
+                            "Connection timed out (host stopped responding to keepalive)."
+                                .into(),
+                        );
+                    }
                 }
             };
             let (msg, wire_bytes) = match next_msg {
@@ -4712,10 +4960,10 @@ async fn run_direct_native_loop(
                     let is_primary =
                         !host_multi_monitor_supported || update.monitor_index == primary_mon;
                     // External hardware video path (mobile VideoToolbox / MediaCodec): when video
-                    // mode is active and a tile-overlay sink is registered, decode lossless text
-                    // refinement tiles directly to GPU overlay patches without CPU compositing.
+                    // mode is active and an ordered media sink or tile-overlay sink is registered,
+                    // decode lossless text refinement tiles directly to GPU overlay patches.
                     if let Some(ref ext) = external_video
-                        && let Some(ref tile_sink) = ext.tile_overlay_sink
+                        && (ext.ordered_media_sink.is_some() || ext.tile_overlay_sink.is_some())
                         && matches!(
                             last_active_video_codec,
                             Some(ActiveVideoCodec::H264 | ActiveVideoCodec::Hevc)
@@ -4730,18 +4978,22 @@ async fn run_direct_native_loop(
                                 cur_w = overlay.frame_width;
                                 cur_h = overlay.frame_height;
                                 frame_seq += 1;
-                                win_frames = win_frames.saturating_add(1);
+                                // Note: do NOT increment `win_frames` for lossless text polish
+                                // patches on top of H.264/HEVC video so reported FPS reflects
+                                // real video frame cadence rather than double-counting overlays.
                             }
-                            let mut stop_rx = reader_shutdown.clone();
-                            tokio::select! {
-                                biased;
-                                _ = wait_watch_true_or_closed(&mut stop_rx) => return Ok(()),
-                                _ = tile_sink.send(overlay) => {}
+                            if let Some(ref ordered) = ext.ordered_media_sink {
+                                let _ = ordered.push(ExternalMediaFrame::TileOverlay(overlay));
+                            } else if let Some(ref tile_sink) = ext.tile_overlay_sink {
+                                let mut stop_rx = reader_shutdown.clone();
+                                tokio::select! {
+                                    biased;
+                                    _ = wait_watch_true_or_closed(&mut stop_rx) => return Ok(()),
+                                    _ = tile_sink.send(overlay) => {}
+                                }
                             }
                         }
-                        continue;
-                    }
-                    if is_primary {
+                    } else if is_primary {
                         let dst_buf = Arc::make_mut(&mut rgba_buf);
                         apply_frame_update_to_rgba_with_scratch(
                             dst_buf,
@@ -4773,7 +5025,12 @@ async fn run_direct_native_loop(
                             last_polish_delta = Some(delta_str);
                         }
                         frame_seq += 1;
-                        win_frames = win_frames.saturating_add(1);
+                        if !matches!(
+                            last_active_video_codec,
+                            Some(ActiveVideoCodec::H264 | ActiveVideoCodec::Hevc)
+                        ) {
+                            win_frames = win_frames.saturating_add(1);
+                        }
                         // Zero-copy publish via shared Arc; partial Tile updates CoW only when
                         // the previous frame is still retained downstream.
                         if let Ok(permit) = reader_ev_tx.try_reserve() {
@@ -5345,16 +5602,17 @@ async fn run_direct_native_loop(
                             bitrate_kbps: vf.bitrate_kbps,
                             annex_b: vf.data,
                         };
-                        let mut stop_rx = reader_shutdown.clone();
-                        tokio::select! {
-                            biased;
-                            _ = wait_watch_true_or_closed(&mut stop_rx) => return Ok(()),
-                            _ = ext.raw_video_sink.send(raw_frame) => {}
+                        if let Some(ref ordered) = ext.ordered_media_sink {
+                            let _ = ordered.push(ExternalMediaFrame::Video(raw_frame));
+                        } else {
+                            let mut stop_rx = reader_shutdown.clone();
+                            tokio::select! {
+                                biased;
+                                _ = wait_watch_true_or_closed(&mut stop_rx) => return Ok(()),
+                                _ = ext.raw_video_sink.send(raw_frame) => {}
+                            }
                         }
-                        continue;
-                    }
-
-                    if !is_primary {
+                    } else if !is_primary {
                         // Secondary monitor hardware/OS video decode with isolated DPB slot &
                         // independent error tracking (never disturbs primary monitor 0).
                         let mon_idx = vf.monitor_index;
@@ -5537,197 +5795,209 @@ async fn run_direct_native_loop(
                                 }
                             }
                         }
-                        continue;
-                    }
-
-                    // Tap primary-monitor raw Annex-B video straight into active zero-re-encode
-                    // session recorder BEFORE decoding (single acquire atomic check when idle).
-                    if let Some(ref tap) = recording_tap {
-                        tap.try_push_video(
-                            vf.monitor_index,
-                            vf.codec,
-                            vf.width,
-                            vf.height,
-                            vf.is_keyframe,
-                            &vf.data,
-                        );
-                    }
-
-                    // After requesting a recovery keyframe over WAN/Tailscale, skip in-flight
-                    // P-frames until the IDR arrives (or 1.5s elapses) so transient decode hiccups
-                    // don't trip the 5-error permanent fallback before the IDR crosses the link.
-                    if let Some(until) = awaiting_video_keyframe_until {
-                        if vf.is_keyframe {
-                            awaiting_video_keyframe_until = None;
-                        } else if Instant::now() < until {
-                            continue;
-                        } else {
-                            awaiting_video_keyframe_until = None;
-                        }
-                    }
-                    let worker = match video_decoder_worker.as_ref() {
-                        Some(w) => w,
-                        None => match VideoDecodeWorker::spawn() {
-                            Ok(w) => video_decoder_worker.insert(w),
-                            Err(err) => {
-                                tracing::warn!("Failed spawning video decoder worker: {err}");
-                                if !video_fallback_requested {
-                                    video_fallback_requested = true;
-                                    let saved_cfg = *reader_video_cfg
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner());
-                                    let _ = internal_out_tx.send(NativeOutbound::VideoCodecConfig(
-                                        VideoCodecConfigPayload {
-                                            mode: VideoCodecMode::Tiles,
-                                            lossless_text_refinement: last_lossless_refinement,
-                                            hdr_tone_map: last_hdr_tone_map,
-                                            ..saved_cfg
-                                        },
-                                    ));
-                                }
-                                continue;
-                            }
-                        },
-                    };
-                    // Zero-copy ping-pong buffer reuse: reclaim an unshared buffer from `spare_video_buf`
-                    // (or `rgba_buf` itself if unshared) so 4K60 video avoids a 33.2 MB clone/frame!
-                    let rgba_in: Vec<u8> = if let Some(spare) = spare_video_buf.take() {
-                        Arc::try_unwrap(spare).unwrap_or_default()
                     } else {
-                        Vec::new()
-                    };
-                    let reinit_this_frame = std::mem::take(&mut force_decoder_reinit);
-                    let (decode_res, returned_buf, diag_opt, worker_died) = worker
-                        .decode_frame(
-                            vf.monitor_index,
-                            vf.codec,
-                            vf.width,
-                            vf.height,
-                            vf.data,
-                            rgba_in,
-                            reinit_this_frame,
-                        )
-                        .await;
-                    if worker_died {
-                        video_decoder_worker = None;
-                        force_decoder_reinit = false;
-                    }
-                    if let Some(base) = diag_opt {
-                        let base_changed = last_decoder_base_diag.as_deref() != Some(base.as_str());
-                        if base_changed {
-                            let combined = match last_polish_delta.as_deref() {
-                                Some(d) => format!("{base} · {d}"),
-                                None => base.clone(),
-                            };
-                            last_decoder_base_diag = Some(base);
-                            if reader_ev_tx
-                                .try_send(DirectNativeEvent::DecoderDiag(combined.clone()))
-                                .is_ok()
-                            {
-                                last_decoder_emitted = Some(combined);
-                            } else {
-                                last_decoder_emitted = None;
-                            }
-                        }
-                    }
-                    match decode_res {
-                        Ok(Some(meta)) => {
-                            let mut returned_buf = returned_buf;
-                            // Reclaim excess capacity after resolution downscales (e.g. 4K -> 1080p).
-                            if returned_buf.capacity() > returned_buf.len().saturating_mul(2) {
-                                returned_buf.shrink_to_fit();
-                            }
-                            let prev_buf = std::mem::replace(&mut rgba_buf, Arc::new(returned_buf));
-                            spare_video_buf = Some(prev_buf);
-                            consecutive_video_decode_errs = 0;
-                            cur_w = meta.width;
-                            cur_h = meta.height;
-                            if let Some(v_luma) = sample_mean_luma_rgba(&rgba_buf, cur_w, cur_h) {
-                                last_video_luma = Some((v_luma, Instant::now()));
-                            }
-                            frame_seq += 1;
-                            win_frames = win_frames.saturating_add(1);
-                            if let Ok(permit) = reader_ev_tx.try_reserve() {
-                                let frame = Arc::new(RgbaFrame {
-                                    width: cur_w,
-                                    height: cur_h,
-                                    data: Arc::clone(&rgba_buf),
-                                    seq: frame_seq,
-                                });
-                                permit.send(DirectNativeEvent::Frame(frame));
-                            }
-                        }
-                        Ok(None) => {
-                            if !returned_buf.is_empty() {
-                                spare_video_buf = Some(Arc::new(returned_buf));
-                            }
-                        }
-                        Err(err) => {
-                            if !returned_buf.is_empty() {
-                                spare_video_buf = Some(Arc::new(returned_buf));
-                            }
-                            consecutive_video_decode_errs =
-                                consecutive_video_decode_errs.saturating_add(1);
-                            tracing::warn!(
-                                "Media Foundation video decode error (#{consecutive_video_decode_errs}): {err}"
+                        // Tap primary-monitor raw Annex-B video straight into active zero-re-encode
+                        // session recorder BEFORE decoding (single acquire atomic check when idle).
+                        if let Some(ref tap) = recording_tap {
+                            tap.try_push_video(
+                                vf.monitor_index,
+                                vf.codec,
+                                vf.width,
+                                vf.height,
+                                vf.is_keyframe,
+                                &vf.data,
                             );
-                            if consecutive_video_decode_errs == 1 {
-                                awaiting_video_keyframe_until =
-                                    Some(Instant::now() + Duration::from_millis(1500));
-                                let _ = internal_out_tx.send(NativeOutbound::RequestKeyframe);
-                            } else if consecutive_video_decode_errs >= 5 && !video_fallback_requested
-                            {
-                                video_decoder_worker = None;
-                                spare_video_buf = None;
+                        }
+
+                        // After requesting a recovery keyframe over WAN/Tailscale, skip in-flight
+                        // P-frames until the IDR arrives (or 1.5s elapses) so transient decode hiccups
+                        // don't trip the 5-error permanent fallback before the IDR crosses the link.
+                        if let Some(until) = awaiting_video_keyframe_until {
+                            if vf.is_keyframe {
                                 awaiting_video_keyframe_until = None;
-                                last_decoder_base_diag = None;
-                                last_decoder_emitted = None;
-                                last_video_luma = None;
-                                last_polish_delta = None;
-                                // Step down HEVC -> H.264 AT MOST ONCE before abandoning hardware
-                                // video for Tiles (prevents infinite HEVC thread-thrash loops if
-                                // the host keeps streaming HEVC).
-                                if vf.codec == ActiveVideoCodec::Hevc
-                                    && host_video_h264_supported
-                                    && !hevc_stepdown_requested
-                                {
-                                    hevc_stepdown_requested = true;
-                                    consecutive_video_decode_errs = 0;
-                                    ignore_hevc_until =
-                                        Some(Instant::now() + Duration::from_millis(1500));
-                                    tracing::warn!(
-                                        "Persistent HEVC decode errors; stepping down to H.264"
-                                    );
-                                    let saved_cfg = *reader_video_cfg
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner());
-                                    let _ = internal_out_tx.send(NativeOutbound::VideoCodecConfig(
-                                        VideoCodecConfigPayload {
-                                            mode: VideoCodecMode::H264,
-                                            lossless_text_refinement: last_lossless_refinement,
-                                            hdr_tone_map: last_hdr_tone_map,
-                                            ..saved_cfg
-                                        },
-                                    ));
-                                } else {
-                                    video_fallback_requested = true;
-                                    ignore_hevc_until = None;
-                                    tracing::warn!(
-                                        "Persistent video decode errors; falling back to lossless LZ4/JPEG Tiles"
-                                    );
-                                    let saved_cfg = *reader_video_cfg
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner());
-                                    let _ = internal_out_tx.send(NativeOutbound::VideoCodecConfig(
-                                        VideoCodecConfigPayload {
-                                            mode: VideoCodecMode::Tiles,
-                                            lossless_text_refinement: last_lossless_refinement,
-                                            hdr_tone_map: last_hdr_tone_map,
-                                            ..saved_cfg
-                                        },
-                                    ));
+                            } else if Instant::now() < until {
+                                continue;
+                            } else {
+                                awaiting_video_keyframe_until = None;
+                            }
+                        }
+                        let worker = match video_decoder_worker.as_ref() {
+                            Some(w) => w,
+                            None => match VideoDecodeWorker::spawn() {
+                                Ok(w) => video_decoder_worker.insert(w),
+                                Err(err) => {
+                                    tracing::warn!("Failed spawning video decoder worker: {err}");
+                                    if !video_fallback_requested {
+                                        video_fallback_requested = true;
+                                        let saved_cfg = *reader_video_cfg
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        let _ = internal_out_tx.send(
+                                            NativeOutbound::VideoCodecConfig(
+                                                VideoCodecConfigPayload {
+                                                    mode: VideoCodecMode::Tiles,
+                                                    lossless_text_refinement:
+                                                        last_lossless_refinement,
+                                                    hdr_tone_map: last_hdr_tone_map,
+                                                    ..saved_cfg
+                                                },
+                                            ),
+                                        );
+                                    }
+                                    continue;
                                 }
-                                let _ = internal_out_tx.send(NativeOutbound::RequestKeyframe);
+                            },
+                        };
+                        // Zero-copy ping-pong buffer reuse: reclaim an unshared buffer from `spare_video_buf`
+                        // (or `rgba_buf` itself if unshared) so 4K60 video avoids a 33.2 MB clone/frame!
+                        let rgba_in: Vec<u8> = if let Some(spare) = spare_video_buf.take() {
+                            Arc::try_unwrap(spare).unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
+                        let reinit_this_frame = std::mem::take(&mut force_decoder_reinit);
+                        let (decode_res, returned_buf, diag_opt, worker_died) = worker
+                            .decode_frame(
+                                vf.monitor_index,
+                                vf.codec,
+                                vf.width,
+                                vf.height,
+                                vf.data,
+                                rgba_in,
+                                reinit_this_frame,
+                            )
+                            .await;
+                        if worker_died {
+                            video_decoder_worker = None;
+                            force_decoder_reinit = false;
+                        }
+                        if let Some(base) = diag_opt {
+                            let base_changed =
+                                last_decoder_base_diag.as_deref() != Some(base.as_str());
+                            if base_changed {
+                                let combined = match last_polish_delta.as_deref() {
+                                    Some(d) => format!("{base} · {d}"),
+                                    None => base.clone(),
+                                };
+                                last_decoder_base_diag = Some(base);
+                                if reader_ev_tx
+                                    .try_send(DirectNativeEvent::DecoderDiag(combined.clone()))
+                                    .is_ok()
+                                {
+                                    last_decoder_emitted = Some(combined);
+                                } else {
+                                    last_decoder_emitted = None;
+                                }
+                            }
+                        }
+                        match decode_res {
+                            Ok(Some(meta)) => {
+                                let mut returned_buf = returned_buf;
+                                // Reclaim excess capacity after resolution downscales (e.g. 4K -> 1080p).
+                                if returned_buf.capacity() > returned_buf.len().saturating_mul(2) {
+                                    returned_buf.shrink_to_fit();
+                                }
+                                let prev_buf =
+                                    std::mem::replace(&mut rgba_buf, Arc::new(returned_buf));
+                                spare_video_buf = Some(prev_buf);
+                                consecutive_video_decode_errs = 0;
+                                cur_w = meta.width;
+                                cur_h = meta.height;
+                                if let Some(v_luma) = sample_mean_luma_rgba(&rgba_buf, cur_w, cur_h)
+                                {
+                                    last_video_luma = Some((v_luma, Instant::now()));
+                                }
+                                frame_seq += 1;
+                                win_frames = win_frames.saturating_add(1);
+                                if let Ok(permit) = reader_ev_tx.try_reserve() {
+                                    let frame = Arc::new(RgbaFrame {
+                                        width: cur_w,
+                                        height: cur_h,
+                                        data: Arc::clone(&rgba_buf),
+                                        seq: frame_seq,
+                                    });
+                                    permit.send(DirectNativeEvent::Frame(frame));
+                                }
+                            }
+                            Ok(None) => {
+                                if !returned_buf.is_empty() {
+                                    spare_video_buf = Some(Arc::new(returned_buf));
+                                }
+                            }
+                            Err(err) => {
+                                if !returned_buf.is_empty() {
+                                    spare_video_buf = Some(Arc::new(returned_buf));
+                                }
+                                consecutive_video_decode_errs =
+                                    consecutive_video_decode_errs.saturating_add(1);
+                                tracing::warn!(
+                                    "Media Foundation video decode error (#{consecutive_video_decode_errs}): {err}"
+                                );
+                                if consecutive_video_decode_errs == 1 {
+                                    awaiting_video_keyframe_until =
+                                        Some(Instant::now() + Duration::from_millis(1500));
+                                    let _ = internal_out_tx.send(NativeOutbound::RequestKeyframe);
+                                } else if consecutive_video_decode_errs >= 5
+                                    && !video_fallback_requested
+                                {
+                                    video_decoder_worker = None;
+                                    spare_video_buf = None;
+                                    awaiting_video_keyframe_until = None;
+                                    last_decoder_base_diag = None;
+                                    last_decoder_emitted = None;
+                                    last_video_luma = None;
+                                    last_polish_delta = None;
+                                    // Step down HEVC -> H.264 AT MOST ONCE before abandoning hardware
+                                    // video for Tiles (prevents infinite HEVC thread-thrash loops if
+                                    // the host keeps streaming HEVC).
+                                    if vf.codec == ActiveVideoCodec::Hevc
+                                        && host_video_h264_supported
+                                        && !hevc_stepdown_requested
+                                    {
+                                        hevc_stepdown_requested = true;
+                                        consecutive_video_decode_errs = 0;
+                                        ignore_hevc_until =
+                                            Some(Instant::now() + Duration::from_millis(1500));
+                                        tracing::warn!(
+                                            "Persistent HEVC decode errors; stepping down to H.264"
+                                        );
+                                        let saved_cfg = *reader_video_cfg
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        let _ = internal_out_tx.send(
+                                            NativeOutbound::VideoCodecConfig(
+                                                VideoCodecConfigPayload {
+                                                    mode: VideoCodecMode::H264,
+                                                    lossless_text_refinement:
+                                                        last_lossless_refinement,
+                                                    hdr_tone_map: last_hdr_tone_map,
+                                                    ..saved_cfg
+                                                },
+                                            ),
+                                        );
+                                    } else {
+                                        video_fallback_requested = true;
+                                        ignore_hevc_until = None;
+                                        tracing::warn!(
+                                            "Persistent video decode errors; falling back to lossless LZ4/JPEG Tiles"
+                                        );
+                                        let saved_cfg = *reader_video_cfg
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        let _ = internal_out_tx.send(
+                                            NativeOutbound::VideoCodecConfig(
+                                                VideoCodecConfigPayload {
+                                                    mode: VideoCodecMode::Tiles,
+                                                    lossless_text_refinement:
+                                                        last_lossless_refinement,
+                                                    hdr_tone_map: last_hdr_tone_map,
+                                                    ..saved_cfg
+                                                },
+                                            ),
+                                        );
+                                    }
+                                    let _ = internal_out_tx.send(NativeOutbound::RequestKeyframe);
+                                }
                             }
                         }
                     }
@@ -5771,7 +6041,9 @@ async fn run_direct_native_loop(
                 };
                 let quic_stats = reader_quic_conn.as_ref().map(read_quic_connection_telemetry);
                 let snap = SessionTelemetry {
-                    rtt_ms: last_rtt_ms.or_else(|| quic_stats.map(|s| s.rtt_ms)),
+                    // On QUIC prefer Quinn's transport-level smoothed RTT over application-layer
+                    // Pong RTT, which can include decode/scheduling queueing delay.
+                    rtt_ms: quic_stats.map(|s| s.rtt_ms).or(last_rtt_ms),
                     fps,
                     rx_bytes_per_sec: rx_bps,
                     audio_bytes_per_sec: audio_bps,
@@ -6275,12 +6547,13 @@ mod tests {
     #[tokio::test]
     async fn external_video_and_gamepad_sink_slots_respect_conn_gate_and_decode_tile_overlays() {
         use super::{
-            GamepadStatusSinkSlot, NativeOutbound, RawVideoFrame, RawVideoSinkSlot,
-            TileOverlaySinkSlot, coalesce_native_outbound, decode_frame_update_to_tile_overlay,
+            CoalesceInputState, GamepadStatusSinkSlot, NativeOutbound, RawVideoFrame,
+            RawVideoSinkSlot, TileOverlaySinkSlot, coalesce_native_outbound,
+            decode_frame_update_to_tile_overlay,
         };
         use crate::desktop::native_proto::{
             ActiveVideoCodec, GamepadEventPayload, GamepadStatusKind, GamepadStatusPayload,
-            NativeFrameUpdate, encode_dirty_tile_from_rgba,
+            NativeFrameUpdate, TouchEventPayload, TouchPhase, encode_dirty_tile_from_rgba,
         };
 
         let active_conn = Arc::new(AtomicU64::new(1));
@@ -6428,10 +6701,69 @@ mod tests {
         let [first, second] = coalesce_native_outbound(
             NativeOutbound::GamepadEvent(g_a),
             &mut out_rx,
-            0,
+            CoalesceInputState::default(),
         );
         assert!(matches!(first, Some(NativeOutbound::GamepadEvent(g)) if g.seq == 2 && g.thumb_lx == 500));
         assert!(matches!(second, Some(NativeOutbound::GamepadEvent(g)) if g.seq == 3 && g.buttons == 0x3000));
+
+        // Button-edge preservation: Mouse button-down at (100, 100) must NOT be overwritten by
+        // subsequent drag at (110, 100) when prior mask was 0.
+        out_tx
+            .send(NativeOutbound::Mouse {
+                x: 110,
+                y: 100,
+                button_mask: 1,
+                wheel_delta_y: 0,
+                wheel_delta_x: 0,
+            })
+            .unwrap();
+        let [m1, m2] = coalesce_native_outbound(
+            NativeOutbound::Mouse {
+                x: 100,
+                y: 100,
+                button_mask: 1,
+                wheel_delta_y: 0,
+                wheel_delta_x: 0,
+            },
+            &mut out_rx,
+            CoalesceInputState {
+                last_abs_button_mask: 0,
+                ..Default::default()
+            },
+        );
+        assert!(matches!(m1, Some(NativeOutbound::Mouse { x: 100, button_mask: 1, .. })));
+        assert!(m2.is_none());
+        let _ = out_rx.try_recv();
+
+        // Consecutive TouchEvent Move frames with matching contact IDs coalesce cleanly without
+        // swallowing a trailing Up edge.
+        let t1 = TouchEventPayload {
+            monitor_index: 0,
+            contacts: vec![crate::desktop::native_proto::TouchContact {
+                contact_id: 1,
+                phase: TouchPhase::Move,
+                flags: 0x03,
+                x: 10,
+                y: 10,
+                contact_width: 24,
+                contact_height: 24,
+                pressure: 512,
+            }],
+        };
+        let mut t2 = t1.clone();
+        t2.contacts[0].x = 40;
+        let mut t3 = t1.clone();
+        t3.contacts[0].phase = TouchPhase::Up;
+        t3.contacts[0].x = 42;
+        out_tx.send(NativeOutbound::TouchEvent(t2)).unwrap();
+        out_tx.send(NativeOutbound::TouchEvent(t3)).unwrap();
+        let [tf1, tf2] = coalesce_native_outbound(
+            NativeOutbound::TouchEvent(t1),
+            &mut out_rx,
+            CoalesceInputState::default(),
+        );
+        assert!(matches!(tf1, Some(NativeOutbound::TouchEvent(ev)) if ev.contacts[0].x == 40 && ev.contacts[0].phase == TouchPhase::Move));
+        assert!(matches!(tf2, Some(NativeOutbound::TouchEvent(ev)) if ev.contacts[0].x == 42 && ev.contacts[0].phase == TouchPhase::Up));
     }
 
     #[tokio::test]
@@ -6732,6 +7064,7 @@ mod tests {
                 multi_monitor_video_capable: false,
                 raw_video_sink: RawVideoSinkSlot::with_sender(raw_tx),
                 tile_overlay_sink: Some(TileOverlaySinkSlot::with_sender(tile_tx)),
+                ordered_media_sink: None,
             }),
             gamepad_status_sink: Some(GamepadStatusSinkSlot::with_sender(gp_tx)),
             touch_input_capable: true,
@@ -6838,6 +7171,9 @@ mod tests {
             }
         }
 
+        // Trigger a live network-change notification while the TCP TLS session is active and
+        // confirm the pinned reader future keeps framing intact across subsequent inputs/messages.
+        handle.notify_network_changed();
         handle
             .send_touch_event(TouchEventPayload {
                 monitor_index: 0,

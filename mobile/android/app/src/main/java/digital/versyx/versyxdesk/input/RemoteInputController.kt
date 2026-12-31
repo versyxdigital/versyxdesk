@@ -19,6 +19,8 @@ class RemoteInputController(
     @Volatile
     var relativeMouseSupported: Boolean = false
     @Volatile
+    var trackpadUseAbsoluteCoordinates: Boolean = false
+    @Volatile
     var touchInputSupported: Boolean = false
     @Volatile
     var activeMonitor: Int = 0
@@ -58,6 +60,41 @@ class RemoteInputController(
             cursorY = cursorY.coerceIn(0, height - 1)
         }
         onCursorMoved(cursorX, cursorY)
+    }
+
+    /**
+     * Moves the virtual Trackpad cursor by `(dx, dy)`. When [trackpadUseAbsoluteCoordinates] is
+     * enabled (live mobile Trackpad mode), emits exact 1:1 absolute `sendMouse` coordinates so
+     * the Windows pointer tracks the overlay cursor without Windows acceleration drift while
+     * keeping [moveRelative] on `0x36 RelativeMouse` for pointer capture and gaming touch-look.
+     */
+    fun moveTrackpadDelta(dx: Int, dy: Int) {
+        if (trackpadUseAbsoluteCoordinates) {
+            if (!inputAllowed || (dx == 0 && dy == 0)) return
+            val session = sessionProvider() ?: return
+            cursorX = (cursorX + dx).coerceIn(0, (desktopWidth - 1).coerceAtLeast(0))
+            cursorY = (cursorY + dy).coerceIn(0, (desktopHeight - 1).coerceAtLeast(0))
+            onCursorMoved(cursorX, cursorY)
+            session.sendMouse(cursorX, cursorY, effectiveButtonMask())
+        } else {
+            moveRelative(dx, dy)
+        }
+    }
+
+    fun setTrackpadMouseButton(buttonBit: Int, pressed: Boolean) {
+        if (trackpadUseAbsoluteCoordinates) {
+            setMouseButton(buttonBit, pressed, atX = cursorX, atY = cursorY)
+        } else {
+            setMouseButton(buttonBit, pressed)
+        }
+    }
+
+    fun clickTrackpadButton(buttonBit: Int) {
+        if (trackpadUseAbsoluteCoordinates) {
+            clickButton(buttonBit, atX = cursorX, atY = cursorY)
+        } else {
+            clickButton(buttonBit)
+        }
     }
 
     fun moveRelative(dx: Int, dy: Int) {
@@ -124,7 +161,7 @@ class RemoteInputController(
         onDragLockChanged(enabled)
         val session = sessionProvider() ?: return
         val mask = effectiveButtonMask()
-        if (relativeMouseSupported) {
+        if (!trackpadUseAbsoluteCoordinates && relativeMouseSupported) {
             if (!session.sendRelativeMouse(0, 0, mask, 0, 0)) {
                 session.sendMouse(cursorX, cursorY, mask)
             }
@@ -145,7 +182,7 @@ class RemoteInputController(
         val clampedY = deltaY.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
         val clampedX = deltaX.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
         val mask = effectiveButtonMask()
-        val sentRelative = if (relativeMouseSupported) {
+        val sentRelative = if (!trackpadUseAbsoluteCoordinates && relativeMouseSupported) {
             session.sendRelativeMouse(0, 0, mask, clampedY, clampedX)
         } else {
             false
@@ -199,7 +236,7 @@ class RemoteInputController(
         }
         if (hadAny) {
             val session = sessionProvider() ?: return
-            if (relativeMouseSupported) {
+            if (!trackpadUseAbsoluteCoordinates && relativeMouseSupported) {
                 if (!session.sendRelativeMouse(0, 0, 0, 0, 0)) {
                     session.sendMouse(cursorX, cursorY, 0)
                 }

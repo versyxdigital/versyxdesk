@@ -5,81 +5,187 @@ import VersyxDeskLogic
 
 /// Bridges up to 4 physical MFi / Xbox / PlayStation DualSense / Switch Pro controllers via
 /// `GameController.GCController` into wire-exact XUSB `0x3E GamepadEvent` reports (with
-/// `CoreHaptics` `CHHapticEngine` rumble feedback from `0x4C GamepadStatus`) AND automatic
-/// Controller-to-Keymap fallback when the remote host has ViGEmBus disabled or unavailable.
-@MainActor
-final class PhysicalGamepadBridge {
+/// off-MainActor `CoreHaptics` `CHHapticEngine` rumble feedback from `0x4C GamepadStatus`) AND
+/// automatic Controller-to-Keymap fallback when the remote host has ViGEmBus disabled.
+///
+/// Latency guarantees:
+/// - Controller input callbacks run directly on `inputQueue` (`.userInteractive`) without hopping
+///   through `@MainActor`, keeping 120–250 Hz analog stick polling jitter-free.
+/// - `CHHapticEngine` creation, start, and rumble playback run on `hapticsQueue` off `@MainActor`.
+final class PhysicalGamepadBridge: @unchecked Sendable {
+    private let inputQueue = DispatchQueue(label: "digital.versyx.gamepad.input", qos: .userInteractive)
+    private let hapticsQueue = DispatchQueue(label: "digital.versyx.gamepad.haptics", qos: .userInitiated)
+    private let observerLock = NSLock()
+
+    // Accessed strictly on `inputQueue`.
     private let mapper = GamepadInputMapper()
-    private var connectObserver: NSObjectProtocol?
-    private var disconnectObserver: NSObjectProtocol?
     private var controllersById: [String: GCController] = [:]
+
+    // Accessed strictly on `hapticsQueue`.
+    private var controllerForSlot: [UInt8: GCController] = [:]
     private var hapticEnginesBySlot: [UInt8: CHHapticEngine] = [:]
     private var activeRumblePlayersBySlot: [UInt8: CHHapticAdvancedPatternPlayer] = [:]
 
-    /// Set true only when host reports `gamepadAllowed == true && driverState == .ready`.
-    var hostSupportsNativeGamepad: Bool = false
-    /// When true and host lacks ViGEmBus, routes physical controllers to WASD/mouse actions.
-    var fallbackToKeymapEnabled: Bool = true
+    private var connectObserver: NSObjectProtocol?
+    private var disconnectObserver: NSObjectProtocol?
 
-    var onControllersChanged: (([String]) -> Void)?
-    var onGamepadReport: ((GamepadReportModel) -> Void)?
-    var onFallbackActions: (([KeymapRuntimeAction]) -> Void)?
+    private let nativeGamepadFlag = AtomicBoolFlag(false)
+    private let fallbackKeymapFlag = AtomicBoolFlag(true)
+
+    /// Set true only when host reports `gamepadAllowed == true && driverState == .ready`.
+    var hostSupportsNativeGamepad: Bool {
+        get { nativeGamepadFlag.value }
+        set { nativeGamepadFlag.value = newValue }
+    }
+
+    /// When true and host lacks ViGEmBus, routes physical controllers to WASD/mouse actions.
+    var fallbackToKeymapEnabled: Bool {
+        get { fallbackKeymapFlag.value }
+        set { fallbackKeymapFlag.value = newValue }
+    }
+
+    var onControllersChanged: (@Sendable ([String]) -> Void)?
+    var onGamepadReport: (@Sendable (GamepadReportModel) -> Void)?
+    var onFallbackActions: (@Sendable ([KeymapRuntimeAction]) -> Void)?
 
     func start() {
         stop()
-        connectObserver = NotificationCenter.default.addObserver(
+        let cObs = NotificationCenter.default.addObserver(
             forName: .GCControllerDidConnect,
             object: nil,
             queue: .main
         ) { [weak self] note in
             guard let controller = note.object as? GCController else { return }
-            Task { @MainActor [weak self] in
-                self?.attach(controller)
+            self?.inputQueue.async { [weak self] in
+                self?.attachOnInputQueue(controller)
             }
         }
-        disconnectObserver = NotificationCenter.default.addObserver(
+        let dObs = NotificationCenter.default.addObserver(
             forName: .GCControllerDidDisconnect,
             object: nil,
             queue: .main
         ) { [weak self] note in
             guard let controller = note.object as? GCController else { return }
-            Task { @MainActor [weak self] in
-                self?.detach(controller)
+            self?.inputQueue.async { [weak self] in
+                self?.detachOnInputQueue(controller)
             }
         }
-        for controller in GCController.controllers() {
-            attach(controller)
+        observerLock.lock()
+        connectObserver = cObs
+        disconnectObserver = dObs
+        observerLock.unlock()
+
+        let existing = GCController.controllers()
+        inputQueue.async { [weak self] in
+            for controller in existing {
+                self?.attachOnInputQueue(controller)
+            }
         }
     }
 
     func stop() {
-        if let obs = connectObserver {
-            NotificationCenter.default.removeObserver(obs)
-            connectObserver = nil
-        }
-        if let obs = disconnectObserver {
-            NotificationCenter.default.removeObserver(obs)
-            disconnectObserver = nil
-        }
-        for (_, controller) in controllersById {
-            controller.extendedGamepad?.valueChangedHandler = nil
-        }
-        controllersById.removeAll()
-        stopAllHaptics()
+        observerLock.lock()
+        let cObs = connectObserver
+        let dObs = disconnectObserver
+        connectObserver = nil
+        disconnectObserver = nil
+        observerLock.unlock()
 
-        let unplugReports = mapper.unplugAll()
-        for report in unplugReports {
-            onGamepadReport?(report)
+        if let cObs { NotificationCenter.default.removeObserver(cObs) }
+        if let dObs { NotificationCenter.default.removeObserver(dObs) }
+
+        inputQueue.async { [weak self] in
+            guard let self else { return }
+            for (_, controller) in self.controllersById {
+                controller.extendedGamepad?.valueChangedHandler = nil
+            }
+            self.controllersById.removeAll()
+            let unplugReports = self.mapper.unplugAll()
+            for report in unplugReports {
+                self.onGamepadReport?(report)
+            }
+            let releasedFallback = self.mapper.releaseFallbackInputs()
+            if !releasedFallback.isEmpty {
+                self.onFallbackActions?(releasedFallback)
+            }
+            self.onControllersChanged?([])
+        }
+
+        hapticsQueue.async { [weak self] in
+            guard let self else { return }
+            self.stopAllHapticsOnQueue()
+            self.controllerForSlot.removeAll()
+        }
+    }
+
+    /// Drives controller haptic rumble motors from host `0x4C GamepadStatus(.rumble)` off `@MainActor`.
+    func applyRumble(slot: UInt8, largeMotor: UInt8, smallMotor: UInt8) {
+        hapticsQueue.async { [weak self] in
+            self?.applyRumbleOnQueue(slot: slot, largeMotor: largeMotor, smallMotor: smallMotor)
+        }
+    }
+
+    // MARK: - Input Queue Logic
+
+    private func attachOnInputQueue(_ controller: GCController) {
+        guard let gamepad = controller.extendedGamepad else { return }
+        let deviceId = String(ObjectIdentifier(controller).hashValue)
+        guard let slot = mapper.assignSlot(forDeviceId: deviceId) else { return }
+        controllersById[deviceId] = controller
+        controller.handlerQueue = inputQueue
+        controller.playerIndex = GCControllerPlayerIndex(rawValue: Int(slot)) ?? .index1
+
+        hapticsQueue.async { [weak self] in
+            self?.controllerForSlot[slot] = controller
+        }
+
+        gamepad.valueChangedHandler = { [weak self] pad, _ in
+            guard let self else { return }
+            let snap = Self.snapshot(from: pad)
+            self.handleGamepadInputOnQueue(slot: slot, snapshot: snap)
+        }
+        emitConnectedNamesOnQueue()
+    }
+
+    private func detachOnInputQueue(_ controller: GCController) {
+        let deviceId = String(ObjectIdentifier(controller).hashValue)
+        controller.extendedGamepad?.valueChangedHandler = nil
+        controllersById.removeValue(forKey: deviceId)
+        if let unplug = mapper.removeDevice(deviceId) {
+            let slot = unplug.slot
+            hapticsQueue.async { [weak self] in
+                self?.stopHapticsOnQueue(forSlot: slot)
+                self?.controllerForSlot.removeValue(forKey: slot)
+            }
+            onGamepadReport?(unplug)
         }
         let releasedFallback = mapper.releaseFallbackInputs()
         if !releasedFallback.isEmpty {
             onFallbackActions?(releasedFallback)
         }
-        onControllersChanged?([])
+        emitConnectedNamesOnQueue()
     }
 
-    /// Drives controller haptic rumble motors from host `0x4C GamepadStatus(.rumble)`.
-    func applyRumble(slot: UInt8, largeMotor: UInt8, smallMotor: UInt8) {
+    private func handleGamepadInputOnQueue(slot: UInt8, snapshot: PhysicalGamepadSnapshot) {
+        if hostSupportsNativeGamepad {
+            let report = mapper.buildReport(slot: slot, snapshot: snapshot)
+            onGamepadReport?(report)
+        } else if fallbackToKeymapEnabled {
+            let actions = mapper.mapFallbackKeymapActions(snapshot: snapshot)
+            if !actions.isEmpty {
+                onFallbackActions?(actions)
+            }
+        }
+    }
+
+    private func emitConnectedNamesOnQueue() {
+        let names = controllersById.values.map { $0.vendorName ?? "Controller" }.sorted()
+        onControllersChanged?(names)
+    }
+
+    // MARK: - Haptics Queue Logic
+
+    private func applyRumbleOnQueue(slot: UInt8, largeMotor: UInt8, smallMotor: UInt8) {
         if let prev = activeRumblePlayersBySlot.removeValue(forKey: slot) {
             try? prev.stop(atTime: CHHapticTimeImmediate)
         }
@@ -87,19 +193,19 @@ final class PhysicalGamepadBridge {
         guard intensity > 0.02 else { return }
         let sharpness = Float(smallMotor) / 255.0
 
-        guard let engine = ensureHapticEngine(forSlot: slot) else { return }
+        guard let engine = ensureHapticEngineOnQueue(forSlot: slot) else { return }
         do {
-            try playRumble(on: engine, slot: slot, intensity: intensity, sharpness: sharpness)
+            try playRumbleOnQueue(on: engine, slot: slot, intensity: intensity, sharpness: sharpness)
         } catch {
             // Audio interruption or backgrounding can invalidate a cached CHHapticEngine; evict and retry once.
-            evictHapticEngine(forSlot: slot)
-            if let fresh = ensureHapticEngine(forSlot: slot) {
-                try? playRumble(on: fresh, slot: slot, intensity: intensity, sharpness: sharpness)
+            evictHapticEngineOnQueue(forSlot: slot)
+            if let fresh = ensureHapticEngineOnQueue(forSlot: slot) {
+                try? playRumbleOnQueue(on: fresh, slot: slot, intensity: intensity, sharpness: sharpness)
             }
         }
     }
 
-    private func playRumble(on engine: CHHapticEngine, slot: UInt8, intensity: Float, sharpness: Float) throws {
+    private func playRumbleOnQueue(on engine: CHHapticEngine, slot: UInt8, intensity: Float, sharpness: Float) throws {
         try engine.start()
         let event = CHHapticEvent(
             eventType: .hapticContinuous,
@@ -116,60 +222,12 @@ final class PhysicalGamepadBridge {
         activeRumblePlayersBySlot[slot] = player
     }
 
-    private func evictHapticEngine(forSlot slot: UInt8) {
-        activeRumblePlayersBySlot.removeValue(forKey: slot)
-        hapticEnginesBySlot.removeValue(forKey: slot)
-    }
-
-    private func attach(_ controller: GCController) {
-        guard let gamepad = controller.extendedGamepad else { return }
-        let deviceId = String(ObjectIdentifier(controller).hashValue)
-        guard let slot = mapper.assignSlot(forDeviceId: deviceId) else { return }
-        controllersById[deviceId] = controller
-        controller.playerIndex = GCControllerPlayerIndex(rawValue: Int(slot)) ?? .index1
-
-        gamepad.valueChangedHandler = { [weak self] pad, _ in
-            let snap = Self.snapshot(from: pad)
-            Task { @MainActor [weak self] in
-                self?.handleGamepadInput(deviceId: deviceId, slot: slot, snapshot: snap)
-            }
-        }
-        emitConnectedNames()
-    }
-
-    private func detach(_ controller: GCController) {
-        let deviceId = String(ObjectIdentifier(controller).hashValue)
-        controller.extendedGamepad?.valueChangedHandler = nil
-        controllersById.removeValue(forKey: deviceId)
-        if let unplug = mapper.removeDevice(deviceId) {
-            stopHaptics(forSlot: unplug.slot)
-            onGamepadReport?(unplug)
-        }
-        let releasedFallback = mapper.releaseFallbackInputs()
-        if !releasedFallback.isEmpty {
-            onFallbackActions?(releasedFallback)
-        }
-        emitConnectedNames()
-    }
-
-    private func handleGamepadInput(deviceId: String, slot: UInt8, snapshot: PhysicalGamepadSnapshot) {
-        if hostSupportsNativeGamepad {
-            let report = mapper.buildReport(slot: slot, snapshot: snapshot)
-            onGamepadReport?(report)
-        } else if fallbackToKeymapEnabled {
-            let actions = mapper.mapFallbackKeymapActions(snapshot: snapshot)
-            if !actions.isEmpty {
-                onFallbackActions?(actions)
-            }
-        }
-    }
-
-    private func ensureHapticEngine(forSlot slot: UInt8) -> CHHapticEngine? {
+    private func ensureHapticEngineOnQueue(forSlot slot: UInt8) -> CHHapticEngine? {
         if let existing = hapticEnginesBySlot[slot] {
             return existing
         }
-        guard let pair = controllersById.first(where: { mapper.slot(forDeviceId: $0.key) == slot }),
-              let haptics = pair.value.haptics else {
+        guard let controller = controllerForSlot[slot],
+              let haptics = controller.haptics else {
             return nil
         }
         let locality: GCHapticsLocality = haptics.supportedLocalities.contains(.handles) ? .handles : .default
@@ -177,20 +235,25 @@ final class PhysicalGamepadBridge {
             return nil
         }
         engine.resetHandler = { [weak self] in
-            Task { @MainActor [weak self] in
-                self?.evictHapticEngine(forSlot: slot)
+            self?.hapticsQueue.async { [weak self] in
+                self?.evictHapticEngineOnQueue(forSlot: slot)
             }
         }
         engine.stoppedHandler = { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.evictHapticEngine(forSlot: slot)
+            self?.hapticsQueue.async { [weak self] in
+                self?.evictHapticEngineOnQueue(forSlot: slot)
             }
         }
         hapticEnginesBySlot[slot] = engine
         return engine
     }
 
-    private func stopHaptics(forSlot slot: UInt8) {
+    private func evictHapticEngineOnQueue(forSlot slot: UInt8) {
+        activeRumblePlayersBySlot.removeValue(forKey: slot)
+        hapticEnginesBySlot.removeValue(forKey: slot)
+    }
+
+    private func stopHapticsOnQueue(forSlot slot: UInt8) {
         if let player = activeRumblePlayersBySlot.removeValue(forKey: slot) {
             try? player.stop(atTime: CHHapticTimeImmediate)
         }
@@ -199,18 +262,13 @@ final class PhysicalGamepadBridge {
         }
     }
 
-    private func stopAllHaptics() {
+    private func stopAllHapticsOnQueue() {
         for slot in Array(hapticEnginesBySlot.keys) {
-            stopHaptics(forSlot: slot)
+            stopHapticsOnQueue(forSlot: slot)
         }
     }
 
-    private func emitConnectedNames() {
-        let names = controllersById.values.map { $0.vendorName ?? "Controller" }.sorted()
-        onControllersChanged?(names)
-    }
-
-    private nonisolated static func snapshot(from pad: GCExtendedGamepad) -> PhysicalGamepadSnapshot {
+    private static func snapshot(from pad: GCExtendedGamepad) -> PhysicalGamepadSnapshot {
         PhysicalGamepadSnapshot(
             dpadUp: pad.dpad.up.isPressed,
             dpadDown: pad.dpad.down.isPressed,

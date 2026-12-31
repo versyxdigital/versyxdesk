@@ -1,5 +1,7 @@
 use crate::desktop_switch::{InputDesktopTracker, send_sas_ctrl_alt_del};
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant};
 use versyxdesk_core::desktop::direct_rdp::keysym_to_rdp_scancode;
@@ -39,12 +41,12 @@ use windows::Win32::UI::Input::Pointer::{
 };
 #[cfg(target_os = "windows")]
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetSystemMetrics, GetWindowThreadProcessId,
+    GetForegroundWindow, GetSystemMetrics, GetWindowThreadProcessId, MSG, PM_REMOVE,
     PEN_FLAG_BARREL as WIN_PEN_FLAG_BARREL, PEN_FLAG_ERASER as WIN_PEN_FLAG_ERASER,
     PEN_FLAG_INVERTED as WIN_PEN_FLAG_INVERTED, PEN_MASK_PRESSURE, PEN_MASK_ROTATION,
-    PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PT_PEN, PT_TOUCH, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, TOUCH_MASK_CONTACTAREA, TOUCH_MASK_PRESSURE, XBUTTON1,
-    XBUTTON2,
+    PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PT_PEN, PT_TOUCH, PeekMessageW, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, TOUCH_MASK_CONTACTAREA,
+    TOUCH_MASK_PRESSURE, XBUTTON1, XBUTTON2,
 };
 
 const MAX_ACTIVE_KEYS: usize = 64;
@@ -588,11 +590,16 @@ enum InputCommand {
 #[derive(Clone)]
 pub struct InputThreadHandle {
     tx: std_mpsc::SyncSender<InputCommand>,
+    /// Latch guaranteeing `release_all()` is NEVER dropped even if the bounded command queue is
+    /// momentarily saturated by high-frequency pointer moves on disconnect or permission revoke.
+    release_all_pending: Arc<AtomicBool>,
 }
 
 impl InputThreadHandle {
     pub fn spawn(allow_sas: bool) -> Self {
         let (tx, rx) = std_mpsc::sync_channel::<InputCommand>(512);
+        let release_all_pending = Arc::new(AtomicBool::new(false));
+        let worker_release_flag = release_all_pending.clone();
         std::thread::Builder::new()
             .name("versyxdesk-host-input".into())
             .spawn(move || {
@@ -601,6 +608,12 @@ impl InputThreadHandle {
                 let mut last_sync: Option<Instant> = None;
 
                 while let Ok(cmd) = rx.recv() {
+                    if worker_release_flag.swap(false, Ordering::AcqRel) {
+                        injector.release_all();
+                        if matches!(cmd, InputCommand::ReleaseAll) {
+                            continue;
+                        }
+                    }
                     if last_sync.is_none_or(|t| t.elapsed() >= Duration::from_millis(80)) {
                         if matches!(tracker.sync_to_input_desktop(), Ok(true)) {
                             injector.reset_synthetic_pointer_devices();
@@ -672,12 +685,18 @@ impl InputThreadHandle {
                             injector.release_all();
                         }
                     }
+                    if worker_release_flag.swap(false, Ordering::AcqRel) {
+                        injector.release_all();
+                    }
                 }
                 injector.release_all();
             })
             .ok();
 
-        Self { tx }
+        Self {
+            tx,
+            release_all_pending,
+        }
     }
 
     pub fn send_mouse(
@@ -733,6 +752,7 @@ impl InputThreadHandle {
     }
 
     pub fn release_all(&self) {
+        self.release_all_pending.store(true, Ordering::Release);
         let _ = self.tx.try_send(InputCommand::ReleaseAll);
     }
 }
@@ -1413,12 +1433,18 @@ impl InputInjector {
 
             if let Some(m) = chosen {
                 // If Shift toggled while a physical letter key stayed held (e.g. 'w' -> 'W' repeat),
-                // replace the opposite-case entry in place so `active_keys` never holds duplicates
-                // for the same physical key.
+                // release any prior opposite-case mode if different before replacing so no key
+                // mode is leaked on Windows.
                 if let Some(alt) = opposite_ascii_letter_keysym(keysym)
-                    && self.active_keys.get(&alt).copied() == Some(m)
+                    && let Some(prev_alt) = self.active_keys.remove(&alt)
+                    && prev_alt != m
                 {
-                    self.active_keys.remove(&alt);
+                    send_key_mode(prev_alt, false);
+                }
+                if let Some(&prev_mode) = self.active_keys.get(&keysym)
+                    && prev_mode != m
+                {
+                    send_key_mode(prev_mode, false);
                 }
                 if self.active_keys.contains_key(&keysym) || self.active_keys.len() < MAX_ACTIVE_KEYS {
                     self.active_keys.insert(keysym, m);
@@ -1430,6 +1456,21 @@ impl InputInjector {
             // sends key-up for 'W' (0x0057) instead of 'w' (0x0077) — release the matching active key
             // so WASD / sprint combos never get stuck.
             opposite_ascii_letter_keysym(keysym).and_then(|alt| self.active_keys.remove(&alt))
+        }).or_else(|| {
+            // Handle shifted symbol/digit key-up (e.g. press '1', hold Shift, release '!') by
+            // matching any held key that resolved to the same hardware scancode.
+            let target_sc = keysym_to_printable_char(keysym)
+                .and_then(resolve_foreground_layout_scancode)
+                .map(|m| InjectedKeyMode::Scancode(m.extended, m.scancode))
+                .or_else(|| {
+                    keysym_to_rdp_scancode(keysym)
+                        .map(|(ext, sc)| InjectedKeyMode::Scancode(ext, sc))
+                })?;
+            let matching_ks = self
+                .active_keys
+                .iter()
+                .find_map(|(&ks, &mode)| (mode == target_sc).then_some(ks))?;
+            self.active_keys.remove(&matching_ks)
         }) {
             // Release using the EXACT mode (Scancode vs Unicode) used on press, even if
             // Ctrl/Alt/Win/Shift was released first.
@@ -1566,7 +1607,13 @@ fn opposite_ascii_letter_keysym(keysym: u32) -> Option<u32> {
 
 #[cfg(target_os = "windows")]
 fn is_host_caps_lock_on() -> bool {
-    unsafe { (GetKeyState(i32::from(VK_CAPITAL.0)) & 1) != 0 }
+    // Drain any queued thread messages so `GetKeyState` reflects the live toggle state even on a
+    // dedicated background input thread with no HWND message loop.
+    unsafe {
+        let mut msg = MSG::default();
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {}
+        (GetKeyState(i32::from(VK_CAPITAL.0)) & 1) != 0
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -1690,13 +1737,15 @@ where
             && !m.needs_ctrl_or_alt
         {
             let use_scancode = if ch.is_ascii_lowercase() {
-                // Always prefer hardware scancode for lowercase letters even if Shift is currently
-                // held (e.g. mobile Gaming Keymap holding Shift for sprint while sending 'w').
-                !m.needs_shift
+                // Prefer hardware scancode for lowercase letters when Caps Lock is off (including
+                // Gaming Keymap Shift+lowercase sprint), AND when Caps Lock + Shift cancel each
+                // other out back to lowercase. When Caps Lock is ON without Shift, keep exact
+                // Unicode so lowercase typing doesn't flip to UPPERCASE.
+                !m.needs_shift && (!caps_lock_on || has_shift)
             } else if ch.is_ascii_uppercase() {
-                // Desktop Shift+W or CapsLock uses hardware scancode; unshifted 'W' (mobile
-                // auto-capitalization / send_text) stays Unicode so case is never lost.
-                has_shift || caps_lock_on
+                // Hardware scancode produces uppercase iff Shift XOR CapsLock is active; otherwise
+                // (unshifted mobile auto-cap / Shift+CapsLock) keep exact Unicode so case holds.
+                has_shift != caps_lock_on
             } else if ch.is_ascii_digit() {
                 // Hardware Digit0-Digit9 on QWERTY/UK/DE/ES/IT/JP; falls back to Unicode on
                 // unshifted AZERTY where digits require Shift.
@@ -2854,9 +2903,25 @@ mod tests {
             choose_key_injection_mode(b'W' as u32, false, false, false, true, false, qwerty),
             Some(InjectedKeyMode::Scancode(false, 0x11))
         );
-        // CapsLock on host + 'W' also emits hardware scancode.
+        // CapsLock on host + 'W' emits hardware scancode; CapsLock + Shift + 'W' emits Unicode
+        // (because XOR of CapsLock and Shift produces lowercase on host, so uppercase 'W' would
+        // invert case if injected via scancode).
         assert_eq!(
             choose_key_injection_mode(b'W' as u32, false, false, false, false, true, qwerty),
+            Some(InjectedKeyMode::Scancode(false, 0x11))
+        );
+        assert_eq!(
+            choose_key_injection_mode(b'W' as u32, false, false, false, true, true, qwerty),
+            Some(InjectedKeyMode::Unicode('W'))
+        );
+        // CapsLock on host + lowercase 'w' without Shift falls back to Unicode so CapsLock
+        // doesn't corrupt typed lowercase text, while CapsLock + Shift + 'w' emits scancode.
+        assert_eq!(
+            choose_key_injection_mode(b'w' as u32, false, false, false, false, true, qwerty),
+            Some(InjectedKeyMode::Unicode('w'))
+        );
+        assert_eq!(
+            choose_key_injection_mode(b'w' as u32, false, false, false, true, true, qwerty),
             Some(InjectedKeyMode::Scancode(false, 0x11))
         );
 

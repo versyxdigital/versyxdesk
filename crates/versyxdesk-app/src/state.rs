@@ -25678,7 +25678,7 @@ impl VersyxDeskWorkbench {
 
     // ==================== Mobile AI Co-Pilot Companion Bridge ====================
 
-    fn companion_clear_transient_state(&mut self) {
+    pub(crate) fn companion_clear_transient_state(&mut self) {
         self.companion_qr_matrix = None;
         self.companion_qr_uri = None;
         self.companion_qr_device_label = None;
@@ -26129,6 +26129,9 @@ impl VersyxDeskWorkbench {
                     Ok((status, cfg)) => {
                         this.companion_status = status;
                         this.companion_config = cfg;
+                        this.companion_qr_matrix = None;
+                        this.companion_qr_uri = None;
+                        this.companion_qr_device_label = None;
                         let msg =
                             i18n::t(this.resolved_language, MsgKey::ToastCompanionRevoked)
                                 .into_owned();
@@ -26187,6 +26190,9 @@ impl VersyxDeskWorkbench {
                     Ok((status, cfg)) => {
                         this.companion_status = status;
                         this.companion_config = cfg;
+                        this.companion_qr_matrix = None;
+                        this.companion_qr_uri = None;
+                        this.companion_qr_device_label = None;
                         let msg =
                             i18n::t(this.resolved_language, MsgKey::ToastCompanionRevoked)
                                 .into_owned();

@@ -1,10 +1,20 @@
 import SwiftUI
 import VersyxDeskLogic
 
+/// Isolated observable store for high-frequency (1–2 Hz) session telemetry and codec status so
+/// periodic HUD updates re-render ONLY `SessionTelemetryHUD` instead of triggering SwiftUI body
+/// invalidation across `RemoteSessionView`, `RemoteViewportCanvasView`, and `GamingKeymapOverlayView`.
+@MainActor
+final class SessionTelemetryStore: ObservableObject {
+    @Published var telemetry: SessionTelemetryModel = SessionTelemetryModel()
+    @Published var codecStatus: VideoCodecStatusModel = VideoCodecStatusModel()
+}
+
 /// Compact translucent telemetry pill (`QUIC`/`TCP`/`SSH`, RTT, FPS, bitrate, codec)
-/// expanding on tap to expose native codec picker, cellular data saving toggle, and host metrics.
+/// expanding on tap to expose native codec picker, mobile-data saving toggle, and host metrics.
 struct SessionTelemetryHUD: View {
     @ObservedObject var viewModel: SessionViewModel
+    @ObservedObject var telemetryStore: SessionTelemetryStore
     @EnvironmentObject private var l10n: LocalizationStore
 
     var body: some View {
@@ -23,21 +33,21 @@ struct SessionTelemetryHUD: View {
                         .font(VersyxTheme.mono(11, weight: .semibold))
                         .foregroundStyle(.primary)
 
-                    if let rtt = viewModel.telemetry.rttMs {
+                    if let rtt = telemetryStore.telemetry.rttMs {
                         Text("\(rtt)ms")
                             .font(VersyxTheme.mono(11, weight: .regular))
                             .foregroundStyle(rtt > 120 ? VersyxTheme.warningAmber : .secondary)
                     }
 
-                    Text(String(format: "%.0f fps", viewModel.telemetry.fps))
+                    Text(String(format: "%.0f fps", telemetryStore.telemetry.fps))
                         .font(VersyxTheme.mono(11, weight: .regular))
                         .foregroundStyle(.secondary)
 
-                    Text(viewModel.telemetry.formattedBitrate)
+                    Text(telemetryStore.telemetry.formattedBitrate)
                         .font(VersyxTheme.mono(11, weight: .regular))
                         .foregroundStyle(.secondary)
 
-                    Text(viewModel.codecStatus.compactBadge)
+                    Text(telemetryStore.codecStatus.compactBadge)
                         .font(VersyxTheme.mono(10, weight: .medium))
                         .foregroundStyle(.secondary)
                 }
@@ -75,13 +85,13 @@ struct SessionTelemetryHUD: View {
 
             HStack(spacing: 14) {
                 metricCell(l10n.tr(.sessionMetricResolution, fallback: "Resolution"), "\(viewModel.desktopWidth)×\(viewModel.desktopHeight)")
-                if let cpu = viewModel.telemetry.hostCpuPercent {
+                if let cpu = telemetryStore.telemetry.hostCpuPercent {
                     metricCell(l10n.tr(.sessionMetricCpu, fallback: "CPU"), String(format: "%.0f%%", cpu))
                 }
-                if let ramPct = viewModel.telemetry.hostRamPercent {
+                if let ramPct = telemetryStore.telemetry.hostRamPercent {
                     metricCell(l10n.tr(.sessionMetricMemory, fallback: "Memory"), String(format: "%.0f%%", ramPct))
                 }
-                if let lost = viewModel.telemetry.quicLostPackets {
+                if let lost = telemetryStore.telemetry.quicLostPackets {
                     metricCell(l10n.tr(.sessionMetricLoss, fallback: "Loss"), "\(lost)")
                 }
             }

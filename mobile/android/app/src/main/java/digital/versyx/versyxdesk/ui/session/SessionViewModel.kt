@@ -330,7 +330,7 @@ class SessionViewModel(
             inputMode = initialInputMode,
             showTelemetryHud = initialShowHud,
             showFloatingMouse = initialShowFloatingMouse,
-            lowBandwidthProfile = initialLowBandwidthAbr,
+            lowBandwidthProfile = false,
             floatingMouseXFraction = initialFloatingMouseXFraction,
             floatingMouseYFraction = initialFloatingMouseYFraction,
             menuHandleRightEdge = initialMenuHandleRightEdge,
@@ -400,6 +400,7 @@ class SessionViewModel(
 
         val onCellularNow = networkMonitor?.currentSnapshot()?.onCellular == true
         val useLowBw = autoCellularAbrEnabled && onCellularNow
+        _uiState.update { it.copy(lowBandwidthProfile = useLowBw) }
 
         val connectOptions = SessionConnectOptions(
             target = target,
@@ -407,14 +408,13 @@ class SessionViewModel(
             hardwareVideoH264 = decodeCaps.hardwareH264,
             hardwareVideoHevc = decodeCaps.hardwareHevc,
             multiMonitorVideo = false,
-            initialVideoConfig = VideoCodecSettings(
+            initialVideoConfig = buildVideoCodecSettings(
                 mode = if (decodeCaps.hardwareH264 || decodeCaps.hardwareHevc) {
                     VideoCodecPreference.AUTO
                 } else {
                     VideoCodecPreference.TILES
                 },
-                losslessTextRefinement = true,
-                lowBandwidthProfile = useLowBw,
+                lowBandwidth = useLowBw,
             ),
             autoReconnect = true,
             enableTouchInput = true,
@@ -425,6 +425,13 @@ class SessionViewModel(
         val callbacks = object : DesktopSessionCallbacks {
             override fun onStateChanged(state: SessionLifecycleState) {
                 if (closed) return
+                when (state) {
+                    is SessionLifecycleState.Connecting,
+                    is SessionLifecycleState.Reconnecting,
+                    is SessionLifecycleState.Disconnected,
+                    -> videoDecoder.reset()
+                    else -> Unit
+                }
                 _uiState.update { it.copy(lifecycleState = state) }
                 if (state is SessionLifecycleState.Disconnected) {
                     releaseAllHeldInput()
@@ -433,8 +440,12 @@ class SessionViewModel(
 
             override fun onReady(capabilities: SessionCapabilitiesInfo) {
                 if (closed) return
+                // Do not reset videoDecoder here: `onStateChanged(Connecting/Reconnecting)` already
+                // reset before any new connection can emit frames, whereas `vxd-mob-media` can
+                // deliver initial IDR #1 concurrently with `onReady`.
                 inputController.inputAllowed = capabilities.inputAllowed
                 inputController.relativeMouseSupported = capabilities.relativeMouseSupported
+                inputController.trackpadUseAbsoluteCoordinates = true
                 inputController.touchInputSupported = capabilities.touchInputSupported
                 inputController.activeMonitor = capabilities.activeMonitor
                 inputController.updateDesktopGeometry(capabilities.width, capabilities.height)
@@ -458,6 +469,14 @@ class SessionViewModel(
                         keymapOverlayEnabled = prev.keymapOverlayEnabled && capabilities.inputAllowed,
                     )
                     recomputeLayout(next)
+                }
+
+                if (capabilities.mobileAbrSupported && manualLowBandwidthOverride == null) {
+                    val onCell = networkMonitor?.currentSnapshot()?.onCellular == true
+                    val targetLowBw = autoCellularAbrEnabled && onCell
+                    if (_uiState.value.lowBandwidthProfile != targetLowBw) {
+                        applyLiveLowBandwidthProfile(targetLowBw)
+                    }
                 }
             }
 
@@ -535,6 +554,9 @@ class SessionViewModel(
                 height: Int,
             ) {
                 if (closed) return
+                if (inputController.activeMonitor != activeMonitor) {
+                    videoDecoder.reset()
+                }
                 inputController.activeMonitor = activeMonitor
                 inputController.updateDesktopGeometry(width, height)
                 _uiState.update { prev ->
@@ -924,6 +946,9 @@ class SessionViewModel(
     }
 
     fun selectMonitor(monitorIndex: Int) {
+        if (inputController.activeMonitor != monitorIndex) {
+            videoDecoder.reset()
+        }
         sessionHandle?.selectMonitor(monitorIndex)
     }
 
@@ -1436,38 +1461,38 @@ class SessionViewModel(
     fun setVideoCodecPreference(mode: VideoCodecPreference) {
         val lowBw = _uiState.value.lowBandwidthProfile
         runCatching {
-            sessionHandle?.setVideoCodecConfig(
-                VideoCodecSettings(
-                    mode = mode,
-                    losslessTextRefinement = true,
-                    lowBandwidthProfile = lowBw,
-                ),
-            )
+            sessionHandle?.setVideoCodecConfig(buildVideoCodecSettings(mode = mode, lowBandwidth = lowBw))
             sessionHandle?.requestKeyframe()
         }
         _uiState.update { it.copy(selectedCodecPreference = mode) }
     }
 
     fun setLowBandwidthProfile(enabled: Boolean) {
-        autoCellularAbrEnabled = enabled
+        // Per-session manual override does not overwrite the global auto-on-mobile-data preference.
         manualLowBandwidthOverride = enabled
-        scope.launch { preferencesStore.setLowBandwidthAbr(enabled) }
         applyLiveLowBandwidthProfile(enabled)
     }
 
     private fun applyLiveLowBandwidthProfile(enabled: Boolean) {
         val mode = _uiState.value.selectedCodecPreference
         runCatching {
-            sessionHandle?.setVideoCodecConfig(
-                VideoCodecSettings(
-                    mode = mode,
-                    losslessTextRefinement = true,
-                    lowBandwidthProfile = enabled,
-                ),
-            )
+            sessionHandle?.setVideoCodecConfig(buildVideoCodecSettings(mode = mode, lowBandwidth = enabled))
         }
         _uiState.update { it.copy(lowBandwidthProfile = enabled) }
     }
+
+    private fun buildVideoCodecSettings(
+        mode: VideoCodecPreference,
+        lowBandwidth: Boolean,
+    ): VideoCodecSettings = VideoCodecSettings(
+        mode = mode,
+        maxBitrateKbps = if (lowBandwidth) 2_500 else 0,
+        losslessTextRefinement = true,
+        minBitrateKbps = if (lowBandwidth) 300 else 0,
+        maxFps = if (lowBandwidth) 30 else 0,
+        keyframeIntervalSecs = 0,
+        lowBandwidthProfile = lowBandwidth,
+    )
 
     fun requestKeyframe() {
         sessionHandle?.requestKeyframe()

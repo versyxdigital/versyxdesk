@@ -704,6 +704,10 @@ pub const VIDEO_MIN_FPS_CAP: u32 = 10;
 pub const VIDEO_MAX_FPS_CAP: u32 = 120;
 /// Bounds for client-requested keyframe/GOP cadence in seconds (`0` = profile default).
 pub const VIDEO_MIN_KEYFRAME_INTERVAL_SECS: u32 = 2;
+/// Default desktop GOP interval (8 s) over reliable TLS/QUIC Media streams; explicit client
+/// `RequestKeyframe` handles instant recovery on reconnect, decode error, or monitor switch
+/// without periodic 2 s IDR bitrate spikes.
+pub const VIDEO_DEFAULT_KEYFRAME_INTERVAL_SECS: u32 = 8;
 pub const VIDEO_MAX_KEYFRAME_INTERVAL_SECS: u32 = 10;
 /// Maximum simultaneous touch contacts carried in a single `0x3F TouchEvent` frame.
 pub const MAX_TOUCH_CONTACTS_PER_EVENT: usize = 10;
@@ -3924,7 +3928,7 @@ impl VideoCodecConfigPayload {
         } else if clean.low_bandwidth_profile {
             4
         } else {
-            VIDEO_MIN_KEYFRAME_INTERVAL_SECS
+            VIDEO_DEFAULT_KEYFRAME_INTERVAL_SECS
         }
     }
 }
@@ -4628,14 +4632,35 @@ async fn write_clipboard_image_frame<W: AsyncWrite + Unpin>(
     header[4] = tag;
     header[5..9].copy_from_slice(&img.width.to_be_bytes());
     header[9..13].copy_from_slice(&img.height.to_be_bytes());
-    writer
-        .write_all(&header)
-        .await
-        .map_err(|e| format!("Native write failed: {e}"))?;
-    writer
-        .write_all(&img.png_bytes)
-        .await
-        .map_err(|e| format!("Native write failed: {e}"))?;
+    let mut hdr_off = 0usize;
+    let mut body_off = 0usize;
+    while hdr_off < header.len() || body_off < img.png_bytes.len() {
+        let written = if hdr_off < header.len() {
+            let bufs = [
+                std::io::IoSlice::new(&header[hdr_off..]),
+                std::io::IoSlice::new(&img.png_bytes[body_off..]),
+            ];
+            writer
+                .write_vectored(&bufs)
+                .await
+                .map_err(|e| format!("Native write failed: {e}"))?
+        } else {
+            writer
+                .write(&img.png_bytes[body_off..])
+                .await
+                .map_err(|e| format!("Native write failed: {e}"))?
+        };
+        if written == 0 {
+            return Err("Native write failed: zero bytes written".into());
+        }
+        let hdr_rem = header.len() - hdr_off;
+        if written <= hdr_rem {
+            hdr_off += written;
+        } else {
+            hdr_off = header.len();
+            body_off += written - hdr_rem;
+        }
+    }
     writer
         .flush()
         .await
@@ -8427,7 +8452,10 @@ mod m25_proto_tests {
             desktop_cfg.effective_max_bitrate_kbps(),
             VIDEO_DEFAULT_AUTO_MAX_BITRATE_KBPS
         );
-        assert_eq!(desktop_cfg.effective_keyframe_interval_secs(), 2);
+        assert_eq!(
+            desktop_cfg.effective_keyframe_interval_secs(),
+            VIDEO_DEFAULT_KEYFRAME_INTERVAL_SECS
+        );
 
         // Cellular low-bandwidth profile defaults & clamps cleanly within 256 B wire cap
         let cellular = VideoCodecConfigPayload {

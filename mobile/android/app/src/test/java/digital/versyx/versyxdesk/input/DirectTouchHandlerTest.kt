@@ -66,4 +66,23 @@ class DirectTouchHandlerTest {
         handler.onPointerUp(down, emptyList(), layout)
         assertEquals(0, session.mouseCalls.last().buttonMask)
     }
+
+    @Test
+    fun pureKotlinDirectTouchMappingMatchesBridgeUnderZoomAndPan() {
+        val bridge = FakeMobileCoreBridge()
+        val session = FakeDesktopSessionHandle()
+        val controller = RemoteInputController({ session }).apply {
+            touchInputSupported = true
+            updateDesktopGeometry(1920, 1080)
+        }
+        val layout = bridge.computeViewportLayout(1080f, 1920f, 1920, 1080, ViewportScaleMode.FIT, 2.5f, -120f, 80f, 0f)
+        val handler = DirectTouchHandler(bridge, controller)
+
+        val sample = TouchPointerSample(pointerId = 1L, viewX = 540f, viewY = 960f)
+        handler.onPointerDown(sample, listOf(sample), layout)
+        val expected = bridge.viewportPointToDesktop(sample.viewX, sample.viewY, layout)
+        val emitted = session.touchBatches.last().second.single()
+        assertEquals(expected.x, emitted.x)
+        assertEquals(expected.y, emitted.y)
+    }
 }

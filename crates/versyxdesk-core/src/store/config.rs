@@ -4175,7 +4175,6 @@ impl ConfigStore {
         }
         let clean_label = sanitize_companion_device_label(label);
         let token = generate_companion_device_token();
-        let id = format!("cdev-{}", random_hex4());
         let now = Utc::now().to_rfc3339();
 
         let mut cfg = self.inner.write().expect("config rwlock");
@@ -4186,6 +4185,11 @@ impl ConfigStore {
             return Err(format!(
                 "Maximum paired mobile devices ({MAX_COMPANION_DEVICES}) reached. Revoke an unused device first."
             ));
+        }
+        // 32-bit hex device ID with explicit collision check against active devices.
+        let mut id = format!("cdev-{}{}", random_hex4(), random_hex4());
+        while cfg.companion_bridge.devices.iter().any(|d| d.id == id) {
+            id = format!("cdev-{}{}", random_hex4(), random_hex4());
         }
         let entry = CompanionDeviceToken {
             id: id.clone(),

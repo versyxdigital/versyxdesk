@@ -52,6 +52,19 @@ enum RuntimeFallbackAction {
     StepDown,
 }
 
+/// Snapshot of live QUIC transport congestion signals sampled by the host Media lane writer
+/// and consumed by [`HostVideoSession::tick_abr_with_quic`] so ABR backs off immediately on
+/// queuing delay (`rtt - min_rtt`), packet loss, congestion events, or BDP ceiling drops rather
+/// than waiting for a 4 MiB QUIC send window to fill up.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct QuicPathAbrObservation {
+    pub rtt_ms: u32,
+    pub min_rtt_ms: u32,
+    pub lost_packets_delta: u64,
+    pub congestion_events_delta: u64,
+    pub bdp_ceiling_kbps: Option<u32>,
+}
+
 /// Pure-Rust Adaptive Bitrate controller responding smoothly to flush/network RTT EWMA and
 /// outbound queue drops without recreating the active Media Foundation encoder.
 #[derive(Debug, Clone)]
@@ -635,6 +648,10 @@ impl HostVideoSession {
         }
     }
 
+    pub fn is_low_bandwidth_profile(&self) -> bool {
+        self.config.low_bandwidth_profile
+    }
+
     /// Applies a new client `0x34 VideoCodecConfig`. Returns `true` if the active codec or
     /// geometry needs a fresh keyframe.
     pub fn reconfigure(&mut self, cfg: VideoCodecConfigPayload) -> bool {
@@ -700,16 +717,45 @@ impl HostVideoSession {
         false
     }
 
+    #[cfg(test)]
     pub fn tick_abr(&mut self, now: Instant, latency_ms: u32, dropped_frames: u32) {
+        self.tick_abr_with_quic(now, latency_ms, dropped_frames, None);
+    }
+
+    pub fn tick_abr_with_quic(
+        &mut self,
+        now: Instant,
+        latency_ms: u32,
+        dropped_frames: u32,
+        quic: Option<QuicPathAbrObservation>,
+    ) {
         if !self.is_video_active() {
             return;
         }
-        if let Some(new_kbps) = self.abr.evaluate(
-            now,
-            latency_ms,
-            dropped_frames,
-            self.config.effective_max_bitrate_kbps(),
-        ) {
+        let config_ceiling = self.config.effective_max_bitrate_kbps();
+        let floor = self.config.effective_min_bitrate_kbps();
+        let (eff_latency_ms, eff_drops, eff_ceiling) = if let Some(q) = quic {
+            let queue_delay_ms = q.rtt_ms.saturating_sub(q.min_rtt_ms);
+            // Weight queuing delay 2× so 30 ms of RTT bloat gently holds/backs off and 60+ ms
+            // backs off before router/cellular buffers build multi-hundred-ms latency.
+            let lat = latency_ms.max(queue_delay_ms.saturating_mul(2));
+            let drops = if q.congestion_events_delta > 0 || q.lost_packets_delta >= 3 {
+                dropped_frames.max(1)
+            } else {
+                dropped_frames
+            };
+            let ceil = match q.bdp_ceiling_kbps {
+                // Allow 25% probe headroom above instantaneous cwnd/RTT BDP so BBR can ramp up,
+                // while preventing the encoder from stuffing far above path capacity.
+                Some(bdp) if bdp >= floor => config_ceiling.min(bdp.saturating_mul(5) / 4),
+                _ => config_ceiling,
+            };
+            (lat, drops, ceil)
+        } else {
+            (latency_ms, dropped_frames, config_ceiling)
+        };
+
+        if let Some(new_kbps) = self.abr.evaluate(now, eff_latency_ms, eff_drops, eff_ceiling) {
             let eff_fps = if self.config.low_bandwidth_profile {
                 self.effective_target_fps()
             } else {
@@ -1280,11 +1326,11 @@ mod win_mf_enc {
     };
     use crate::d3d11_video::{D3D11BgraToNv12Processor, create_mf_dxgi_device_manager};
     use versyxdesk_core::desktop::native_proto::{
-        MAX_NATIVE_FB_HEIGHT, MAX_NATIVE_FB_WIDTH, MAX_VIDEO_FRAME_BYTES,
+        MAX_NATIVE_FB_HEIGHT, MAX_NATIVE_FB_WIDTH, MAX_VIDEO_FRAME_BYTES, VIDEO_MAX_BITRATE_KBPS,
     };
     use versyxdesk_core::desktop::video_codec::{
-        MfRuntimeGuard, VideoEncoderCandidate, align_even_dim, apply_bt709_studio_color_attrs,
-        pack_u64_u32_pair,
+        HighResTimer, MfRuntimeGuard, VideoEncoderCandidate, align_even_dim,
+        apply_bt709_studio_color_attrs, pack_u64_u32_pair,
     };
     use windows::Win32::Graphics::Direct3D11::{
         ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
@@ -1319,12 +1365,33 @@ mod win_mf_enc {
         GUID::from_u128(0x1c0608e9_370c_4710_8a58_cb6181c42423);
     const CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE: GUID =
         GUID::from_u128(0xf7222374_2144_4815_b550_a37f8e12ee52);
+    const CODECAPI_AV_ENC_COMMON_MAX_BIT_RATE: GUID =
+        GUID::from_u128(0x9651eae4_39b9_4ebf_85ef_d7f444ec7465);
+    const CODECAPI_AV_ENC_COMMON_BUFFER_SIZE: GUID =
+        GUID::from_u128(0x0db96574_b6a4_4c8b_8106_3773de0310cd);
     const CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT: GUID =
         GUID::from_u128(0x8d390aac_dc5c_4200_b57f_814d04babab2);
     const CODECAPI_AV_ENC_MPV_GOP_SIZE: GUID =
         GUID::from_u128(0x95f31b26_95a4_41aa_9303_246a7fc6eef1);
     const CODECAPI_AV_ENC_VIDEO_FORCE_KEY_FRAME: GUID =
         GUID::from_u128(0x398c1b98_8353_475a_9ef2_8f265d260345);
+
+    fn apply_rate_control_bitrate(api: &ICodecAPI, mean_bps: u32) {
+        let max_cap_bps = VIDEO_MAX_BITRATE_KBPS.saturating_mul(1_000);
+        let max_bps = ((u64::from(mean_bps) * 130) / 100)
+            .clamp(u64::from(mean_bps), u64::from(max_cap_bps)) as u32;
+        // Tight ~0.5 s VBV buffer prevents multi-megabit scene-cut / IDR spikes over Wi-Fi & 5G.
+        let vbv_bytes = ((u64::from(mean_bps) / 8) / 2).clamp(128 * 1024, 4 * 1024 * 1024) as u32;
+        let _ = unsafe {
+            api.SetValue(&CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE, &VARIANT::from(mean_bps))
+        };
+        let _ = unsafe {
+            api.SetValue(&CODECAPI_AV_ENC_COMMON_MAX_BIT_RATE, &VARIANT::from(max_bps))
+        };
+        let _ = unsafe {
+            api.SetValue(&CODECAPI_AV_ENC_COMMON_BUFFER_SIZE, &VARIANT::from(vbv_bytes))
+        };
+    }
 
     fn read_friendly_name(act: &IMFActivate) -> String {
         let mut ptr = PWSTR::null();
@@ -1367,6 +1434,7 @@ mod win_mf_enc {
         provides_samples: bool,
         output_buf_size: u32,
         next_sample_time_100ns: i64,
+        poll_timer: HighResTimer,
         faulted_or_timed_out: bool,
         // Drop order: cached samples & MFT interfaces drop first -> D3D11 VideoProcessor ->
         // IMFDXGIDeviceManager -> `_mf: MfRuntimeGuard` (MUST ALWAYS BE LAST!).
@@ -1527,6 +1595,7 @@ mod win_mf_enc {
                             provides_samples,
                             output_buf_size,
                             next_sample_time_100ns: 0,
+                            poll_timer: HighResTimer::new(),
                             faulted_or_timed_out: false,
                             cached_out_sample: None,
                             event_gen,
@@ -1663,20 +1732,17 @@ mod win_mf_enc {
             let gop_frames = compute_gop_frames(fps, gop_secs);
 
             if let Some(ref api) = codec_api {
-                // Best-effort low-latency real-time tuning (zero B-frames, unconstrained VBR).
+                // Best-effort low-latency real-time tuning: zero B-frames + PeakConstrainedVBR
+                // (1.3× ceiling + 0.5 s VBV buffer) so scene cuts & IDRs never cause multi-frame
+                // bufferbloat bursts over Wi-Fi, 5G, or Tailscale.
                 let _ = unsafe { api.SetValue(&CODECAPI_AV_LOW_LATENCY_MODE, &VARIANT::from(true)) };
                 let _ = unsafe {
                     api.SetValue(
                         &CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE,
-                        &VARIANT::from(2u32), // eAVEncCommonRateControlMode_UnconstrainedVBR
+                        &VARIANT::from(1u32), // eAVEncCommonRateControlMode_PeakConstrainedVBR
                     )
                 };
-                let _ = unsafe {
-                    api.SetValue(
-                        &CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE,
-                        &VARIANT::from(bitrate_bps),
-                    )
-                };
+                apply_rate_control_bitrate(api, bitrate_bps);
                 let _ = unsafe {
                     api.SetValue(
                         &CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT,
@@ -1758,16 +1824,18 @@ mod win_mf_enc {
                     .map_err(|e| format!("Encoder SetInputType(NV12) failed: {e}"))?;
             }
 
-            // Re-assert low-latency settings AFTER SetOutputType/SetInputType so MFTs (QSV/AMF)
-            // that reset CodecAPI defaults upon type negotiation honor our zero-lookahead config.
+            // Re-assert low-latency + PeakConstrainedVBR settings AFTER SetOutputType/SetInputType
+            // so MFTs (QSV/AMF/NVENC) that reset CodecAPI defaults upon type negotiation honor our
+            // zero-lookahead, peak-bounded rate control config.
             if let Some(ref api) = codec_api {
                 let _ = unsafe { api.SetValue(&CODECAPI_AV_LOW_LATENCY_MODE, &VARIANT::from(true)) };
                 let _ = unsafe {
                     api.SetValue(
-                        &CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE,
-                        &VARIANT::from(bitrate_bps),
+                        &CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE,
+                        &VARIANT::from(1u32), // eAVEncCommonRateControlMode_PeakConstrainedVBR
                     )
                 };
+                apply_rate_control_bitrate(api, bitrate_bps);
                 let _ = unsafe {
                     api.SetValue(
                         &CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT,
@@ -1832,9 +1900,7 @@ mod win_mf_enc {
             if let Some(ref api) = self.codec_api {
                 let bps =
                     compute_mf_rate_control_bitrate_bps(bitrate_kbps, self.fps, self.effective_fps);
-                let _ = unsafe {
-                    api.SetValue(&CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE, &VARIANT::from(bps))
-                };
+                apply_rate_control_bitrate(api, bps);
             }
         }
 
@@ -1849,9 +1915,7 @@ mod win_mf_enc {
                 let bps =
                     compute_mf_rate_control_bitrate_bps(bitrate_kbps, self.fps, self.effective_fps);
                 let gop_frames = compute_gop_frames(self.effective_fps, gop_secs);
-                let _ = unsafe {
-                    api.SetValue(&CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE, &VARIANT::from(bps))
-                };
+                apply_rate_control_bitrate(api, bps);
                 let _ = unsafe {
                     api.SetValue(&CODECAPI_AV_ENC_MPV_GOP_SIZE, &VARIANT::from(gop_frames))
                 };
@@ -1863,8 +1927,11 @@ mod win_mf_enc {
             nv12_tex: &ID3D11Texture2D,
             nv12_len: usize,
         ) -> Result<IMFSample, String> {
+            // Advance sample timestamps by negotiated `self.fps` (NOT `self.effective_fps`) so
+            // timestamp-paced MFTs do NOT double-compensate bitrate alongside
+            // `compute_mf_rate_control_bitrate_bps` (which already scales by `fps / effective_fps`).
             let (sample_time, frame_dur_100ns) =
-                advance_sample_timestamp_100ns(&mut self.next_sample_time_100ns, self.effective_fps);
+                advance_sample_timestamp_100ns(&mut self.next_sample_time_100ns, self.fps);
             let sample: IMFSample = unsafe { MFCreateSample() }
                 .map_err(|e| format!("MFCreateSample(enc gpu in) failed: {e}"))?;
             let buf: IMFMediaBuffer = unsafe {
@@ -1977,8 +2044,10 @@ mod win_mf_enc {
                 let _ = buf.Unlock();
             }
             conv_res?;
+            // Advance sample timestamps by negotiated `self.fps` (consistent with
+            // `compute_mf_rate_control_bitrate_bps` so cellular FPS throttling never double-scales).
             let (sample_time, frame_dur_100ns) =
-                advance_sample_timestamp_100ns(&mut self.next_sample_time_100ns, self.effective_fps);
+                advance_sample_timestamp_100ns(&mut self.next_sample_time_100ns, self.fps);
             unsafe {
                 buf.SetCurrentLength(nv12_len as u32)
                     .map_err(|e| format!("Enc input SetCurrentLength failed: {e}"))?;
@@ -2049,7 +2118,7 @@ mod win_mf_enc {
                         return Err("Async encoder MFT timed out waiting for NeedInput".into());
                     }
                     if !progressed {
-                        std::thread::sleep(std::time::Duration::from_millis(1));
+                        self.poll_timer.sleep(std::time::Duration::from_micros(500));
                     }
                 }
                 self.pending_need_input = self.pending_need_input.saturating_sub(1);
@@ -2104,7 +2173,7 @@ mod win_mf_enc {
                         break;
                     }
                     if !drained_any {
-                        std::thread::sleep(std::time::Duration::from_millis(1));
+                        self.poll_timer.sleep(std::time::Duration::from_micros(500));
                     }
                 }
                 return Ok(produced);
@@ -2245,6 +2314,14 @@ mod win_mf_enc {
                                 format!("Encoder stream-change GetOutputAvailableType failed: {e2}")
                             })?;
                         apply_bt709_studio_color_attrs(&new_out);
+                        if self.zero_copy_gpu {
+                            let _ = unsafe {
+                                new_out.SetUINT32(
+                                    &MF_MT_VIDEO_CHROMA_SITING,
+                                    MFVideoChromaSubsampling_MPEG2.0 as u32,
+                                )
+                            };
+                        }
                         unsafe { self.transform.SetOutputType(0, &new_out, 0) }.map_err(|e2| {
                             format!("Encoder stream-change SetOutputType failed: {e2}")
                         })?;
@@ -3161,5 +3238,82 @@ mod tests {
             assert_eq!(dur, 10_000_000i64 / i64::from(fps));
             prev_ts = ts;
         }
+    }
+
+    #[test]
+    fn tick_abr_with_quic_backs_off_on_loss_and_inflates_queue_rtt() {
+        let mut sess = HostVideoSession::new(
+            HostVideoCapabilities {
+                h264_hw: true,
+                h264_sw: true,
+                hevc_hw: false,
+                h264_hw_name: Some("Mock H264".into()),
+                h264_sw_name: Some("Mock SW".into()),
+                hevc_hw_name: None,
+            },
+            true,
+            false,
+            60,
+        );
+        let initial_kbps = sess.target_bitrate_kbps();
+        let mut now = Instant::now();
+        // Establish healthy baseline RTT via QUIC path observation (12 ms, 0 loss).
+        now += ABR_EVAL_INTERVAL;
+        sess.tick_abr_with_quic(
+            now,
+            10,
+            0,
+            Some(QuicPathAbrObservation {
+                rtt_ms: 12,
+                min_rtt_ms: 12,
+                lost_packets_delta: 0,
+                congestion_events_delta: 0,
+                bdp_ceiling_kbps: None,
+            }),
+        );
+        // Sudden QUIC packet loss & congestion events must trigger immediate bitrate drop even
+        // when writer flush latency is 0 ms (UDP datagrams / fast kernel socket).
+        now += ABR_DROP_BACKOFF_MIN_INTERVAL;
+        sess.tick_abr_with_quic(
+            now,
+            0,
+            0,
+            Some(QuicPathAbrObservation {
+                rtt_ms: 18,
+                min_rtt_ms: 12,
+                lost_packets_delta: 6,
+                congestion_events_delta: 1,
+                bdp_ceiling_kbps: None,
+            }),
+        );
+        assert!(
+            sess.target_bitrate_kbps() < initial_kbps,
+            "QUIC packet loss must cut target bitrate (before={initial_kbps}, after={})",
+            sess.target_bitrate_kbps()
+        );
+        let after_loss = sess.target_bitrate_kbps();
+
+        // Sustained QUIC queuing delay jump (min_rtt 12 ms -> current 85 ms, delta +73 ms ->
+        // 2x weighted 146 ms) must step down bitrate over two ABR_EVAL_INTERVAL evaluations.
+        for _ in 0..2 {
+            now += ABR_EVAL_INTERVAL;
+            sess.tick_abr_with_quic(
+                now,
+                0,
+                0,
+                Some(QuicPathAbrObservation {
+                    rtt_ms: 85,
+                    min_rtt_ms: 12,
+                    lost_packets_delta: 0,
+                    congestion_events_delta: 0,
+                    bdp_ceiling_kbps: None,
+                }),
+            );
+        }
+        assert!(
+            sess.target_bitrate_kbps() < after_loss,
+            "QUIC queuing RTT inflation must step down bitrate (before={after_loss}, after={})",
+            sess.target_bitrate_kbps()
+        );
     }
 }

@@ -67,8 +67,6 @@ struct ActiveTransferItem: Identifiable, Equatable {
 final class SessionViewModel: ObservableObject {
     @Published private(set) var state: SessionStateModel = .connecting
     @Published private(set) var capabilities: SessionCapabilitiesModel = SessionCapabilitiesModel()
-    @Published private(set) var telemetry: SessionTelemetryModel = SessionTelemetryModel()
-    @Published private(set) var codecStatus: VideoCodecStatusModel = VideoCodecStatusModel()
     @Published private(set) var audioStatus: AudioStatusModel = AudioStatusModel(supported: false, allowed: false, active: false)
     @Published private(set) var activeMonitorIndex: UInt32 = 0
     @Published private(set) var desktopWidth: UInt32 = 1920
@@ -76,6 +74,10 @@ final class SessionViewModel: ObservableObject {
     @Published private(set) var lastErrorMessage: String?
     @Published private(set) var isTlsPinMismatch: Bool = false
     @Published var statusBanner: String?
+
+    /// Dedicated observable store for 1–2 Hz telemetry and codec-status updates so HUD refreshes
+    /// never invalidate `RemoteSessionView` or its gesture overlays.
+    let telemetryStore = SessionTelemetryStore()
 
     // User controls & Ergonomic Input
     @Published var touchMode: TouchInputMode
@@ -101,8 +103,12 @@ final class SessionViewModel: ObservableObject {
     @Published private(set) var gamepadStatus: GamepadStatusModel?
 
     // M27: Power-User Parity (Display, Clipboard, Files, Shell, Knock, Curtain, Annotations, Chat, Power)
-    @Published var activeSheet: SessionActiveSheet?
-    @Published var isShellDrawerPresented: Bool = false
+    @Published var activeSheet: SessionActiveSheet? {
+        didSet { syncHotInputGate() }
+    }
+    @Published var isShellDrawerPresented: Bool = false {
+        didSet { syncHotInputGate() }
+    }
     @Published var autoSyncClipboard: Bool
     @Published private(set) var knockRemainingSeconds: Int?
     @Published private(set) var displayModeResponse: DisplayModeResponseModel?
@@ -153,6 +159,8 @@ final class SessionViewModel: ObservableObject {
 
     private var knockTimerTask: Task<Void, Never>?
     private var displayRevertTask: Task<Void, Never>?
+    private var mobileDataAbrDebounceTask: Task<Void, Never>?
+    private let hotInputState = HotInputDispatchState()
     private var pendingShareBatchTransfers: [String: Set<UInt64>] = [:]
     private var tempCleanupUrlsByTransfer: [UInt64: URL] = [:]
     private var browserRefreshPathByTransfer: [UInt64: String] = [:]
@@ -239,8 +247,14 @@ final class SessionViewModel: ObservableObject {
         let rendererRef = self.renderer
         let decoder = VideoToolboxDecoder(
             coreBridge: coreBridge,
-            onFrameDecoded: { pixelBuffer, _, seq, width, height in
-                rendererRef?.submitVideoPixelBuffer(pixelBuffer, seq: seq, width: width, height: height)
+            onFrameDecoded: { pixelBuffer, _, seq, width, height, gen in
+                rendererRef?.submitVideoPixelBuffer(
+                    pixelBuffer,
+                    seq: seq,
+                    width: width,
+                    height: height,
+                    expectedGeneration: gen == 0 ? nil : gen
+                )
             },
             onDecodeStatus: { [weak self] monitorIndex, isOk, isBackgroundReset in
                 guard let self else { return }
@@ -271,6 +285,8 @@ final class SessionViewModel: ObservableObject {
         do {
             let driver = try coreBridge.connectSession(spec: spec, observer: proxy)
             self.sessionDriver = driver
+            self.hotInputState.setDriver(driver)
+            self.syncHotInputGate()
             startNetworkPathWatcher(driver: driver)
             syncRendererViewport()
         } catch {
@@ -302,6 +318,7 @@ final class SessionViewModel: ObservableObject {
         physicalGamepadBridge.stop()
         pathWatcher?.stop()
         pathWatcher = nil
+        hotInputState.setDriver(nil)
         sessionDriver?.disconnect()
         sessionDriver = nil
         observerProxy = nil
@@ -309,7 +326,7 @@ final class SessionViewModel: ObservableObject {
         videoDecoder = nil
         audioPlayer?.stop()
         audioPlayer = nil
-        renderer?.resetFrameOrdering()
+        renderer?.advanceGeneration(clearDisplay: true)
         renderer?.flushTextureCache()
     }
 
@@ -326,10 +343,12 @@ final class SessionViewModel: ObservableObject {
         if !active {
             releaseAllInputsForCleanup()
             setPointerLocked(false)
-            renderer?.flushTextureCache()
+            videoDecoder?.setBackgrounded(true)
+            renderer?.setBackgrounded(true)
         } else {
-            renderer?.resetFrameOrdering()
-            videoDecoder?.resetForForegroundOrReconnect()
+            renderer?.setBackgrounded(false)
+            videoDecoder?.setBackgrounded(false)
+            audioPlayer?.resumeIfNeeded()
             sessionDriver?.requestKeyframe()
             if autoSyncClipboard && !vaultLocked && capabilities.clipboardAllowed && state.isConnected {
                 syncLocalClipboardNow(onlyIfChanged: true)
@@ -386,7 +405,11 @@ final class SessionViewModel: ObservableObject {
     }
 
     func selectMonitor(_ index: UInt32) {
-        activeMonitorIndex = index
+        if activeMonitorIndex != index {
+            activeMonitorIndex = index
+            renderer?.advanceGeneration()
+            videoDecoder?.resetForForegroundOrReconnect()
+        }
         sessionDriver?.selectMonitor(index)
     }
 
@@ -448,14 +471,14 @@ final class SessionViewModel: ObservableObject {
             targetZoom: targetZoom,
             focusX: Float(centroid.x),
             focusY: Float(centroid.y),
-            using: coreBridge
+            using: nil
         )
-        syncRendererViewport()
+        syncRendererViewport(useCoreBridge: false)
     }
 
     func handleViewportPan(delta: CGPoint) {
-        viewportReducer.applyPanDelta(dx: Float(delta.x), dy: Float(delta.y), using: coreBridge)
-        syncRendererViewport()
+        viewportReducer.applyPanDelta(dx: Float(delta.x), dy: Float(delta.y), using: nil)
+        syncRendererViewport(useCoreBridge: false)
     }
 
     func updateKeyboardOcclusion(keyboardHeight: CGFloat, toolbarHeight: CGFloat) {
@@ -572,6 +595,8 @@ final class SessionViewModel: ObservableObject {
             hardwareMouseBridge.releaseHeldButtons()
         }
         isPointerLocked = locked
+        syncHotInputGate()
+        syncRendererCursor()
     }
 
     func requestSheetTransition(to next: SessionActiveSheet) {
@@ -628,6 +653,7 @@ final class SessionViewModel: ObservableObject {
     func setKeymapEditMode(_ editing: Bool) {
         dispatchKeymapActions(keymapEngine.releaseAll())
         isKeymapEditMode = editing
+        syncHotInputGate()
         if editing {
             isKeymapOverlayEnabled = true
             if activeSheet == .controls {
@@ -698,10 +724,18 @@ final class SessionViewModel: ObservableObject {
         dispatchKeymapActions(keymapEngine.endRadialMenu(controlId: controlId, slices: slices))
     }
 
+    func cancelKeymapRadialMenu(controlId: String) {
+        keymapEngine.cancelRadialMenu(controlId: controlId)
+    }
+
     func handleKeymapTouchLook(dx: Float, dy: Float, sensitivity: Float, invertY: Bool) {
         dispatchKeymapActions(
             keymapEngine.handleTouchLookDrag(deltaPointsX: dx, deltaPointsY: dy, sensitivity: sensitivity, invertY: invertY)
         )
+    }
+
+    func resetKeymapTouchLookResiduals() {
+        keymapEngine.resetTouchLookResiduals()
     }
 
     private func dispatchKeymapActions(_ actions: [KeymapRuntimeAction]) {
@@ -1194,6 +1228,7 @@ final class SessionViewModel: ObservableObject {
         directTouchEngine.inputAllowed = !caps.isViewOnly
         keymapEngine.inputAllowed = !caps.isViewOnly
         physicalGamepadBridge.hostSupportsNativeGamepad = caps.gamepadAllowed && caps.gamepadDriverAvailable
+        syncHotInputGate()
 
         syncRendererViewport()
         syncRendererCursor()
@@ -1201,12 +1236,17 @@ final class SessionViewModel: ObservableObject {
     }
 
     fileprivate func applyMonitorsChanged(monitors: [MonitorInfoModel], activeMonitor: UInt32, width: UInt32, height: UInt32) {
+        let monitorChanged = (activeMonitorIndex != activeMonitor)
         if !monitors.isEmpty {
             capabilities.monitors = monitors
         }
         activeMonitorIndex = activeMonitor
         desktopWidth = max(1, width)
         desktopHeight = max(1, height)
+        if monitorChanged {
+            renderer?.advanceGeneration()
+            videoDecoder?.resetForForegroundOrReconnect()
+        }
         viewportReducer.updateDesktopSize(width: desktopWidth, height: desktopHeight, using: coreBridge)
         trackpadEngine.updateDesktopSize(width: Int32(desktopWidth), height: Int32(desktopHeight))
         syncRendererViewport()
@@ -1215,11 +1255,11 @@ final class SessionViewModel: ObservableObject {
     }
 
     fileprivate func applyTelemetry(_ next: SessionTelemetryModel) {
-        telemetry = next
+        telemetryStore.telemetry = next
     }
 
     fileprivate func applyVideoCodecStatus(_ status: VideoCodecStatusModel) {
-        codecStatus = status
+        telemetryStore.codecStatus = status
     }
 
     fileprivate func applyAudioStatus(_ status: AudioStatusModel) {
@@ -1379,48 +1419,70 @@ final class SessionViewModel: ObservableObject {
 
     // MARK: - Internal Helpers
 
+    private func syncHotInputGate() {
+        hotInputState.updateGate(
+            pointerLocked: isPointerLocked,
+            blockedByModalOrShell: isAnyModalSheetOpen || isShellDrawerPresented,
+            isViewOnly: capabilities.isViewOnly,
+            gamepadAllowed: capabilities.gamepadAllowed
+        )
+    }
+
     private func startPeripheralBridges() {
+        let hotState = self.hotInputState
         hardwareMouseBridge.onMouseConnectionChanged = { [weak self] connected in
-            self?.hardwareMouseConnected = connected
-        }
-        hardwareMouseBridge.onRelativeDelta = { [weak self] dx, dy, mask, wheelY, wheelX in
-            guard let self,
-                  self.isPointerLocked,
-                  !self.isAnyModalSheetOpen,
-                  !self.isShellDrawerPresented,
-                  !self.capabilities.isViewOnly else {
-                return
+            Task { @MainActor [weak self] in
+                self?.hardwareMouseConnected = connected
             }
-            _ = self.sessionDriver?.sendRelativeMouse(dx: dx, dy: dy, buttonMask: mask, deltaY: wheelY, deltaX: wheelX)
+        }
+        hardwareMouseBridge.onRelativeDelta = { dx, dy, mask, wheelY, wheelX in
+            hotState.sendRelativeMouseIfAllowed(dx: dx, dy: dy, mask: mask, wheelY: wheelY, wheelX: wheelX)
         }
         hardwareMouseBridge.start()
 
         physicalGamepadBridge.onControllersChanged = { [weak self] names in
-            self?.connectedControllers = names
+            Task { @MainActor [weak self] in
+                self?.connectedControllers = names
+            }
         }
-        physicalGamepadBridge.onGamepadReport = { [weak self] report in
-            guard let self, !self.capabilities.isViewOnly, self.capabilities.gamepadAllowed else { return }
-            try? self.sessionDriver?.sendGamepadEvent(report)
+        physicalGamepadBridge.onGamepadReport = { report in
+            hotState.sendGamepadIfAllowed(report)
         }
         physicalGamepadBridge.onFallbackActions = { [weak self] actions in
-            self?.dispatchKeymapActions(actions)
+            Task { @MainActor [weak self] in
+                self?.dispatchKeymapActions(actions)
+            }
         }
         physicalGamepadBridge.start()
     }
 
     private func startNetworkPathWatcher(driver: DesktopSessionDriverProtocol) {
-        let watcher = NetworkPathWatcher { [weak self] snapshot, isInitial in
-            if !isInitial {
+        let watcher = NetworkPathWatcher { [weak self] snapshot, isInitial, shouldRebindTransport in
+            if !isInitial && shouldRebindTransport {
                 driver.setNetworkChanged()
             }
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.latestNetworkPath = snapshot
-                self.reconcileCellularAbrIfNeeded()
+                self.scheduleCellularAbrReconcile(immediate: isInitial)
             }
         }
         watcher.start()
         self.pathWatcher = watcher
+    }
+
+    private func scheduleCellularAbrReconcile(immediate: Bool) {
+        mobileDataAbrDebounceTask?.cancel()
+        if immediate {
+            mobileDataAbrDebounceTask = nil
+            reconcileCellularAbrIfNeeded()
+            return
+        }
+        mobileDataAbrDebounceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard !Task.isCancelled else { return }
+            self?.reconcileCellularAbrIfNeeded()
+        }
     }
 
     private func reconcileCellularAbrIfNeeded() {
@@ -1431,14 +1493,14 @@ final class SessionViewModel: ObservableObject {
               let snapshot = latestNetworkPath else {
             return
         }
-        let wantsCellularAbr = snapshot.isCellular && !snapshot.isWiFi
-        guard appliedLowBandwidthAbr != wantsCellularAbr || lowBandwidthAbr != wantsCellularAbr else {
+        let wantsMobileDataAbr = snapshot.wantsMobileDataAbr
+        guard appliedLowBandwidthAbr != wantsMobileDataAbr || lowBandwidthAbr != wantsMobileDataAbr else {
             return
         }
         let previous = lowBandwidthAbr
-        lowBandwidthAbr = wantsCellularAbr
+        lowBandwidthAbr = wantsMobileDataAbr
         if applyVideoCodecConfig() {
-            appliedLowBandwidthAbr = wantsCellularAbr
+            appliedLowBandwidthAbr = wantsMobileDataAbr
         } else {
             lowBandwidthAbr = previous
             appliedLowBandwidthAbr = nil
@@ -1488,6 +1550,8 @@ final class SessionViewModel: ObservableObject {
     private func cancelTimers() {
         stopKnockCountdown()
         stopDisplayRevertCountdown()
+        mobileDataAbrDebounceTask?.cancel()
+        mobileDataAbrDebounceTask = nil
     }
 
     private func dispatchTrackpadActions(_ actions: [TrackpadOutputAction]) {
@@ -1535,20 +1599,63 @@ final class SessionViewModel: ObservableObject {
         endLaser()
     }
 
-    private func syncRendererViewport() {
-        let layout = viewportReducer.layout(using: coreBridge)
+    private func syncRendererViewport(useCoreBridge: Bool = true) {
+        let layout = viewportReducer.layout(using: useCoreBridge ? coreBridge : nil)
         cachedViewportLayout = layout
-        let nearest = viewportReducer.prefersNearestFiltering(using: coreBridge)
+        let nearest = viewportReducer.prefersNearestFiltering(using: useCoreBridge ? coreBridge : nil)
         renderer?.updateViewport(layout: layout, preferNearest: nearest)
     }
 
     private func syncRendererCursor() {
-        let showCursor = (touchMode == .trackpad)
+        let showCursor = (touchMode == .trackpad) && !isPointerLocked
         renderer?.updateCursorPosition(
             desktopX: trackpadEngine.cursorDesktopX,
             desktopY: trackpadEngine.cursorDesktopY,
             visible: showCursor
         )
+    }
+}
+
+/// Lock-guarded hot input dispatch state allowing 120–250 Hz `GCMouse` and `GCController`
+/// callbacks to send wire events straight to Rust on their `.userInteractive` serial queues
+/// without bouncing through `@MainActor`.
+private final class HotInputDispatchState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var driver: DesktopSessionDriverProtocol?
+    private var pointerLocked: Bool = false
+    private var blockedByModalOrShell: Bool = false
+    private var isViewOnly: Bool = false
+    private var gamepadAllowed: Bool = false
+
+    func setDriver(_ next: DesktopSessionDriverProtocol?) {
+        lock.lock()
+        driver = next
+        lock.unlock()
+    }
+
+    func updateGate(pointerLocked: Bool, blockedByModalOrShell: Bool, isViewOnly: Bool, gamepadAllowed: Bool) {
+        lock.lock()
+        self.pointerLocked = pointerLocked
+        self.blockedByModalOrShell = blockedByModalOrShell
+        self.isViewOnly = isViewOnly
+        self.gamepadAllowed = gamepadAllowed
+        lock.unlock()
+    }
+
+    func sendRelativeMouseIfAllowed(dx: Int32, dy: Int32, mask: UInt8, wheelY: Int16, wheelX: Int16) {
+        lock.lock()
+        let allowed = pointerLocked && !blockedByModalOrShell && !isViewOnly
+        let activeDriver = allowed ? driver : nil
+        lock.unlock()
+        _ = activeDriver?.sendRelativeMouse(dx: dx, dy: dy, buttonMask: mask, deltaY: wheelY, deltaX: wheelX)
+    }
+
+    func sendGamepadIfAllowed(_ report: GamepadReportModel) {
+        lock.lock()
+        let allowed = !isViewOnly && gamepadAllowed
+        let activeDriver = allowed ? driver : nil
+        lock.unlock()
+        try? activeDriver?.sendGamepadEvent(report)
     }
 }
 
@@ -1598,12 +1705,11 @@ private final class SessionObserverProxy: DesktopSessionObserverProtocol, @unche
     }
 
     func onStateChanged(_ state: SessionStateModel) {
-        // Reset monotonic frame ordering synchronously off MainActor whenever a connection starts
-        // or reconnects, so a fresh host `frame_seq` starting at 1 is never dropped behind an old
-        // session's higher counter.
+        // Reset monotonic render generation synchronously off MainActor whenever a connection
+        // starts or reconnects, so stale frames never overwrite the new stream.
         switch state {
         case .connecting, .reconnecting, .disconnected:
-            renderer?.resetFrameOrdering()
+            renderer?.advanceGeneration()
             decoder.resetForForegroundOrReconnect()
         case .approvalPending, .connected:
             break
@@ -1612,12 +1718,15 @@ private final class SessionObserverProxy: DesktopSessionObserverProtocol, @unche
     }
 
     func onReady(_ caps: SessionCapabilitiesModel) {
-        renderer?.resetFrameOrdering()
+        // Do not reset renderer/decoder here: `onStateChanged(.connecting/.reconnecting)` already
+        // reset synchronously before any new stream can emit frames, whereas `vxd-mob-media` may
+        // deliver initial IDR #1 concurrently with `onReady`.
         Task { @MainActor [weak self] in self?.viewModel?.applyReady(caps) }
     }
 
     func onVideoFrame(_ frame: VideoFrameModel) {
-        decoder.decode(frame)
+        let gen = renderer?.currentGeneration ?? 0
+        decoder.decode(frame, renderGeneration: gen)
     }
 
     func onTileOverlay(_ overlay: TileOverlayModel) {

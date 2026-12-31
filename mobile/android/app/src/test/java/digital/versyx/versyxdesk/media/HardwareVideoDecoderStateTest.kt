@@ -96,4 +96,28 @@ class HardwareVideoDecoderStateTest {
         assertTrue(HardwareVideoDecoder.isHardwareDecoderName("OMX.MTK.VIDEO.DECODER.AVC"))
         assertFalse(HardwareVideoDecoder.isHardwareDecoderName("c2.vendor.avc", isHardwareAcceleratedFlag = false))
     }
+
+    @Test
+    fun exactCsdByteChangeTriggersReconfigureWithoutHashCollisionRisk() {
+        val bridge = FakeMobileCoreBridge()
+        val sm = VideoDecodeStateMachine()
+        sm.onSurfaceChanged(true)
+
+        val idr1 = EncodedVideoFrame(
+            0, ActiveVideoCodec.H264, 1920, 1080, 1, true, 4000,
+            byteArrayOf(0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1E, 0, 0, 0, 1, 0x65),
+        )
+        val parsed1 = bridge.parseAnnexBAccessUnit(ActiveVideoCodec.H264, idr1.annexB)
+        assertTrue(sm.processFrame(idr1, parsed1, true) is VideoDecodeStateMachine.Action.ConfigureAndDecode)
+
+        // Identical CSD on next IDR -> Decode directly without reconfiguring codec.
+        assertTrue(sm.processFrame(idr1.copy(seq = 2), parsed1, true) is VideoDecodeStateMachine.Action.Decode)
+
+        // Modified CSD bytes with same resolution -> triggers ConfigureAndDecode cleanly.
+        val modifiedParsed = parsed1.copy(csd0 = byteArrayOf(0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28))
+        assertTrue(
+            sm.processFrame(idr1.copy(seq = 3), modifiedParsed, true)
+                is VideoDecodeStateMachine.Action.ConfigureAndDecode,
+        )
+    }
 }

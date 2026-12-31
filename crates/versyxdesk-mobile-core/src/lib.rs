@@ -54,6 +54,7 @@ pub(crate) fn mobile_runtime() -> &'static tokio::runtime::Runtime {
     RT.get_or_init(|| {
         versyxdesk_core::ensure_rustls_crypto_provider();
         tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
             .enable_all()
             .thread_name("vxd-mobile-rt")
             .build()

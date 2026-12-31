@@ -105,8 +105,8 @@ pub fn compute_viewport_layout(
 ) -> MobileViewportLayout {
     let vw = sanitize_positive(viewport_w, 1.0);
     let vh = sanitize_positive(viewport_h, 1.0);
-    let dw_u = desktop_w.max(1);
-    let dh_u = desktop_h.max(1);
+    let dw_u = desktop_w.clamp(1, i32::MAX as u32);
+    let dh_u = desktop_h.clamp(1, i32::MAX as u32);
     let dw = dw_u as f32;
     let dh = dh_u as f32;
     let clamped_bottom_inset = sanitize_nonneg(bottom_inset_h).min((vh - 1.0).max(0.0));
@@ -162,8 +162,8 @@ pub fn viewport_point_to_desktop(
     view_y: f32,
     layout: MobileViewportLayout,
 ) -> MobileDesktopPoint {
-    let dw = layout.desktop_w.max(1);
-    let dh = layout.desktop_h.max(1);
+    let dw = layout.desktop_w.clamp(1, i32::MAX as u32);
+    let dh = layout.desktop_h.clamp(1, i32::MAX as u32);
     let scale = sanitize_positive(layout.effective_scale, 1.0);
     let vx = sanitize_finite(view_x);
     let vy = sanitize_finite(view_y);
@@ -316,7 +316,7 @@ pub fn compute_keyboard_safe_pan(
         occlusion,
     );
 
-    let max_dy = (current.desktop_h.max(1) - 1) as i32;
+    let max_dy = (current.desktop_h.clamp(1, i32::MAX as u32) - 1) as i32;
     let clamped_cy = cursor_desktop_y.clamp(0, max_dy) as f32;
     let cursor_view_y = current.offset_y + clamped_cy * current.effective_scale;
     let safe_bottom = (vh - occlusion - KEYBOARD_SAFE_CLEARANCE_MARGIN).max(0.0);
@@ -343,5 +343,34 @@ pub fn compute_keyboard_safe_pan(
         zoom: adjusted.zoom,
         pan_x: adjusted.pan_x,
         pan_y: adjusted.pan_y,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamps_u32_max_desktop_dimensions_without_panicking() {
+        let layout = compute_viewport_layout(
+            390.0,
+            844.0,
+            u32::MAX,
+            u32::MAX,
+            MobileViewportScaleMode::Fit,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+        );
+        assert_eq!(layout.desktop_w, i32::MAX as u32);
+        assert_eq!(layout.desktop_h, i32::MAX as u32);
+
+        let pt = viewport_point_to_desktop(195.0, 422.0, layout);
+        assert!(pt.x >= 0 && pt.x < i32::MAX);
+        assert!(pt.y >= 0 && pt.y < i32::MAX);
+
+        let pan = compute_keyboard_safe_pan(390.0, 844.0, 260.0, 44.0, 100, 100, layout);
+        assert!(pan.zoom.is_finite() && pan.pan_x.is_finite() && pan.pan_y.is_finite());
     }
 }

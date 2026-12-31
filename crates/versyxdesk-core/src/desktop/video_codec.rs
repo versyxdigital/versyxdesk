@@ -16,6 +16,87 @@ use crate::desktop::native_proto::{
     ActiveVideoCodec, MAX_NATIVE_FB_HEIGHT, MAX_NATIVE_FB_WIDTH, VideoCodecMode,
 };
 use std::sync::OnceLock;
+use std::time::Duration;
+
+/// Cross-platform high-resolution timer for sub-millisecond capture pacing and async MFT polling.
+///
+/// On Windows 10/11, `std::thread::sleep(1 ms)` snaps to the default ~15.6 ms system clock tick
+/// unless a process requests a global `timeBeginPeriod(1)` (which burns battery across the whole
+/// OS). `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` gives ~0.5 ms precision strictly while sleeping
+/// with zero global power-management side effects when idle.
+pub struct HighResTimer {
+    #[cfg(target_os = "windows")]
+    handle: Option<windows::Win32::Foundation::HANDLE>,
+}
+
+#[cfg(target_os = "windows")]
+// SAFETY: Win32 waitable timer handles may be moved across threads; `&self` is only used by the
+// owning thread (`HighResTimer` is intentionally `!Sync` via raw pointer inside `HANDLE`).
+unsafe impl Send for HighResTimer {}
+
+impl Default for HighResTimer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HighResTimer {
+    pub fn new() -> Self {
+        #[cfg(target_os = "windows")]
+        {
+            use windows::Win32::System::Threading::{
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, TIMER_ALL_ACCESS,
+            };
+            use windows::core::PCWSTR;
+            let handle = unsafe {
+                CreateWaitableTimerExW(
+                    None,
+                    PCWSTR::null(),
+                    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                    TIMER_ALL_ACCESS.0,
+                )
+            }
+            .ok()
+            .filter(|h| !h.is_invalid());
+            Self { handle }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Self {}
+        }
+    }
+
+    pub fn sleep(&self, dur: Duration) {
+        if dur.is_zero() {
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(handle) = self.handle {
+            use windows::Win32::System::Threading::{INFINITE, SetWaitableTimer, WaitForSingleObject};
+            // Negative relative interval in 100 ns units (minimum 100 ns).
+            let ticks_100ns = (dur.as_nanos() / 100).clamp(1, i64::MAX as u128) as i64;
+            let due_time = -ticks_100ns;
+            if unsafe { SetWaitableTimer(handle, &due_time, 0, None, None, false) }.is_ok() {
+                unsafe {
+                    let _ = WaitForSingleObject(handle, INFINITE);
+                }
+                return;
+            }
+        }
+        std::thread::sleep(dur);
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for HighResTimer {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(handle);
+            }
+        }
+    }
+}
 
 /// Rounds `dim` up to the nearest even integer >= 2 (clamped to `[2..=max_dim]`) for NV12 4:2:0.
 #[inline]
@@ -998,6 +1079,8 @@ mod win_mf {
         cached_out_samples: [Option<(IMFSample, IMFMediaBuffer, u32)>; 2],
         next_out_slot: usize,
         frame_index: i64,
+        poll_timer: super::HighResTimer,
+        faulted_or_timed_out: bool,
         // CRITICAL: MUST remain the LAST field so COM/MF interfaces (`transform`, `event_gen`,
         // `cached_out_samples`) call `IUnknown::Release()` BEFORE `MFShutdown()` / `CoUninitialize()`!
         _mf: MfRuntimeGuard,
@@ -1104,6 +1187,8 @@ mod win_mf {
                                 cached_out_samples: [None, None],
                                 next_out_slot: 0,
                                 frame_index: 0,
+                                poll_timer: super::HighResTimer::new(),
+                                faulted_or_timed_out: false,
                                 _mf: mf,
                             });
                         }
@@ -1377,6 +1462,7 @@ mod win_mf {
                                 Ok(ev) => ev,
                                 Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => break,
                                 Err(e) => {
+                                    self.faulted_or_timed_out = true;
                                     return Err(format!("Async decoder GetEvent failed: {e}"));
                                 }
                             }
@@ -1387,7 +1473,9 @@ mod win_mf {
                             progressed = true;
                             break;
                         } else if ev_type == METransformHaveOutput.0 as u32 {
-                            if let Some(s) = self.pull_one_sample(display_w, display_h)? {
+                            if let Some(s) = self.pull_one_sample(display_w, display_h).inspect_err(|_| {
+                                self.faulted_or_timed_out = true;
+                            })? {
                                 latest_sample = Some(s);
                             }
                             progressed = true;
@@ -1397,10 +1485,11 @@ mod win_mf {
                         break;
                     }
                     if std::time::Instant::now() >= deadline {
+                        self.faulted_or_timed_out = true;
                         return Err("Async decoder MFT timed out waiting for input event".into());
                     }
                     if !progressed {
-                        std::thread::sleep(std::time::Duration::from_millis(1));
+                        self.poll_timer.sleep(std::time::Duration::from_micros(500));
                     }
                 }
                 self.pending_need_input = self.pending_need_input.saturating_sub(1);
@@ -1408,9 +1497,10 @@ mod win_mf {
 
             self.frame_index = self.frame_index.saturating_add(1);
             unsafe {
-                self.transform
-                    .ProcessInput(0, &sample, 0)
-                    .map_err(|e| format!("Decoder ProcessInput({:?}) failed: {e}", self.codec))?;
+                self.transform.ProcessInput(0, &sample, 0).map_err(|e| {
+                    self.faulted_or_timed_out = true;
+                    format!("Decoder ProcessInput({:?}) failed: {e}", self.codec)
+                })?;
             }
 
             if self.event_gen.is_some() {
@@ -1430,6 +1520,7 @@ mod win_mf {
                                 Ok(ev) => ev,
                                 Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => break,
                                 Err(e) => {
+                                    self.faulted_or_timed_out = true;
                                     return Err(format!(
                                         "Async decoder output GetEvent failed: {e}"
                                     ));
@@ -1441,7 +1532,10 @@ mod win_mf {
                         if ev_type == METransformNeedInput.0 as u32 {
                             self.pending_need_input = self.pending_need_input.saturating_add(1);
                         } else if ev_type == METransformHaveOutput.0 as u32
-                            && let Some(s) = self.pull_one_sample(display_w, display_h)?
+                            && let Some(s) =
+                                self.pull_one_sample(display_w, display_h).inspect_err(|_| {
+                                    self.faulted_or_timed_out = true;
+                                })?
                         {
                             latest_sample = Some(s);
                             decoded_after_input = true;
@@ -1451,7 +1545,7 @@ mod win_mf {
                         break;
                     }
                     if !drained_any {
-                        std::thread::sleep(std::time::Duration::from_millis(1));
+                        self.poll_timer.sleep(std::time::Duration::from_micros(500));
                     }
                 }
             } else {
@@ -1727,7 +1821,11 @@ mod win_mf {
     impl Drop for WinMfVideoDecoder {
         fn drop(&mut self) {
             unsafe {
-                let _ = self.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+                // Skip END_OF_STREAM drain on a timed-out/faulted async MFT so teardown never
+                // stalls waiting for a wedged GPU/driver pipeline to drain.
+                if !self.faulted_or_timed_out {
+                    let _ = self.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+                }
                 let _ = self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
             }
         }

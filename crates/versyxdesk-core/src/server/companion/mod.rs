@@ -563,6 +563,9 @@ struct CompanionManagerInner {
 /// `versyxdesk-app` and `versyxdesk-server`.
 pub struct CompanionBridgeManager {
     inner: Mutex<CompanionManagerInner>,
+    /// Serializes async start/stop/restart/rotate transitions so concurrent UI toggles or API
+    /// calls can never race on socket rebinding or orphan a newly bound listener.
+    lifecycle_lock: tokio::sync::Mutex<()>,
     status_revision: Arc<AtomicU64>,
 }
 
@@ -582,6 +585,7 @@ impl CompanionBridgeManager {
                 last_error: None,
                 active_bind: None,
             }),
+            lifecycle_lock: tokio::sync::Mutex::new(()),
             status_revision: Arc::new(AtomicU64::new(1)),
         }
     }
@@ -618,6 +622,18 @@ impl CompanionBridgeManager {
     /// Starts, restarts, or stops the Companion Bridge with explicit `(enabled, bind, port)`
     /// settings (used by both `sync_with_config` and `versyxdesk-server` CLI overrides).
     pub async fn apply_explicit_config(
+        &self,
+        enabled: bool,
+        bind: String,
+        port: u16,
+        force_restart: bool,
+    ) -> CompanionBridgeRuntimeStatus {
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        self.apply_explicit_config_locked(enabled, bind, port, force_restart)
+            .await
+    }
+
+    async fn apply_explicit_config_locked(
         &self,
         enabled: bool,
         bind: String,
@@ -711,6 +727,7 @@ impl CompanionBridgeManager {
     /// Rotates the Companion Bridge TLS 1.3 certificate, disconnecting all live mobile clients
     /// and restarting the listener if currently enabled.
     pub async fn rotate_certificate(&self) -> Result<CompanionBridgeRuntimeStatus, String> {
+        let _lifecycle = self.lifecycle_lock.lock().await;
         let cert = rotate_companion_cert(&CONFIG_STORE.get_data_dir())?;
         {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -719,7 +736,7 @@ impl CompanionBridgeManager {
         }
         let cfg = CONFIG_STORE.get_companion_bridge_config();
         Ok(self
-            .apply_explicit_config(cfg.enabled, cfg.bind, cfg.port, true)
+            .apply_explicit_config_locked(cfg.enabled, cfg.bind, cfg.port, true)
             .await)
     }
 

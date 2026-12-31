@@ -45,8 +45,8 @@ class VideoDecodeStateMachine {
     var surfaceGeneration: Int = 0
         private set
     private var configuredSurfaceGen: Int = -1
-    private var lastCsd0Hash: Int = 0
-    private var lastCsd1Hash: Int = 0
+    private var lastCsd0: ByteArray = ByteArray(0)
+    private var lastCsd1: ByteArray = ByteArray(0)
 
     sealed class Action {
         data object DropUntilIdr : Action()
@@ -92,10 +92,8 @@ class VideoDecodeStateMachine {
         if (!hasValidSurface || frame.codec == ActiveVideoCodec.TILES) {
             return Action.DropUntilIdr
         }
-        val csd0Hash = parsed.csd0.contentHashCode()
-        val csd1Hash = parsed.csd1.contentHashCode()
         val csdChanged = parsed.hasParameterSets &&
-            (csd0Hash != lastCsd0Hash || csd1Hash != lastCsd1Hash)
+            (!parsed.csd0.contentEquals(lastCsd0) || !parsed.csd1.contentEquals(lastCsd1))
         val needsConfigure = configuredCodec != frame.codec ||
             configuredWidth != frame.width ||
             configuredHeight != frame.height ||
@@ -111,8 +109,8 @@ class VideoDecodeStateMachine {
             configuredWidth = frame.width
             configuredHeight = frame.height
             configuredSurfaceGen = surfaceGeneration
-            lastCsd0Hash = csd0Hash
-            lastCsd1Hash = csd1Hash
+            lastCsd0 = parsed.csd0.copyOf()
+            lastCsd1 = parsed.csd1.copyOf()
             awaitingIdr = false
             return Action.ConfigureAndDecode(
                 codec = frame.codec,
@@ -226,10 +224,9 @@ class HardwareVideoDecoder(
         if (closed.get() || frame.codec == ActiveVideoCodec.TILES) return
         val enqueued = synchronized(queueLock) {
             if (frame.isKeyframe) {
-                // Fresh IDR supersedes any backlog and clears drop-recovery debt.
-                if (pendingQueue.remainingCapacity() == 0) {
-                    pendingQueue.clear()
-                }
+                // Fresh IDR immediately supersedes any stale queued frames and clears drop debt.
+                pendingQueue.clear()
+                dropRecoveryPending.set(false)
                 pendingQueue.offer(frame)
             } else {
                 if (pendingQueue.remainingCapacity() == 0) {
@@ -339,6 +336,7 @@ class HardwareVideoDecoder(
                     MediaFormat.KEY_MAX_INPUT_SIZE,
                     maxOf(action.width * action.height, 2 * 1024 * 1024),
                 )
+                runCatching { setInteger(MediaFormat.KEY_PRIORITY, 0) }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     val supportsLowLatency = runCatching {
                         codec.codecInfo
@@ -370,8 +368,8 @@ class HardwareVideoDecoder(
     ) {
         val codec = mediaCodec ?: return
         try {
-            // Drain ready outputs first to free pipeline slots before dequeuing input.
-            drainOutputsLocked(codec)
+            // Non-blocking pre-input output drain frees pipeline slots with zero artificial stall.
+            drainOutputsLocked(codec, waitForFirstOutput = false)
 
             val inIdx = codec.dequeueInputBuffer(INPUT_DEQUEUE_TIMEOUT_US)
             if (inIdx < 0) {
@@ -398,20 +396,21 @@ class HardwareVideoDecoder(
             val flags = if (isKeyframe) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
             codec.queueInputBuffer(inIdx, 0, annexB.size, ptsUsCounter, flags)
 
-            drainOutputsLocked(codec)
+            drainOutputsLocked(codec, waitForFirstOutput = true)
         } catch (_: Exception) {
             handleCodecErrorLocked(monitorIndex)
         }
     }
 
-    private fun drainOutputsLocked(codec: MediaCodec) {
+    private fun drainOutputsLocked(codec: MediaCodec, waitForFirstOutput: Boolean) {
         val info = MediaCodec.BufferInfo()
         var renderedAny = false
         var renderedPendingIdr = false
         var iterations = 0
         while (iterations < 8) {
             iterations += 1
-            val outIdx = codec.dequeueOutputBuffer(info, OUTPUT_DEQUEUE_TIMEOUT_US)
+            val timeoutUs = if (waitForFirstOutput && !renderedAny) OUTPUT_DEQUEUE_TIMEOUT_US else 0L
+            val outIdx = codec.dequeueOutputBuffer(info, timeoutUs)
             when {
                 outIdx >= 0 -> {
                     val outPts = info.presentationTimeUs
@@ -507,7 +506,9 @@ class HardwareVideoDecoder(
             return runCatching {
                 val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
                 var h264Name: String? = null
+                var h264LowLatency = false
                 var hevcName: String? = null
+                var hevcLowLatency = false
                 for (info in list.codecInfos) {
                     if (info.isEncoder) continue
                     val hw = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -517,11 +518,19 @@ class HardwareVideoDecoder(
                     }
                     if (!hw) continue
                     val types = info.supportedTypes
-                    if (h264Name == null && types.any { it.equals(MediaFormat.MIMETYPE_VIDEO_AVC, true) }) {
-                        h264Name = info.name
+                    if (types.any { it.equals(MediaFormat.MIMETYPE_VIDEO_AVC, true) }) {
+                        val lowLat = supportsLowLatencyFeature(info, MediaFormat.MIMETYPE_VIDEO_AVC)
+                        if (h264Name == null || (lowLat && !h264LowLatency)) {
+                            h264Name = info.name
+                            h264LowLatency = lowLat
+                        }
                     }
-                    if (hevcName == null && types.any { it.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, true) }) {
-                        hevcName = info.name
+                    if (types.any { it.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, true) }) {
+                        val lowLat = supportsLowLatencyFeature(info, MediaFormat.MIMETYPE_VIDEO_HEVC)
+                        if (hevcName == null || (lowLat && !hevcLowLatency)) {
+                            hevcName = info.name
+                            hevcLowLatency = lowLat
+                        }
                     }
                 }
                 DeviceVideoDecodeCapabilities(
@@ -533,6 +542,14 @@ class HardwareVideoDecoder(
             }.getOrDefault(
                 DeviceVideoDecodeCapabilities(hardwareH264 = false, hardwareHevc = false),
             )
+        }
+
+        private fun supportsLowLatencyFeature(info: MediaCodecInfo, mime: String): Boolean {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return false
+            return runCatching {
+                info.getCapabilitiesForType(mime)
+                    .isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency)
+            }.getOrDefault(false)
         }
     }
 }

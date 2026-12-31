@@ -28,7 +28,10 @@ mod video_encode;
 use crate::audit::{
     AUDIT_HISTORY_FILENAME, AuditLog, SessionAuditEntry, SessionAuditOutcome,
 };
-use crate::capture::{CaptureError, DesktopCapturer, EnumeratedMonitor, enumerate_monitors};
+use crate::capture::{
+    CaptureError, DesktopCapturer, EnumeratedMonitor, enumerate_monitors, polish_max_wire_bytes,
+    small_dirty_max_wire_bytes,
+};
 use crate::clipboard::{HostClipboardChange, HostClipboardSync};
 use crate::desktop_switch::{
     ActiveUserImpersonationGuard, InputDesktopTracker, is_input_desktop_secure,
@@ -94,7 +97,7 @@ use versyxdesk_core::desktop::quic_transport::{
     RecvStream as QuicRecvStream, SendStream as QuicSendStream, VarInt as QuicVarInt,
     bind_quic_server_endpoint, build_quic_server_config_with_mtu_cap,
     host_outbound_lane_for_message, is_allowed_on_client_to_host_lane, is_tailscale_ip,
-    read_lane_header, try_send_audio_datagram, write_lane_header,
+    read_lane_header, read_quic_connection_telemetry, try_send_audio_datagram, write_lane_header,
 };
 use versyxdesk_core::desktop::ui_tree::{UiTreeRequestPayload, UiTreeResponsePayload};
 use versyxdesk_core::store::config::restrict_path_to_owner;
@@ -6794,10 +6797,15 @@ impl HostInboundSource {
                 lane_err_closed,
                 ..
             } => loop {
-                // Always drain already-buffered Control messages (such as graceful client close /
-                // final requests) before surfacing any auxiliary lane error.
+                // Always drain already-buffered Control or Input messages before surfacing
+                // auxiliary lane errors or yielding to lower-priority Shell / Bulk streams.
                 if !*ctrl_closed
                     && let Ok(msg) = ctrl_rx.try_recv()
+                {
+                    return Ok(Some(msg));
+                }
+                if !*input_closed
+                    && let Ok(msg) = input_rx.try_recv()
                 {
                     return Ok(Some(msg));
                 }
@@ -7852,6 +7860,7 @@ async fn handle_client_transport(
     let keyframe_flag = Arc::new(AtomicBool::new(true));
     let (video_config_tx, video_config_rx) = watch::channel::<Option<VideoCodecConfigPayload>>(None);
     let writer_flush_metric = Arc::new(AtomicU64::new(0));
+    let quic_abr_metrics = Arc::new(HostQuicAbrMetrics::default());
     let active_secondary_video_monitors = Arc::new(AtomicU32::new(0));
     let secondary_video_cfg = SecondaryVideoConfig {
         host_video_caps: host_video_caps.clone(),
@@ -7859,6 +7868,7 @@ async fn handle_client_transport(
         client_video_hevc_capable,
         multi_monitor_video_enabled: client_multi_monitor_video_capable,
         writer_flush_metric: writer_flush_metric.clone(),
+        quic_abr_metrics: quic_abr_metrics.clone(),
         conn_epoch: session_started_at,
         active_secondary_video_monitors: active_secondary_video_monitors.clone(),
     };
@@ -7875,6 +7885,7 @@ async fn handle_client_transport(
     let writer_shutdown = shutdown_tx.clone();
     let writer_shutdown_rx = shutdown_rx.clone();
     let writer_flush_slot = writer_flush_metric.clone();
+    let writer_quic_abr = quic_abr_metrics.clone();
     let writer_epoch = session_started_at;
     let writer_quic_conn = quic_conn.clone();
     let writer_task = tokio::spawn(async move {
@@ -7926,8 +7937,11 @@ async fn handle_client_transport(
                             }
                         },
                     };
-                    let is_video_pkt = matches!(msg, NativeMessage::VideoFrame(_));
-                    let t_write = is_video_pkt.then(Instant::now);
+                    let is_media_pkt = matches!(
+                        msg,
+                        NativeMessage::VideoFrame(_) | NativeMessage::FrameUpdate(_)
+                    );
+                    let t_write = is_media_pkt.then(Instant::now);
                     if let Err(err) = write_native_message(&mut tcp_writer, &msg).await {
                         tracing::debug!("Write error to {peer}: {err}");
                         break;
@@ -7961,6 +7975,7 @@ async fn handle_client_transport(
                 {
                     let media_conn = conn.clone();
                     let media_flush_slot = writer_flush_slot.clone();
+                    let media_quic_abr = writer_quic_abr.clone();
                     let media_shutdown = writer_shutdown.clone();
                     let media_err_tx = sub_lane_err_tx.clone();
                     let mut stop_rx = sub_stop_rx.clone();
@@ -8002,8 +8017,11 @@ async fn handle_client_transport(
                                     }
                                 }
                             }
-                            let is_video_pkt = matches!(msg, NativeMessage::VideoFrame(_));
-                            let t_write = is_video_pkt.then(Instant::now);
+                            let is_media_pkt = matches!(
+                                msg,
+                                NativeMessage::VideoFrame(_) | NativeMessage::FrameUpdate(_)
+                            );
+                            let t_write = is_media_pkt.then(Instant::now);
                             if let Some(ref mut s) = media_stream
                                 && let Err(err) = write_native_message(s, &msg).await
                             {
@@ -8014,6 +8032,7 @@ async fn handle_client_transport(
                             if let Some(t0) = t_write {
                                 let ms = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
                                 store_writer_flush_ms(&media_flush_slot, writer_epoch, ms);
+                                media_quic_abr.record(&media_conn);
                             }
                         }
                         if let Some(mut s) = media_stream {
@@ -8272,6 +8291,7 @@ async fn handle_client_transport(
     let cap_keyframe = keyframe_flag.clone();
     let cap_writer_flush_metric = writer_flush_metric.clone();
     let cap_active_secondary_video = active_secondary_video_monitors.clone();
+    let cap_quic_abr_metrics = quic_abr_metrics.clone();
     let target_fps = shared.fps.clamp(5, 120);
     let capture_task = tokio::task::spawn_blocking(move || {
         run_capture_thread(
@@ -8293,6 +8313,7 @@ async fn handle_client_transport(
             client_video_hevc_capable,
             video_config_rx,
             cap_writer_flush_metric,
+            cap_quic_abr_metrics,
             session_started_at,
             cap_active_secondary_video,
         );
@@ -8542,6 +8563,37 @@ async fn handle_client_transport(
     let client_shell_open_sem = Arc::new(Semaphore::new(2));
     let client_shell_ctrl_sem = Arc::new(Semaphore::new(2));
     let client_file_browser_sem = Arc::new(Semaphore::new(2));
+    enum ClientClipboardJob {
+        Text(String),
+        Image(versyxdesk_core::desktop::native_proto::NativeClipboardImage),
+    }
+    let (client_clip_tx, mut client_clip_rx) = mpsc::channel::<ClientClipboardJob>(4);
+    {
+        let cb = reader_shared.clipboard.clone();
+        let allow_clip = reader_shared.allow_clipboard.clone();
+        tokio::spawn(async move {
+            while let Some(job) = client_clip_rx.recv().await {
+                let cb_inner = cb.clone();
+                let allow_inner = allow_clip.clone();
+                let _ = tokio::task::spawn_blocking(move || match job {
+                    ClientClipboardJob::Text(text) => {
+                        cb_inner.set_from_remote(&text, || {
+                            allow_inner.load(Ordering::Acquire) && !is_input_desktop_secure()
+                        });
+                    }
+                    ClientClipboardJob::Image(img) => {
+                        if let Err(err) = cb_inner.set_image_from_remote(&img, || {
+                            allow_inner.load(Ordering::Acquire) && !is_input_desktop_secure()
+                        }) {
+                            tracing::debug!("Ignored inbound clipboard image: {err}");
+                        }
+                    }
+                })
+                .await;
+            }
+        });
+    }
+    let client_legacy_upload_sem = Arc::new(Semaphore::new(2));
     let reader_client_name = safe_client_name.clone();
     // Assemble unified inbound source (single TCP TLS stream OR 4 validated QUIC lanes).
     let mut inbound_source = match reader {
@@ -9094,14 +9146,7 @@ async fn handle_client_transport(
                     if scope_perms.allow_clipboard
                         && reader_shared.allow_clipboard.load(Ordering::Acquire)
                     {
-                        let cb = reader_shared.clipboard.clone();
-                        let allow_clip = reader_shared.allow_clipboard.clone();
-                        let _ = tokio::task::spawn_blocking(move || {
-                            cb.set_from_remote(&text, || {
-                                allow_clip.load(Ordering::Acquire) && !is_input_desktop_secure()
-                            });
-                        })
-                        .await;
+                        let _ = client_clip_tx.try_send(ClientClipboardJob::Text(text));
                     }
                 }
                 Ok(Some(NativeMessage::ClipboardImageSet(img))) => {
@@ -9109,16 +9154,7 @@ async fn handle_client_transport(
                         && scope_perms.allow_clipboard
                         && reader_shared.allow_clipboard.load(Ordering::Acquire)
                     {
-                        let cb = reader_shared.clipboard.clone();
-                        let allow_clip = reader_shared.allow_clipboard.clone();
-                        let _ = tokio::task::spawn_blocking(move || {
-                            if let Err(err) = cb.set_image_from_remote(&img, || {
-                                allow_clip.load(Ordering::Acquire) && !is_input_desktop_secure()
-                            }) {
-                                tracing::debug!("Ignored inbound clipboard image: {err}");
-                            }
-                        })
-                        .await;
+                        let _ = client_clip_tx.try_send(ClientClipboardJob::Image(img));
                     }
                 }
                 Ok(Some(NativeMessage::SelectMonitor(monitor_index))) => {
@@ -9250,27 +9286,43 @@ async fn handle_client_transport(
                             .await;
                         continue;
                     }
+                    let Ok(permit) = client_legacy_upload_sem.clone().try_acquire_owned() else {
+                        let _ = reader_ctrl_tx
+                            .send(NativeMessage::FileTransferAck(FileTransferAckPayload {
+                                filename,
+                                ok: false,
+                                saved_path: None,
+                                error: Some("Too many concurrent legacy uploads in flight.".into()),
+                            }))
+                            .await;
+                        continue;
+                    };
                     let upload_bytes = data.len() as u64;
                     let save_shared = reader_shared.clone();
-                    let ack = tokio::task::spawn_blocking(move || {
-                        let dir = save_shared.current_transfers_dir();
-                        save_incoming_file(&dir, &filename, &data)
-                    })
-                    .await
-                    .unwrap_or_else(|e| FileTransferAckPayload {
-                        filename: "upload".into(),
-                        ok: false,
-                        saved_path: None,
-                        error: Some(format!("File save task failed: {e}")),
+                    let ack_ctrl_tx = reader_ctrl_tx.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        let audit_shared = save_shared.clone();
+                        let ack = tokio::task::spawn_blocking(move || {
+                            let dir = save_shared.current_transfers_dir();
+                            save_incoming_file(&dir, &filename, &data)
+                        })
+                        .await
+                        .unwrap_or_else(|e| FileTransferAckPayload {
+                            filename: "upload".into(),
+                            ok: false,
+                            saved_path: None,
+                            error: Some(format!("File save task failed: {e}")),
+                        });
+                        if ack.ok {
+                            audit_shared.record_audit_file_received(
+                                audit_session_id,
+                                &ack.filename,
+                                upload_bytes,
+                            );
+                        }
+                        let _ = ack_ctrl_tx.send(NativeMessage::FileTransferAck(ack)).await;
                     });
-                    if ack.ok {
-                        reader_shared.record_audit_file_received(
-                            audit_session_id,
-                            &ack.filename,
-                            upload_bytes,
-                        );
-                    }
-                    let _ = reader_ctrl_tx.send(NativeMessage::FileTransferAck(ack)).await;
                 }
                 Ok(Some(NativeMessage::Ping(seq))) => {
                     let _ = reader_ctrl_tx.try_send(NativeMessage::Pong(seq));
@@ -13915,6 +13967,75 @@ fn load_fresh_writer_flush_ms(slot: &AtomicU64, conn_epoch: Instant) -> u32 {
     unpack_fresh_writer_flush_ms(slot.load(Ordering::Relaxed), elapsed_ms)
 }
 
+/// Lock-free QUIC path congestion counters updated by the Media lane writer and sampled by the
+/// primary & secondary capture threads to feed real transport signals into ABR.
+#[derive(Default)]
+struct HostQuicAbrMetrics {
+    active: AtomicBool,
+    rtt_ms: AtomicU32,
+    lost_packets: AtomicU64,
+    cwnd_bytes: AtomicU64,
+    congestion_events: AtomicU64,
+}
+
+impl HostQuicAbrMetrics {
+    fn record(&self, conn: &QuicConnection) {
+        let tel = read_quic_connection_telemetry(conn);
+        self.rtt_ms.store(tel.rtt_ms, Ordering::Relaxed);
+        self.lost_packets.store(tel.lost_packets, Ordering::Relaxed);
+        self.cwnd_bytes.store(tel.cwnd_bytes, Ordering::Relaxed);
+        self.congestion_events
+            .store(tel.congestion_events, Ordering::Relaxed);
+        self.active.store(true, Ordering::Release);
+    }
+}
+
+#[derive(Default)]
+struct QuicPathAbrSampler {
+    min_rtt_ms: u32,
+    last_lost_packets: u64,
+    last_congestion_events: u64,
+    initialized: bool,
+}
+
+impl QuicPathAbrSampler {
+    fn sample(&mut self, metrics: &HostQuicAbrMetrics) -> Option<video_encode::QuicPathAbrObservation> {
+        if !metrics.active.load(Ordering::Acquire) {
+            return None;
+        }
+        let rtt_ms = metrics.rtt_ms.load(Ordering::Relaxed).max(1);
+        let lost = metrics.lost_packets.load(Ordering::Relaxed);
+        let cong = metrics.congestion_events.load(Ordering::Relaxed);
+        let cwnd_bytes = metrics.cwnd_bytes.load(Ordering::Relaxed);
+        if !self.initialized {
+            self.initialized = true;
+            self.min_rtt_ms = rtt_ms;
+            self.last_lost_packets = lost;
+            self.last_congestion_events = cong;
+        } else if rtt_ms < self.min_rtt_ms {
+            self.min_rtt_ms = rtt_ms;
+        }
+        let lost_delta = lost.saturating_sub(self.last_lost_packets);
+        let cong_delta = cong.saturating_sub(self.last_congestion_events);
+        self.last_lost_packets = lost;
+        self.last_congestion_events = cong;
+        // BDP rate in kbps = (cwnd_bytes * 8 bits) / (rtt_ms ms) = cwnd_bytes * 8 / rtt_ms
+        let bdp_ceiling_kbps = if cwnd_bytes > 0 {
+            let kbps = cwnd_bytes.saturating_mul(8) / u64::from(rtt_ms);
+            u32::try_from(kbps).ok().filter(|&v| v > 0)
+        } else {
+            None
+        };
+        Some(video_encode::QuicPathAbrObservation {
+            rtt_ms,
+            min_rtt_ms: self.min_rtt_ms,
+            lost_packets_delta: lost_delta,
+            congestion_events_delta: cong_delta,
+            bdp_ceiling_kbps,
+        })
+    }
+}
+
 #[derive(Clone)]
 struct SecondaryVideoConfig {
     host_video_caps: versyxdesk_core::desktop::video_codec::HostVideoCapabilities,
@@ -13922,6 +14043,7 @@ struct SecondaryVideoConfig {
     client_video_hevc_capable: bool,
     multi_monitor_video_enabled: bool,
     writer_flush_metric: Arc<AtomicU64>,
+    quic_abr_metrics: Arc<HostQuicAbrMetrics>,
     conn_epoch: Instant,
     active_secondary_video_monitors: Arc<AtomicU32>,
 }
@@ -14028,7 +14150,8 @@ fn run_secondary_capture_thread(
         fps.clamp(5, 60)
     };
     let frame_interval = Duration::from_micros(1_000_000 / target_fps as u64);
-    let frame_timeout_ms = (1000 / target_fps).clamp(8, 50);
+    let pace_timer = versyxdesk_core::desktop::video_codec::HighResTimer::new();
+    let mut quic_abr_sampler = QuicPathAbrSampler::default();
     let mon_idx = initial_mon.info.index;
 
     let mut desktop_tracker = InputDesktopTracker::new();
@@ -14179,7 +14302,7 @@ fn run_secondary_capture_thread(
         let now = Instant::now();
         if now < next_frame_deadline && !keyframe_flag.load(Ordering::Relaxed) {
             let wait = (next_frame_deadline - now).min(Duration::from_millis(25));
-            std::thread::sleep(wait);
+            pace_timer.sleep(wait);
             continue;
         }
         let eff_fps = video_session
@@ -14191,7 +14314,13 @@ fn run_secondary_capture_thread(
         } else {
             Duration::from_micros(1_000_000 / eff_fps as u64)
         };
-        next_frame_deadline = Instant::now() + cur_frame_interval;
+        let frame_timeout_ms = (1000 / eff_fps).clamp(8, 50);
+        // Monotonic frame pacing avoids cumulative drift; reset only if >1 frame behind.
+        if next_frame_deadline + cur_frame_interval < now {
+            next_frame_deadline = now + cur_frame_interval;
+        } else {
+            next_frame_deadline += cur_frame_interval;
+        }
 
         if !dxgi_disabled_for_format
             && !desktop_tracker.is_secure_desktop()
@@ -14250,6 +14379,7 @@ fn run_secondary_capture_thread(
                 && has_emitted_full_frame
                 && !force_kf)
                 .then_some(next_seq);
+            let small_dirty_budget = small_dirty_max_wire_bytes(vs.target_bitrate_kbps());
 
             #[cfg(target_os = "windows")]
             let cap_res = {
@@ -14261,6 +14391,7 @@ fn run_secondary_capture_thread(
                     false,
                     lossless_dirty_seq,
                     track_hybrid_baseline,
+                    small_dirty_budget,
                     try_zc,
                     |frame, w, h, is_kf| match frame {
                         crate::capture::VideoCaptureFrame::GpuTexture(gpu_tex) => {
@@ -14321,6 +14452,7 @@ fn run_secondary_capture_thread(
                 false,
                 lossless_dirty_seq,
                 track_hybrid_baseline,
+                small_dirty_budget,
                 |bgra, row_pitch, w, h, is_kf| {
                     if let Some((codec, units)) =
                         vs.encode_frame_with_fallback(bgra, row_pitch, w, h, is_kf)
@@ -14391,7 +14523,8 @@ fn run_secondary_capture_thread(
                             );
                             let latency_ms = wait_ms.max(flush_ms);
                             let congested = u32::from(wait_ms >= 80);
-                            vs.tick_abr(Instant::now(), latency_ms, congested);
+                            let quic_obs = quic_abr_sampler.sample(&video_cfg.quic_abr_metrics);
+                            vs.tick_abr_with_quic(Instant::now(), latency_ms, congested, quic_obs);
                         }
                         if channel_closed {
                             break;
@@ -14411,7 +14544,12 @@ fn run_secondary_capture_thread(
                             vs.lossless_refinement_debounce(),
                         ) {
                             vs.lossless_tracker.on_polish_sent();
-                            match capturer.encode_last_frame_lossless_lz4(tile_seq) {
+                            match polish_max_wire_bytes(
+                                vs.target_bitrate_kbps(),
+                                vs.is_low_bandwidth_profile(),
+                            )
+                            .and_then(|cap| capturer.encode_last_frame_lossless_lz4(tile_seq, cap))
+                            {
                                 Some(polish) => {
                                     has_emitted_full_frame = true;
                                     polish
@@ -14445,7 +14583,12 @@ fn run_secondary_capture_thread(
                         )
                     {
                         vs.lossless_tracker.on_polish_sent();
-                        if let Some(polish) = capturer.encode_last_frame_lossless_lz4(next_seq) {
+                        if let Some(cap) = polish_max_wire_bytes(
+                            vs.target_bitrate_kbps(),
+                            vs.is_low_bandwidth_profile(),
+                        ) && let Some(polish) =
+                            capturer.encode_last_frame_lossless_lz4(next_seq, cap)
+                        {
                             frame_seq = next_seq;
                             if frame_tx.blocking_send(NativeMessage::FrameUpdate(polish)).is_err() {
                                 break;
@@ -14694,13 +14837,15 @@ fn run_capture_thread(
     client_video_hevc_capable: bool,
     mut video_config_rx: watch::Receiver<Option<VideoCodecConfigPayload>>,
     writer_flush_metric: Arc<AtomicU64>,
+    quic_abr_metrics: Arc<HostQuicAbrMetrics>,
     conn_epoch: Instant,
     active_secondary_video_monitors: Arc<AtomicU32>,
 ) {
     let mut primary_switch_gen: u64 = 0;
     let target_fps = fps.clamp(5, 120);
     let frame_interval = Duration::from_micros(1_000_000 / target_fps as u64);
-    let frame_timeout_ms = (1000 / target_fps).clamp(8, 50);
+    let pace_timer = versyxdesk_core::desktop::video_codec::HighResTimer::new();
+    let mut quic_abr_sampler = QuicPathAbrSampler::default();
     let mut video_session = video_encode::HostVideoSession::new(
         host_video_caps,
         client_video_h264_capable,
@@ -14902,12 +15047,12 @@ fn run_capture_thread(
             keyframe_flag.store(true, Ordering::SeqCst);
         }
 
-        // Real FPS pacer so 144Hz/240Hz displays never spin past target FPS (and cellular mobile
-        // profiles smoothly throttle down to 15 / 24 / 30 FPS under congestion).
+        // Real sub-ms FPS pacer so 144Hz/240Hz displays never spin past target FPS and 60 FPS
+        // pacing never quantizes to Windows' 15.6 ms system clock tick.
         let now = Instant::now();
         if now < next_frame_deadline && !keyframe_flag.load(Ordering::Relaxed) {
             let wait = (next_frame_deadline - now).min(Duration::from_millis(25));
-            std::thread::sleep(wait);
+            pace_timer.sleep(wait);
             continue;
         }
         let eff_fps = video_session.effective_target_fps().max(1);
@@ -14916,7 +15061,13 @@ fn run_capture_thread(
         } else {
             Duration::from_micros(1_000_000 / eff_fps as u64)
         };
-        next_frame_deadline = Instant::now() + cur_frame_interval;
+        let frame_timeout_ms = (1000 / eff_fps).clamp(8, 50);
+        // Monotonic frame pacing avoids cumulative drift; reset only if >1 frame behind.
+        if next_frame_deadline + cur_frame_interval < now {
+            next_frame_deadline = now + cur_frame_interval;
+        } else {
+            next_frame_deadline += cur_frame_interval;
+        }
 
         // Periodically try upgrading GDI fallback back to DXGI once back on Default desktop
         if !dxgi_disabled_for_format
@@ -14987,6 +15138,7 @@ fn run_capture_thread(
                 && has_emitted_full_frame
                 && !force_kf)
                 .then_some(next_seq);
+            let small_dirty_budget = small_dirty_max_wire_bytes(video_session.target_bitrate_kbps());
             #[cfg(target_os = "windows")]
             let cap_res = {
                 let d3d11_dev = capturer.d3d11_device();
@@ -14997,6 +15149,7 @@ fn run_capture_thread(
                     cursor_shape_capable,
                     lossless_dirty_seq,
                     track_hybrid_baseline,
+                    small_dirty_budget,
                     try_zc,
                     |frame, w, h, is_kf| match frame {
                         crate::capture::VideoCaptureFrame::GpuTexture(gpu_tex) => {
@@ -15061,6 +15214,7 @@ fn run_capture_thread(
                 cursor_shape_capable,
                 lossless_dirty_seq,
                 track_hybrid_baseline,
+                small_dirty_budget,
                 |bgra, row_pitch, w, h, is_kf| {
                     if let Some((codec, units)) =
                         video_session.encode_frame_with_fallback(bgra, row_pitch, w, h, is_kf)
@@ -15160,7 +15314,13 @@ fn run_capture_thread(
                             let flush_ms = load_fresh_writer_flush_ms(&writer_flush_metric, conn_epoch);
                             let latency_ms = wait_ms.max(flush_ms);
                             let congested_drop_signal = u32::from(wait_ms >= 80);
-                            video_session.tick_abr(Instant::now(), latency_ms, congested_drop_signal);
+                            let quic_obs = quic_abr_sampler.sample(&quic_abr_metrics);
+                            video_session.tick_abr_with_quic(
+                                Instant::now(),
+                                latency_ms,
+                                congested_drop_signal,
+                                quic_obs,
+                            );
                         }
                         if channel_closed {
                             break;
@@ -15178,9 +15338,9 @@ fn run_capture_thread(
                         paused_notice_sent = false;
                         let tile_seq = frame_seq.wrapping_add(1);
                         tile_payload.seq = tile_seq;
-                        // Emit pending post-motion full-screen polish immediately once the 750ms
-                        // debounce expires even while tiny UI ticks (spinners / telemetry bars)
-                        // keep arriving on the lossless fast path — prevents indefinite 4:2:0 lag.
+                        // Emit pending post-motion full-screen polish immediately once the debounce
+                        // expires even while tiny UI ticks keep arriving on the lossless fast path,
+                        // bounded by the live ABR link budget (skipped on mobile data / < 2 Mbps).
                         let payload = if video_session
                             .lossless_tracker
                             .should_emit_polish_with_debounce(
@@ -15190,7 +15350,12 @@ fn run_capture_thread(
                             )
                         {
                             video_session.lossless_tracker.on_polish_sent();
-                            match capturer.encode_last_frame_lossless_lz4(tile_seq) {
+                            match polish_max_wire_bytes(
+                                video_session.target_bitrate_kbps(),
+                                video_session.is_low_bandwidth_profile(),
+                            )
+                            .and_then(|cap| capturer.encode_last_frame_lossless_lz4(tile_seq, cap))
+                            {
                                 Some(polish) => {
                                     has_emitted_full_frame = true;
                                     polish
@@ -15230,7 +15395,12 @@ fn run_capture_thread(
                             )
                     {
                         video_session.lossless_tracker.on_polish_sent();
-                        if let Some(polish) = capturer.encode_last_frame_lossless_lz4(next_seq) {
+                        if let Some(cap) = polish_max_wire_bytes(
+                            video_session.target_bitrate_kbps(),
+                            video_session.is_low_bandwidth_profile(),
+                        ) && let Some(polish) =
+                            capturer.encode_last_frame_lossless_lz4(next_seq, cap)
+                        {
                             frame_seq = next_seq;
                             if frame_tx
                                 .blocking_send(NativeMessage::FrameUpdate(polish))

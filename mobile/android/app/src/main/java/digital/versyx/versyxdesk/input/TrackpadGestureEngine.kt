@@ -70,7 +70,7 @@ class TrackpadGestureEngine(
             val dist = hypot(x - lastSingleTapX, y - lastSingleTapY)
             if (lastSingleTapUpMs > 0L && dt <= DOUBLE_TAP_WINDOW_MS && dist <= DOUBLE_TAP_SLOP_PX) {
                 doubleTapDragActive = true
-                inputController.setMouseButton(RemoteInputController.BUTTON_LEFT, true)
+                inputController.setTrackpadMouseButton(RemoteInputController.BUTTON_LEFT, true)
             }
         }
 
@@ -86,7 +86,7 @@ class TrackpadGestureEngine(
         if (fingers.size == 2) {
             if (doubleTapDragActive) {
                 doubleTapDragActive = false
-                inputController.setMouseButton(RemoteInputController.BUTTON_LEFT, false)
+                inputController.setTrackpadMouseButton(RemoteInputController.BUTTON_LEFT, false)
             }
             val list = fingers.values.toList()
             val span = hypot(list[1].lastX - list[0].lastX, list[1].lastY - list[0].lastY)
@@ -118,7 +118,7 @@ class TrackpadGestureEngine(
                     if (sendDx != 0 || sendDy != 0) {
                         residualMoveX -= sendDx
                         residualMoveY -= sendDy
-                        inputController.moveRelative(sendDx, sendDy)
+                        inputController.moveTrackpadDelta(sendDx, sendDy)
                     }
                 }
             }
@@ -134,7 +134,7 @@ class TrackpadGestureEngine(
         if (fingers.isEmpty()) {
             if (doubleTapDragActive) {
                 doubleTapDragActive = false
-                inputController.setMouseButton(RemoteInputController.BUTTON_LEFT, false)
+                inputController.setTrackpadMouseButton(RemoteInputController.BUTTON_LEFT, false)
                 lastSingleTapUpMs = 0L
                 return
             }
@@ -143,7 +143,7 @@ class TrackpadGestureEngine(
                 elapsed <= TAP_TIMEOUT_MS &&
                 finger.totalTravel <= TAP_SLOP_PX
             ) {
-                inputController.clickButton(RemoteInputController.BUTTON_LEFT)
+                inputController.clickTrackpadButton(RemoteInputController.BUTTON_LEFT)
                 lastSingleTapUpMs = now
                 lastSingleTapX = finger.lastX
                 lastSingleTapY = finger.lastY
@@ -152,7 +152,7 @@ class TrackpadGestureEngine(
                 elapsed <= TWO_FINGER_TAP_TIMEOUT_MS &&
                 finger.totalTravel <= TWO_FINGER_TAP_SLOP_PX
             ) {
-                inputController.clickButton(RemoteInputController.BUTTON_RIGHT)
+                inputController.clickTrackpadButton(RemoteInputController.BUTTON_RIGHT)
                 lastSingleTapUpMs = 0L
             }
 
@@ -165,7 +165,7 @@ class TrackpadGestureEngine(
         fingers.clear()
         if (doubleTapDragActive) {
             doubleTapDragActive = false
-            inputController.setMouseButton(RemoteInputController.BUTTON_LEFT, false)
+            inputController.setTrackpadMouseButton(RemoteInputController.BUTTON_LEFT, false)
         }
         twoFingerMode = TwoFingerMode.UNDECIDED
         maxFingerCountInGesture = 0

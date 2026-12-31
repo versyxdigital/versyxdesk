@@ -3305,7 +3305,7 @@
   },
   "mobile.session.remote_shell": "Remote Shell",
   "mobile.session.annotations_and_chat": "Annotations & Chat",
-  "mobile.session.low_bandwidth_abr": "Save data on cellular",
+  "mobile.session.low_bandwidth_abr": "Save mobile data",
   "mobile.qr.scan_qr": "Scan QR Code",
   "mobile.qr.camera_permission_denied": "Camera access is required to scan pairing QR codes.",
   "mobile.qr.open_settings": "Open Settings",

@@ -119,7 +119,7 @@ struct HostEditorSheet: View {
             }
             .scrollContentBackground(.hidden)
             .background(VersyxTheme.stage)
-            .versyxKeyboardDismissBar(doneTitle: l10n.common(.done, fallback: "Done"))
+            .versyxKeyboardDismissBar(dismissLabel: l10n.tr(.sessionShellDismissKeyboard, fallback: "Dismiss keyboard"))
             .navigationTitle(
                 editingHost == nil
                     ? l10n.tr(.hostsAddWindowsPc, fallback: "Add Windows PC")
@@ -485,7 +485,7 @@ struct HostEditorSheet: View {
                 .frame(minHeight: 34)
 
             if selectedProtocol == .native {
-                Toggle(l10n.tr(.sessionLowBandwidthAbr, fallback: "Save data on cellular"), isOn: $enableMobileAbr)
+                Toggle(l10n.tr(.sessionLowBandwidthAbr, fallback: "Save mobile data"), isOn: $enableMobileAbr)
                     .frame(minHeight: 34)
             }
 

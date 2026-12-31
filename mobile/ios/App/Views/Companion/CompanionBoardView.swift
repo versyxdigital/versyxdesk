@@ -138,7 +138,7 @@ struct CompanionBoardView: View {
                 .background(VersyxTheme.surface)
             }
             .background(VersyxTheme.stage)
-            .versyxKeyboardDismissBar(doneTitle: l10n.common(.done, fallback: "Done"))
+            .versyxKeyboardDismissBar(dismissLabel: l10n.tr(.sessionShellDismissKeyboard, fallback: "Dismiss keyboard"))
             .navigationTitle(l10n.trFmt(.companionBoardTitle, fallback: "Board · {host}", args: [("host", hostName)]))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

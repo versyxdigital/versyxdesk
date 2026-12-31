@@ -244,7 +244,7 @@ struct BackupAndRestoreSheet: View {
             }
             .scrollContentBackground(.hidden)
             .background(VersyxTheme.stage)
-            .versyxKeyboardDismissBar(doneTitle: l10n.common(.done, fallback: "Done"))
+            .versyxKeyboardDismissBar(dismissLabel: l10n.tr(.sessionShellDismissKeyboard, fallback: "Dismiss keyboard"))
             .navigationTitle(l10n.tr(.hostsBackupRestore, fallback: "Backup & Restore"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

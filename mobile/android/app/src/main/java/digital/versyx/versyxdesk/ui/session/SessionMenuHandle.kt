@@ -439,7 +439,7 @@ fun SessionMenuHandle(
 
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
-                            text = L10n.string("mobile.session.low_bandwidth_abr", "Cellular low-bandwidth ABR"),
+                            text = L10n.string("mobile.session.low_bandwidth_abr", "Save mobile data"),
                             style = MaterialTheme.typography.bodySmall,
                             color = VersyxColors.TextSecondary,
                             modifier = Modifier.weight(1f),

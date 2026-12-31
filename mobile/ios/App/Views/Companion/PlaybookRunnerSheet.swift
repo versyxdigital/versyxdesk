@@ -126,7 +126,7 @@ struct PlaybookRunnerSheet: View {
             }
             .scrollContentBackground(.hidden)
             .background(VersyxTheme.stage)
-            .versyxKeyboardDismissBar(doneTitle: l10n.common(.done, fallback: "Done"))
+            .versyxKeyboardDismissBar(dismissLabel: l10n.tr(.sessionShellDismissKeyboard, fallback: "Dismiss keyboard"))
             .navigationTitle(playbook.name)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

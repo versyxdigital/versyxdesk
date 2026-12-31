@@ -132,10 +132,11 @@ func versyxDismissKeyboard() {
     )
 }
 
-/// Adds interactive scroll-to-dismiss AND a native localized keyboard toolbar ("Done") button
-/// so users can effortlessly dismiss any keyboard (including numeric keypads) on form screens.
+/// Adds interactive scroll-to-dismiss AND a native iOS hide-keyboard icon button
+/// (`keyboard.chevron.compact.down`) above the keyboard so users can effortlessly dismiss any
+/// keyboard (including numeric keypads) consistently across all form and chat screens.
 private struct VersyxKeyboardDismissModifier: ViewModifier {
-    let doneTitle: String
+    let dismissLabel: String
 
     func body(content: Content) -> some View {
         content
@@ -143,17 +144,20 @@ private struct VersyxKeyboardDismissModifier: ViewModifier {
             .toolbar {
                 ToolbarItemGroup(placement: .keyboard) {
                     Spacer()
-                    Button(doneTitle) {
+                    Button {
                         versyxDismissKeyboard()
+                    } label: {
+                        Image(systemName: "keyboard.chevron.compact.down")
+                            .font(.system(size: 16, weight: .medium))
                     }
-                    .fontWeight(.semibold)
+                    .accessibilityLabel(dismissLabel)
                 }
             }
     }
 }
 
 extension View {
-    func versyxKeyboardDismissBar(doneTitle: String) -> some View {
-        modifier(VersyxKeyboardDismissModifier(doneTitle: doneTitle))
+    func versyxKeyboardDismissBar(dismissLabel: String) -> some View {
+        modifier(VersyxKeyboardDismissModifier(dismissLabel: dismissLabel))
     }
 }

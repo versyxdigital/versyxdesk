@@ -93,6 +93,7 @@ struct MobileKeyboardBar: View {
                         .padding(6)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(l10n.tr(.sessionShellDismissKeyboard, fallback: "Dismiss keyboard"))
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 6)

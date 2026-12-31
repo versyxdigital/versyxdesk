@@ -111,7 +111,7 @@ struct SessionTelemetryHUD: View {
                     get: { viewModel.lowBandwidthAbr },
                     set: { viewModel.setLowBandwidthAbr($0) }
                 )) {
-                    Text(l10n.tr(.sessionLowBandwidthAbr, fallback: "Save data on cellular"))
+                    Text(l10n.tr(.sessionLowBandwidthAbr, fallback: "Save mobile data"))
                         .font(.subheadline)
                         .foregroundStyle(.primary)
                 }

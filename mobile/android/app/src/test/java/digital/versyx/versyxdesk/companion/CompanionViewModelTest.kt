@@ -1,6 +1,7 @@
 package digital.versyx.versyxdesk.companion
 
 import digital.versyx.versyxdesk.FakeMobileCoreBridge
+import digital.versyx.versyxdesk.core.CoreBridgeException
 import digital.versyx.versyxdesk.core.ParsedVersyxUri
 import digital.versyx.versyxdesk.ui.companion.CompanionConnectionState
 import digital.versyx.versyxdesk.ui.companion.CompanionViewModel
@@ -71,6 +72,14 @@ class CompanionViewModelTest {
         assertFalse("Device token must NEVER appear in toString()", saved.toString().contains(demoToken))
         assertTrue(saved.toString().contains("[REDACTED]"))
         assertEquals(1, vault.currentCompanions().size)
+        // Verify bare JSON arrays & objects from versyxdesk-mobile-core decode cleanly
+        assertEquals(1, vm.uiState.value.threads.size)
+        assertEquals("thr-1", vm.uiState.value.threads.first().id)
+        assertEquals(1, vm.uiState.value.playbooks.size)
+        assertEquals("pb-1", vm.uiState.value.playbooks.first().id)
+        vm.openThread("thr-1")
+        advanceUntilIdle()
+        assertEquals("thr-1", vm.uiState.value.activeThread?.id)
 
         // Verify .vxdbackup export strictly excludes Companion Bridge tokens (`AGENTS.md` §4.11)
         val backup = BackupCoordinator(bridge, vault)
@@ -123,6 +132,41 @@ class CompanionViewModelTest {
         assertTrue(vm.uiState.value.pendingApprovals.isEmpty())
         assertTrue(vm.uiState.value.approvalSnapshots.isEmpty())
         assertTrue(bridge.nextCompanionHandle.closed)
+
+        // Reconnect and verify REST 401 (AUTH_FAILED) also fails closed and wipes RAM immediately
+        bridge.nextCompanionHandle.closed = false
+        bridge.nextCompanionHandle.nextError = null
+        vm.connectActiveBridge()
+        advanceUntilIdle()
+        assertEquals(1, vm.uiState.value.threads.size)
+        bridge.nextCompanionHandle.nextError = CoreBridgeException(
+            CoreBridgeException.Kind.AUTH_FAILED,
+            "HTTP 401 device revoked",
+        )
+        vm.refreshAll()
+        advanceUntilIdle()
+        assertEquals(CompanionConnectionState.ERROR, vm.uiState.value.connectionState)
+        assertTrue(vm.uiState.value.threads.isEmpty())
+        assertTrue(vm.uiState.value.playbooks.isEmpty())
+        assertTrue(vm.uiState.value.pendingApprovals.isEmpty())
+        assertTrue(bridge.nextCompanionHandle.closed)
+
+        // Verify confirmation-gated pairing draft flow & fingerprint-matched replacement at a new IP
+        vm.receivePairingDraft(parsed.pairing)
+        assertNotNull(vm.uiState.value.pendingPairing)
+        vm.dismissPendingPairing()
+        assertEquals(null, vm.uiState.value.pendingPairing)
+
+        bridge.nextCompanionHandle.closed = false
+        bridge.nextCompanionHandle.nextError = null
+        val newIpUri = "versyxdesk://companion?host=198.51.100.99&port=4686&fp=$fp&token=VXDC-DEMO-NEW1-2222-3333-4444&name=StudioPC"
+        val parsedNewIp = bridge.parseVersyxUri(newIpUri) as ParsedVersyxUri.Companion
+        vm.receivePairingDraft(parsedNewIp.pairing)
+        val replaced = vm.confirmPendingPairing()!!.getOrThrow()
+        advanceUntilIdle()
+        assertEquals(saved.id, replaced.id)
+        assertEquals("198.51.100.99", replaced.host)
+        assertEquals(1, vault.currentCompanions().size)
 
         vm.close()
     }

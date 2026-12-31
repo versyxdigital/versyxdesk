@@ -49,9 +49,13 @@ public final class VaultCoordinator: ObservableObject {
     }
 
     public func setBiometricLockEnabled(_ enabled: Bool) async throws {
-        if enabled {
+        guard !isLocked else { throw VaultError.vaultLocked }
+        if enabled != biometricLockEnabled {
+            let reason = enabled
+                ? "Confirm your identity to turn on Vault Lock."
+                : "Confirm your identity to turn off Vault Lock."
             try await biometricAuth.authenticate(
-                reason: "Confirm your identity to turn on Vault Lock.",
+                reason: reason,
                 allowPasscodeFallback: true
             )
         }

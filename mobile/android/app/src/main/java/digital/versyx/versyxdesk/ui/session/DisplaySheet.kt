@@ -187,7 +187,11 @@ fun DisplaySheet(
                     )
                 }
 
-                Text("DPI SCALE", style = VersyxMonoStyles.MicroBadge, color = VersyxColors.TextMuted)
+                Text(
+                    L10n.string("mobile.session.display_dpi_scale", "DPI Scale").uppercase(),
+                    style = VersyxMonoStyles.MicroBadge,
+                    color = VersyxColors.TextMuted,
+                )
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     DPI_PRESETS.forEach { dpi ->
                         val active = selectedDpi == dpi
@@ -211,7 +215,7 @@ fun DisplaySheet(
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        text = "Restore original display mode on disconnect",
+                        text = L10n.string("mobile.session.display_auto_restore", "Auto-restore on disconnect"),
                         style = MaterialTheme.typography.bodySmall,
                         color = VersyxColors.TextSecondary,
                         modifier = Modifier.weight(1f),
@@ -224,7 +228,11 @@ fun DisplaySheet(
                 }
 
                 val modes = displayModeResponse?.supportedModes.orEmpty().ifEmpty { DEFAULT_RES_PRESETS }
-                Text("RESOLUTIONS", style = VersyxMonoStyles.MicroBadge, color = VersyxColors.TextMuted)
+                Text(
+                    L10n.string("mobile.session.display_supported_modes", "Supported Modes").uppercase(),
+                    style = VersyxMonoStyles.MicroBadge,
+                    color = VersyxColors.TextMuted,
+                )
                 modes.take(12).forEach { mode ->
                     Surface(
                         shape = RoundedCornerShape(VersyxRadius.Control),
@@ -270,12 +278,18 @@ fun DisplaySheet(
                         border = BorderStroke(1.dp, VersyxColors.Hairline),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Text("Restore Original Resolution", color = VersyxColors.TextSecondary)
+                        Text(
+                            L10n.string("mobile.session.display_restore_original", "Restore Original Resolution"),
+                            color = VersyxColors.TextSecondary,
+                        )
                     }
                 }
             } else {
                 Text(
-                    text = "Display resizing isn't available for this connection. Enable it in VersyxDesk Host settings using an Owner access token.",
+                    text = L10n.string(
+                        "mobile.session.display_resize_unavailable",
+                        "Display resizing isn't available for this connection. Enable it in VersyxDesk Host settings using an Owner access token.",
+                    ),
                     style = MaterialTheme.typography.bodySmall,
                     color = VersyxColors.TextMuted,
                 )

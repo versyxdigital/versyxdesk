@@ -802,6 +802,17 @@ public final class CompanionStore: ObservableObject {
             handleDesktopVaultLocked(reason: reason)
             return
         }
+        if case .authFailed(let detail) = err {
+            let client = activeClient
+            activeClient = nil
+            wsObserver = nil
+            client?.stopEventsStream()
+            wipeCachedDesktopData()
+            let msg = detail.isEmpty ? err.localizedDescription : detail
+            errorMessage = msg
+            connectionState = .failed(message: msg)
+            return
+        }
         errorMessage = err.localizedDescription
         if !connectionState.isConnected {
             connectionState = .failed(message: err.localizedDescription)

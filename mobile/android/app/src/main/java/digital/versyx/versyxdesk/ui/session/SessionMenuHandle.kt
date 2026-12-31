@@ -58,6 +58,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.testTag
@@ -227,28 +229,32 @@ fun SessionMenuHandle(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         QuickToggleTile(
-                            label = "Keys",
+                            label = L10n.string("mobile.input.keyboard", "Keyboard"),
                             active = state.keyboardVisible,
                             icon = Icons.Outlined.Keyboard,
                             onClick = onToggleKeyboard,
                             modifier = Modifier.weight(1f),
                         )
                         QuickToggleTile(
-                            label = "Mouse",
+                            label = L10n.string("mobile.input.virtual_mouse", "Mouse"),
                             active = state.showFloatingMouse,
                             icon = Icons.Outlined.Mouse,
                             onClick = onToggleFloatingMouse,
                             modifier = Modifier.weight(1f),
                         )
                         QuickToggleTile(
-                            label = if (state.audioMuted) "Muted" else "Audio",
+                            label = if (state.audioMuted) {
+                                L10n.string("common.muted", "Muted")
+                            } else {
+                                L10n.string("mobile.session.audio", "Audio")
+                            },
                             active = !state.audioMuted && state.audioSupported,
                             icon = if (state.audioMuted) Icons.Outlined.VolumeOff else Icons.Outlined.VolumeUp,
                             onClick = onToggleAudioMute,
                             modifier = Modifier.weight(1f),
                         )
                         QuickToggleTile(
-                            label = "IDR",
+                            label = L10n.string("common.refresh", "Refresh"),
                             active = false,
                             icon = Icons.Outlined.Refresh,
                             onClick = onRequestKeyframe,
@@ -263,21 +269,25 @@ fun SessionMenuHandle(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             QuickToggleTile(
-                                label = "Keymap",
+                                label = L10n.string("mobile.keymap.title", "Keymap"),
                                 active = state.keymapOverlayEnabled,
                                 icon = Icons.Outlined.SportsEsports,
                                 onClick = onToggleKeymapOverlay,
                                 modifier = Modifier.weight(1f).testTag("menu_keymap_toggle"),
                             )
                             QuickToggleTile(
-                                label = "Edit Pad",
+                                label = L10n.string("mobile.keymap.edit_layout", "Edit Layout"),
                                 active = state.keymapEditMode,
                                 icon = Icons.Outlined.Tune,
                                 onClick = onEditKeymapLayout,
                                 modifier = Modifier.weight(1f).testTag("menu_keymap_edit"),
                             )
                             QuickToggleTile(
-                                label = if (state.pointerCaptured) "Locked" else "Capture",
+                                label = if (state.pointerCaptured) {
+                                    L10n.string("common.locked", "Locked")
+                                } else {
+                                    L10n.string("mobile.session.lock_mouse_pointer", "Lock mouse")
+                                },
                                 active = state.pointerCaptured,
                                 icon = Icons.Outlined.Mouse,
                                 onClick = onTogglePointerCapture,
@@ -287,13 +297,17 @@ fun SessionMenuHandle(
                     }
 
                     // Power-User Tools grid (capability-gated)
-                    Text("POWER TOOLS", style = VersyxMonoStyles.MicroBadge, color = VersyxColors.TextMuted)
+                    Text(
+                        L10n.string("mobile.session.section_tools", "Tools").uppercase(),
+                        style = VersyxMonoStyles.MicroBadge,
+                        color = VersyxColors.TextMuted,
+                    )
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         QuickToggleTile(
-                            label = "Display",
+                            label = L10n.string("mobile.session.section_display", "Display"),
                             active = state.showDisplaySheet,
                             icon = Icons.Outlined.DesktopWindows,
                             onClick = onOpenDisplaySheet,
@@ -301,7 +315,7 @@ fun SessionMenuHandle(
                         )
                         if (caps == null || caps.filesAllowed || caps.fileBrowserAllowed) {
                             QuickToggleTile(
-                                label = "Files",
+                                label = L10n.string("mobile.session.files_and_browser", "Files"),
                                 active = state.showFileBrowserSheet,
                                 icon = Icons.Outlined.FolderOpen,
                                 onClick = onOpenFileBrowserSheet,
@@ -310,7 +324,7 @@ fun SessionMenuHandle(
                         }
                         if (caps?.remoteShellAllowed == true) {
                             QuickToggleTile(
-                                label = "Shell",
+                                label = L10n.string("mobile.session.remote_shell", "Shell"),
                                 active = state.shellOpen,
                                 icon = Icons.Outlined.Terminal,
                                 onClick = onOpenShellDrawer,
@@ -396,7 +410,11 @@ fun SessionMenuHandle(
                         }
                     }
 
-                    Text("INPUT MODE", style = VersyxMonoStyles.MicroBadge, color = VersyxColors.TextMuted)
+                    Text(
+                        L10n.string("mobile.session.touch_mode", "Touch mode").uppercase(),
+                        style = VersyxMonoStyles.MicroBadge,
+                        color = VersyxColors.TextMuted,
+                    )
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         MobileInputMode.entries.forEach { mode ->
                             SegmentOption(
@@ -408,7 +426,11 @@ fun SessionMenuHandle(
                         }
                     }
 
-                    Text("VIEWPORT SCALE", style = VersyxMonoStyles.MicroBadge, color = VersyxColors.TextMuted)
+                    Text(
+                        L10n.string("mobile.session.section_display", "Display").uppercase(),
+                        style = VersyxMonoStyles.MicroBadge,
+                        color = VersyxColors.TextMuted,
+                    )
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         ViewportScaleMode.entries.forEach { mode ->
                             SegmentOption(
@@ -420,7 +442,11 @@ fun SessionMenuHandle(
                         }
                     }
 
-                    Text("VIDEO CODEC", style = VersyxMonoStyles.MicroBadge, color = VersyxColors.TextMuted)
+                    Text(
+                        L10n.string("mobile.session.video_codec", "Video codec").uppercase(),
+                        style = VersyxMonoStyles.MicroBadge,
+                        color = VersyxColors.TextMuted,
+                    )
                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         listOf(
                             VideoCodecPreference.AUTO to "Auto",
@@ -520,6 +546,9 @@ private fun QuickToggleTile(
                 text = label,
                 style = VersyxMonoStyles.MicroBadge,
                 color = if (active) VersyxColors.TextPrimary else VersyxColors.TextMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.Center,
             )
         }
     }
@@ -542,7 +571,12 @@ private fun SegmentOption(
             text = label,
             style = MaterialTheme.typography.bodySmall,
             color = if (selected) VersyxColors.TextPrimary else VersyxColors.TextMuted,
-            modifier = Modifier.padding(vertical = 6.dp, horizontal = 6.dp),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.Center,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 6.dp, horizontal = 6.dp),
         )
     }
 }

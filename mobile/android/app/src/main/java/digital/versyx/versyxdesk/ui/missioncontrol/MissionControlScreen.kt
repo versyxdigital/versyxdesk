@@ -96,14 +96,14 @@ fun MissionControlScreen(
             titleContentColor = VersyxColors.TextPrimary,
             textContentColor = VersyxColors.TextSecondary,
             shape = RoundedCornerShape(VersyxRadius.Card),
-            title = { Text("Delete ${victim.name}?") },
+            title = { Text(L10n.string("mobile.hosts.remove_title", "Remove PC?")) },
             text = {
                 Text(
-                    text = if (victim.hasSecrets()) {
-                        "This permanently removes ${victim.hostname}:${victim.port} along with its saved credentials and SSH keys from this device."
-                    } else {
-                        "Remove ${victim.hostname}:${victim.port} from Mission Control?"
-                    },
+                    text = L10n.stringFmt(
+                        "mobile.hosts.remove_message",
+                        mapOf("name" to victim.name),
+                        "This removes ${victim.name} and its saved credentials from this device.",
+                    ),
                     style = MaterialTheme.typography.bodySmall,
                 )
             },
@@ -114,12 +114,12 @@ fun MissionControlScreen(
                         onDeleteTarget(victim)
                     },
                 ) {
-                    Text("Delete", color = VersyxColors.AccentError)
+                    Text(L10n.string("common.delete", "Delete"), color = VersyxColors.AccentError)
                 }
             },
             dismissButton = {
                 TextButton(onClick = { pendingDeleteTarget = null }) {
-                    Text("Cancel", color = VersyxColors.TextSecondary)
+                    Text(L10n.string("common.cancel", "Cancel"), color = VersyxColors.TextSecondary)
                 }
             },
         )

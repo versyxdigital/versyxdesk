@@ -117,10 +117,10 @@ fun FileBrowserSheet(
                         newFolderName = ""
                         showNewFolderDialog = false
                     },
-                ) { Text("Create", color = VersyxColors.AccentLive) }
+                ) { Text(L10n.string("common.create", "Create"), color = VersyxColors.AccentLive) }
             },
             dismissButton = {
-                TextButton(onClick = { showNewFolderDialog = false }) { Text("Cancel", color = VersyxColors.TextSecondary) }
+                TextButton(onClick = { showNewFolderDialog = false }) { Text(L10n.string("common.cancel", "Cancel"), color = VersyxColors.TextSecondary) }
             },
         )
     }
@@ -147,10 +147,10 @@ fun FileBrowserSheet(
                         }
                         renamingEntry = null
                     },
-                ) { Text("Rename", color = VersyxColors.AccentLive) }
+                ) { Text(L10n.string("common.rename", "Rename"), color = VersyxColors.AccentLive) }
             },
             dismissButton = {
-                TextButton(onClick = { renamingEntry = null }) { Text("Cancel", color = VersyxColors.TextSecondary) }
+                TextButton(onClick = { renamingEntry = null }) { Text(L10n.string("common.cancel", "Cancel"), color = VersyxColors.TextSecondary) }
             },
         )
     }
@@ -169,10 +169,10 @@ fun FileBrowserSheet(
                         }
                         deletingEntry = null
                     },
-                ) { Text("Delete", color = VersyxColors.AccentError) }
+                ) { Text(L10n.string("common.delete", "Delete"), color = VersyxColors.AccentError) }
             },
             dismissButton = {
-                TextButton(onClick = { deletingEntry = null }) { Text("Cancel", color = VersyxColors.TextSecondary) }
+                TextButton(onClick = { deletingEntry = null }) { Text(L10n.string("common.cancel", "Cancel"), color = VersyxColors.TextSecondary) }
             },
         )
     }

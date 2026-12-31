@@ -195,7 +195,7 @@ class MissionControlViewModel(
         val normalizedFp = target.pinnedCertSha256?.takeIf { it.isNotBlank() }?.let { raw ->
             runCatching { coreBridge.normalizeCertFingerprint(raw) }
                 .onFailure { err ->
-                    _uiState.update { it.copy(errorBanner = err.message ?: "Invalid SHA-256 fingerprint.") }
+                    _uiState.update { it.copy(errorBanner = err.message ?: "Invalid certificate fingerprint.") }
                 }
                 .getOrNull() ?: return false
         }
@@ -306,7 +306,7 @@ class MissionControlViewModel(
                         _uiState.update {
                             it.copy(
                                 pendingCompanionPairing = parsed.pairing,
-                                statusBanner = "AI Co-Pilot Companion pairing detected for ${parsed.pairing.name ?: parsed.pairing.host} (Milestone 27).",
+                                statusBanner = "AI Co-Pilot pairing detected for ${parsed.pairing.name ?: parsed.pairing.host}.",
                             )
                         }
                     }

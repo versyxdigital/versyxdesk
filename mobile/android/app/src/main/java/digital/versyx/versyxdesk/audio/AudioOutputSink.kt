@@ -17,51 +17,52 @@ interface AudioOutputSink : Closeable {
 
 class OboeAudioSink : AudioOutputSink {
     override val backendName: String = "Oboe"
+    private val lock = Any()
     private var handle: Long = if (OboeNativeBridge.isAvailable()) {
         OboeNativeBridge.nativeCreate()
     } else {
         0L
     }
 
-    override fun start(): Boolean {
+    override fun start(): Boolean = synchronized(lock) {
         val h = handle
         if (h == 0L) return false
-        return OboeNativeBridge.nativeStart(h)
+        OboeNativeBridge.nativeStart(h)
     }
 
-    override fun stop() {
+    override fun stop() = synchronized(lock) {
         val h = handle
         if (h != 0L) {
             OboeNativeBridge.nativeStop(h)
         }
     }
 
-    override fun writePcm(samples: FloatArray, count: Int): Int {
+    override fun writePcm(samples: FloatArray, count: Int): Int = synchronized(lock) {
         val h = handle
         if (h == 0L || count <= 0) return 0
-        return OboeNativeBridge.nativeWritePcm(h, samples, minOf(count, samples.size))
+        OboeNativeBridge.nativeWritePcm(h, samples, minOf(count, samples.size))
     }
 
-    override fun setGain(gain: Float) {
+    override fun setGain(gain: Float) = synchronized(lock) {
         val h = handle
         if (h != 0L) {
             OboeNativeBridge.nativeSetGain(h, gain.coerceIn(0f, 1f))
         }
     }
 
-    override fun flush() {
+    override fun flush() = synchronized(lock) {
         val h = handle
         if (h != 0L) {
             OboeNativeBridge.nativeFlush(h)
         }
     }
 
-    override fun queuedFrames(): Int {
+    override fun queuedFrames(): Int = synchronized(lock) {
         val h = handle
-        return if (h != 0L) OboeNativeBridge.nativeGetQueuedFrames(h) else 0
+        if (h != 0L) OboeNativeBridge.nativeGetQueuedFrames(h) else 0
     }
 
-    override fun close() {
+    override fun close() = synchronized(lock) {
         val h = handle
         handle = 0L
         if (h != 0L) {

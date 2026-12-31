@@ -435,6 +435,12 @@ public final class MissionControlStore: ObservableObject {
         }
     }
 
+    /// Clears any unconsumed pairing link drafts from RAM whenever the local Vault locks.
+    public func clearPendingPairingsOnLock() {
+        pendingHostPairing = nil
+        pendingCompanionNotice = nil
+    }
+
     // MARK: - .vxdbackup Apply (Merge / Replace)
 
     public func applyBackupImport(_ bundle: BackupImportBundle, mode: BackupImportModeChoice) throws -> Int {

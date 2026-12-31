@@ -95,4 +95,38 @@ final class MobileAudioPlayerTests: XCTestCase {
         player.stop()
         player.flushPendingLifecycleForTesting()
     }
+
+    func testPauseForBackgroundDropsPacketsAndResumeRestoresDecoding() {
+        let spy = SpyOpusDecoder()
+        let ring = AudioRingBuffer(capacitySamples: 65_536, prerollSamples: AudioRingBuffer.opusFrameSamples * 2)
+        let player = MobileAudioPlayer(opusDecoder: spy, ringBuffer: ring)
+
+        player.start()
+        player.flushPendingLifecycleForTesting()
+
+        player.pauseForBackground()
+        player.flushPendingLifecycleForTesting()
+        // Packets arriving while backgrounded must be dropped cleanly (zero queue growth).
+        player.enqueue(.opus(seq: 1, payload: Data([0xFC, 0x01])))
+
+        let bgExp = expectation(description: "Drain backgrounded audio queue")
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.1) { bgExp.fulfill() }
+        wait(for: [bgExp], timeout: 1.0)
+        XCTAssertEqual(spy.decodedFrames, 0)
+        XCTAssertEqual(ring.availableToRead, 0)
+
+        // Foreground return resumes playback cleanly.
+        player.resumeIfNeeded()
+        player.flushPendingLifecycleForTesting()
+        player.enqueue(.opus(seq: 2, payload: Data([0xFC, 0x02])))
+
+        let fgExp = expectation(description: "Drain foreground audio queue")
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.15) { fgExp.fulfill() }
+        wait(for: [fgExp], timeout: 1.0)
+        XCTAssertEqual(spy.decodedFrames, 1)
+        XCTAssertEqual(ring.availableToRead, AudioRingBuffer.opusFrameSamples)
+
+        player.stop()
+        player.flushPendingLifecycleForTesting()
+    }
 }

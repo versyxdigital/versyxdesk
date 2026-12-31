@@ -91,7 +91,8 @@ class MobileAudioPlayer(
         if (!started.get() || muted.get() || focusState == AudioFocusState.LOST) return
         val activeSink = sink ?: return
 
-        // Trim jitter buffer if queued playback exceeds 140 ms (6,720 frames @ 48 kHz).
+        // Safety backstop: let Oboe's smooth 140 ms -> 35 ms trim run first, and only hard-flush
+        // if queued audio exceeds 250 ms (12,000 frames @ 48 kHz), e.g. on AudioTrack fallback.
         if (activeSink.queuedFrames() > MAX_QUEUED_FRAMES_48K) {
             activeSink.flush()
             jitterTrimsPerformed.incrementAndGet()
@@ -104,19 +105,27 @@ class MobileAudioPlayer(
                     ?.also { opusDecoder = it }
                     ?: return
 
-                if (lastOpusSeq >= 0 && packet.seq > lastOpusSeq + 1) {
-                    val missing = (packet.seq - lastOpusSeq - 1)
-                        .coerceAtMost(MAX_CONSECUTIVE_PLC_FRAMES.toLong())
-                        .toInt()
-                    repeat(missing) {
-                        val plc = runCatching { decoder.decodePlc() }.getOrNull()
-                        if (plc != null && plc.isNotEmpty()) {
-                            activeSink.writePcm(plc, plc.size)
-                            plcFramesGenerated.incrementAndGet()
+                val seq = packet.seq and 0xFFFF_FFFFL
+                if (lastOpusSeq >= 0L) {
+                    val delta = (seq - lastOpusSeq) and 0xFFFF_FFFFL
+                    if (delta == 0L || delta > 0x7FFF_FFFFL) {
+                        // Duplicate or late out-of-order packet: drop quietly without rewinding.
+                        return
+                    }
+                    if (delta in 2L..(MAX_CONSECUTIVE_PLC_FRAMES + 1).toLong()) {
+                        val missing = (delta - 1L).toInt()
+                        repeat(missing) {
+                            val plc = runCatching { decoder.decodePlc() }.getOrNull()
+                            if (plc != null && plc.isNotEmpty()) {
+                                activeSink.writePcm(plc, plc.size)
+                                plcFramesGenerated.incrementAndGet()
+                            }
                         }
+                    } else if (delta > (MAX_CONSECUTIVE_PLC_FRAMES + 1).toLong()) {
+                        runCatching { decoder.reset() }
                     }
                 }
-                lastOpusSeq = packet.seq
+                lastOpusSeq = seq
                 val decoded = runCatching { decoder.decodeFrame(packet.payload) }.getOrNull()
                 if (decoded != null && decoded.isNotEmpty()) {
                     activeSink.writePcm(decoded, decoded.size)
@@ -154,7 +163,7 @@ class MobileAudioPlayer(
 
     companion object {
         const val MAX_CONSECUTIVE_PLC_FRAMES = 3
-        const val MAX_QUEUED_FRAMES_48K = 6_720 // 140 ms @ 48 kHz
+        const val MAX_QUEUED_FRAMES_48K = 12_000 // 250 ms @ 48 kHz (above Oboe's 140 ms smooth trim)
         const val DUCK_MULTIPLIER = 0.25f
     }
 }

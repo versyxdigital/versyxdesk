@@ -16,7 +16,7 @@ val LocalL10nLocale = compositionLocalOf { "en" }
 
 /**
  * Reactive localization facade backed by VersyxDesk's shared 12-locale `versyxdesk-core::i18n`
- * catalog (`2,831` keys including all 76 `mobile.*` keys and CLDR 4-form Slavic plurals).
+ * catalog (`3,181` keys including all 425 `mobile.*` keys and CLDR 4-form Slavic plurals).
  */
 object L10n {
     @Volatile

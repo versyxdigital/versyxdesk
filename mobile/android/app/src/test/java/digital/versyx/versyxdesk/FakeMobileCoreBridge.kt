@@ -298,9 +298,10 @@ class FakeDesktopSessionHandle(
 }
 
 class FakeCompanionClientHandle : CompanionClientHandle {
-    var summaryResponseJson: String = """{"desktopVersion":"0.2.3","desktopName":"Workstation","vaultLocked":false,"hosts":[],"sessions":[],"activeRuns":[],"pendingApprovals":[],"recentAlerts":[]}"""
-    var threadsResponseJson: String = """{"threads":[]}"""
-    var playbooksResponseJson: String = """{"playbooks":[]}"""
+    var summaryResponseJson: String = """{"desktopVersion":"0.3.0","desktopName":"Workstation","vaultLocked":false,"hosts":[],"sessions":[],"activeRuns":[],"pendingApprovals":[],"recentAlerts":[]}"""
+    var threadsResponseJson: String = """[{"id":"thr-1","hostId":"h-1","title":"Build Check","archived":false,"messageCount":2,"updatedAt":"2026-01-01T00:00:00Z"}]"""
+    var playbooksResponseJson: String = """[{"id":"pb-1","name":"Deploy","description":"Run deploy","params":[]}]"""
+    var nextError: Exception? = null
     var resolvedApprovals = mutableListOf<Triple<CompanionApprovalKind, String, Boolean>>()
     var stopAllCalls = 0
     var takeOverSessions = mutableListOf<String>()
@@ -310,7 +311,7 @@ class FakeCompanionClientHandle : CompanionClientHandle {
     override fun meta(): CompanionSessionMetaInfo = CompanionSessionMetaInfo(
         deviceId = "cdev-test01",
         deviceLabel = "Pixel Test",
-        desktopVersion = "0.2.3",
+        desktopVersion = "0.3.0",
         desktopName = "Workstation",
         expiresInSecs = 3600L,
         certSha256Hex = "a".repeat(64),
@@ -324,7 +325,10 @@ class FakeCompanionClientHandle : CompanionClientHandle {
         streamCallbacks = null
     }
 
-    override suspend fun summaryJson(): String = summaryResponseJson
+    override suspend fun summaryJson(): String {
+        nextError?.let { throw it }
+        return summaryResponseJson
+    }
     override suspend fun sessionDetailJson(sessionId: String): String = "{}"
     override suspend fun getSnapshot(sessionId: String, maxWidth: Int?, format: String?, withGrid: Boolean): CompanionSnapshotResult =
         CompanionSnapshotResult(byteArrayOf(0xFF.toByte(), 0xD8.toByte()), "image/jpeg", 1920, 1080, 1L, 1L)
@@ -336,13 +340,13 @@ class FakeCompanionClientHandle : CompanionClientHandle {
     }
     override suspend fun listThreadsJson(hostId: String?, includeArchived: Boolean): String = threadsResponseJson
     override suspend fun createThreadJson(hostId: String, title: String?): String =
-        """{"thread":{"id":"thr-1","hostId":"$hostId","title":"${title ?: "New Thread"}","messages":[]}}"""
+        """{"id":"thr-1","hostId":"$hostId","title":"${title ?: "New Thread"}","messages":[]}"""
     override suspend fun getThreadJson(threadId: String): String =
-        """{"thread":{"id":"$threadId","hostId":"h-1","title":"Thread","messages":[]}}"""
+        """{"id":"$threadId","hostId":"h-1","title":"Thread","messages":[]}"""
     override suspend fun patchThreadJson(threadId: String, title: String?, archived: Boolean?): String = "{}"
     override suspend fun deleteThread(threadId: String) {}
     override suspend fun branchThreadJson(threadId: String, messageId: String, title: String?): String =
-        """{"thread":{"id":"thr-branch","hostId":"h-1","title":"${title ?: "Branch"}","parentThreadId":"$threadId","parentMessageId":"$messageId","messages":[]}}"""
+        """{"id":"thr-branch","hostId":"h-1","title":"${title ?: "Branch"}","parentThreadId":"$threadId","parentMessageId":"$messageId","messages":[]}"""
     override suspend fun sendThreadMessageJson(threadId: String, requestJson: String): String = """{"run":{"runId":"run-1"}}"""
     override suspend fun listPlaybooksJson(hostId: String?): String = playbooksResponseJson
     override suspend fun runPlaybookJson(playbookId: String, requestJson: String): String = """{"ok":true}"""
@@ -440,8 +444,8 @@ class FakeMobileCoreBridge : MobileCoreBridge {
     var customTranslations: MutableMap<Pair<String, String>, String> = mutableMapOf()
     var customImageHashOverride: ((ByteArray) -> String)? = null
 
-    override fun initCore(): String = "0.2.3-test"
-    override fun coreVersion(): String = "0.2.3-test"
+    override fun initCore(): String = "0.3.0-test"
+    override fun coreVersion(): String = "0.3.0-test"
 
     override fun connectSession(
         options: SessionConnectOptions,
@@ -587,7 +591,7 @@ class FakeMobileCoreBridge : MobileCoreBridge {
         }
         return BackupImportData(
             createdAt = "2026-12-29T00:00:00Z",
-            appVersion = "0.2.3",
+            appVersion = "0.3.0",
             hostsCount = env.targets.size,
             hostsWithSecrets = env.targets.count { it.hasSecrets() },
             playbooksCount = 0,

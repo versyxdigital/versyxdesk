@@ -100,10 +100,11 @@ class PhysicalGamepadManager(
         val freeSlot = (0..3).firstOrNull { candidate ->
             slotByDeviceId.values.none { it.slot == candidate }
         } ?: return null
-        slotByDeviceId[deviceId] = SlotState(deviceId = deviceId, slot = freeSlot, name = name)
+        val state = SlotState(deviceId = deviceId, slot = freeSlot, name = name)
+        slotByDeviceId[deviceId] = state
         publishControllers()
         if (isNativeGamepadAvailable()) {
-            emitSlotReport(slotByDeviceId[deviceId]!!, connected = true)
+            emitSlotReport(state, connected = true)
         }
         return freeSlot
     }

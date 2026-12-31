@@ -94,6 +94,24 @@ final class CompanionStoreTests: XCTestCase {
         XCTAssertTrue(store.snapshotsBySession.isEmpty)
         XCTAssertTrue(store.coopBySession.isEmpty)
         XCTAssertTrue(mockDriver2.stopEventsCalled)
+
+        // Reconnect and simulate REST 401 (`CoreBridgeError.authFailed`) -> must also wipe all cached RAM fail-closed
+        let mockDriver3 = MockCompanionClientDriver()
+        bridge.companionDriverFactory = { _ in mockDriver3 }
+        await store.connect(companionId: saved.id)
+        XCTAssertTrue(store.connectionState.isConnected)
+        _ = await store.loadSnapshot(sessionId: "s1")
+        XCTAssertNotNil(store.snapshotsBySession["s1"])
+
+        mockDriver3.nextError = CoreBridgeError.authFailed("HTTP 401 device revoked")
+        await store.refreshSummary()
+        XCTAssertEqual(store.connectionState, .failed(message: "HTTP 401 device revoked"))
+        XCTAssertNil(store.summary)
+        XCTAssertTrue(store.threads.isEmpty)
+        XCTAssertTrue(store.playbooks.isEmpty)
+        XCTAssertTrue(store.snapshotsBySession.isEmpty)
+        XCTAssertTrue(store.coopBySession.isEmpty)
+        XCTAssertTrue(mockDriver3.stopEventsCalled)
     }
 
     @MainActor

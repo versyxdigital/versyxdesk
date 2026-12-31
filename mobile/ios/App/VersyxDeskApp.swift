@@ -23,6 +23,7 @@ struct VersyxDeskApp: App {
     @State private var showRootQRScanner: Bool = false
     @State private var qrScanOriginTab: RootShellTab = .targets
     @State private var pendingScannedQrPayload: String?
+    @State private var pendingLockedDeepLinkUrl: URL?
 
     init() {
         let bridge = UniFfiCoreBridge()
@@ -166,6 +167,10 @@ struct VersyxDeskApp: App {
             }
             .onOpenURL { url in
                 guard url.scheme?.lowercased() == "versyxdesk" else { return }
+                if vault.isLocked {
+                    pendingLockedDeepLinkUrl = url
+                    return
+                }
                 if store.handleIncomingUrl(url), store.pendingHostPairing != nil {
                     selectedTab = .targets
                 }
@@ -184,6 +189,12 @@ struct VersyxDeskApp: App {
                 if locked {
                     showRootQRScanner = false
                     pendingScannedQrPayload = nil
+                    store.clearPendingPairingsOnLock()
+                } else if let deferred = pendingLockedDeepLinkUrl {
+                    pendingLockedDeepLinkUrl = nil
+                    if store.handleIncomingUrl(deferred), store.pendingHostPairing != nil {
+                        selectedTab = .targets
+                    }
                 }
             }
         }
@@ -202,6 +213,7 @@ struct VersyxDeskApp: App {
             activeSession = nil
         }
         vault.onVaultLockedCompanionWipeRequested = {
+            store.clearPendingPairingsOnLock()
             companionStore.handleLocalVaultLocked()
             notificationService.clearDeliveredNotifications()
         }

@@ -68,11 +68,11 @@ VERSYX_KEYSTORE_PASSWORD=... \
 VERSYX_KEY_ALIAS=... \
 VERSYX_KEY_PASSWORD=... \
 gradle -p mobile/android :app:assembleRelease \
-  -PversyxVersionName=0.2.3 -PversyxVersionCode=203 --stacktrace
+  -PversyxVersionName=0.3.0 -PversyxVersionCode=300000 --stacktrace
 
 # Google Play Store App Bundle (.aab with R8 minification & resource shrinking)
 gradle -p mobile/android :app:bundleRelease -PversyxBundle=true \
-  -PversyxVersionName=0.2.3 -PversyxVersionCode=203 --stacktrace
+  -PversyxVersionName=0.3.0 -PversyxVersionCode=300000 --stacktrace
 ```
 
 ### 5. Verify Signatures & 16 KB ELF Page Alignment

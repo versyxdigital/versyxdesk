@@ -28,6 +28,7 @@ struct MissionControlView: View {
     @State private var showVaultSheet: Bool = false
     @State private var showBackupSheet: Bool = false
     @State private var showLanguagePicker: Bool = false
+    @State private var showAboutSheet: Bool = false
     @State private var pendingDeleteHost: SavedHostMetadata?
 
     var body: some View {
@@ -127,6 +128,15 @@ struct MissionControlView: View {
                             } label: {
                                 Label(l10n.tr(.navLanguage, fallback: "Language"), systemImage: "globe")
                             }
+
+                            Button {
+                                showAboutSheet = true
+                            } label: {
+                                Label(
+                                    l10n.tr("help.tab.about", fallback: "About"),
+                                    systemImage: "info.circle"
+                                )
+                            }
                         } label: {
                             Image(systemName: "ellipsis.circle")
                         }
@@ -165,6 +175,12 @@ struct MissionControlView: View {
         }
         .sheet(isPresented: $showLanguagePicker) {
             LanguagePickerSheet(store: store)
+                .environmentObject(l10n)
+                .environmentObject(vault)
+                .environment(\.locale, l10n.swiftUILocale)
+        }
+        .sheet(isPresented: $showAboutSheet) {
+            AboutLicensesSheet()
                 .environmentObject(l10n)
                 .environmentObject(vault)
                 .environment(\.locale, l10n.swiftUILocale)
@@ -213,7 +229,10 @@ struct MissionControlView: View {
                 showVaultSheet = false
                 showBackupSheet = false
                 showLanguagePicker = false
+                showAboutSheet = false
                 pendingDeleteHost = nil
+            } else {
+                consumePendingPairingIfReady()
             }
         }
         .task {
@@ -409,7 +428,7 @@ struct MissionControlView: View {
     }
 
     private func consumePendingPairingIfReady() {
-        guard let draft = store.pendingHostPairing else { return }
+        guard !store.vault.isLocked, let draft = store.pendingHostPairing else { return }
         store.pendingHostPairing = nil
         let existingMatch = store.matchingExistingHost(for: draft)
         editorContext = EditorSheetContext(editingHost: existingMatch, pairingDraft: draft)

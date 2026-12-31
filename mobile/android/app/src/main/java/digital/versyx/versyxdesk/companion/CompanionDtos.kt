@@ -301,27 +301,6 @@ data class CompanionCoopSnapshotDto(
 )
 
 @Serializable
-data class CompanionThreadsEnvelope(
-    val threads: List<CompanionThreadSummaryDto> = emptyList(),
-)
-
-@Serializable
-data class CompanionThreadEnvelope(
-    val thread: CompanionConversationThreadDto,
-)
-
-@Serializable
-data class CompanionPlaybooksEnvelope(
-    val playbooks: List<CompanionPlaybookDto> = emptyList(),
-)
-
-@Serializable
-data class CompanionApprovalsEnvelope(
-    val count: Int = 0,
-    val approvals: List<CompanionApprovalDto> = emptyList(),
-)
-
-@Serializable
 data class CompanionSendMessageRequestDto(
     val sessionId: String? = null,
     val goal: String,

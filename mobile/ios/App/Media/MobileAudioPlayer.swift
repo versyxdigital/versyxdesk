@@ -22,6 +22,7 @@ final class MobileAudioPlayer: @unchecked Sendable {
     private let opusDecoder: OpusDecoderDriverProtocol?
     private let mutedFlag = AtomicBoolFlag(false)
     private let stoppedFlag = AtomicBoolFlag(false)
+    private let backgroundPausedFlag = AtomicBoolFlag(false)
 
     // Accessed strictly on `lifecycleQueue`.
     private var audioEngine: AVAudioEngine?
@@ -54,11 +55,12 @@ final class MobileAudioPlayer: @unchecked Sendable {
 
     func start() {
         stoppedFlag.value = false
+        backgroundPausedFlag.value = false
         lifecycleQueue.async { [weak self] in
             guard let self, !self.isRunning, !self.stoppedFlag.value else { return }
             self.isRunning = true
             self.pausedByInterruption = false
-            if !self.isMuted {
+            if !self.isMuted && !self.backgroundPausedFlag.value {
                 self.configureAudioSession(active: true)
                 _ = self.startEngineOnLifecycleQueue()
             }
@@ -67,6 +69,7 @@ final class MobileAudioPlayer: @unchecked Sendable {
 
     func stop() {
         stoppedFlag.value = true
+        backgroundPausedFlag.value = false
         // Capture `self` strongly for async teardown so `disconnect()` releasing the last
         // reference performs `AVAudioSession.setActive(false)` off `@MainActor` instead of
         // synchronously inside `deinit`.
@@ -83,16 +86,37 @@ final class MobileAudioPlayer: @unchecked Sendable {
         }
     }
 
+    /// Suspends audio engine playback and deactivates `AVAudioSession` when the app moves out of
+    /// foreground so silent audio never drains battery or runs in the background.
+    func pauseForBackground() {
+        backgroundPausedFlag.value = true
+        lifecycleQueue.async { [weak self] in
+            guard let self, self.backgroundPausedFlag.value else { return }
+            let hadActiveEngine = (self.audioEngine != nil)
+            self.tearDownEngineOnLifecycleQueue()
+            self.resetDecoderAndRingBufferSync()
+            if hadActiveEngine {
+                self.configureAudioSession(active: false)
+            }
+        }
+    }
+
     /// Waits for queued `lifecycleQueue` transitions to complete (for deterministic XCTest assertions).
     func flushPendingLifecycleForTesting() {
         lifecycleQueue.sync {}
     }
 
-    /// Re-engages playback when returning to the foreground if an earlier interruption ended
-    /// without `.shouldResume` or media services restarted while backgrounded.
+    /// Re-engages playback when returning to the foreground if backgrounded, if an earlier
+    /// interruption ended without `.shouldResume`, or if media services restarted.
     func resumeIfNeeded() {
+        backgroundPausedFlag.value = false
         lifecycleQueue.async { [weak self] in
-            guard let self, self.isRunning, !self.isMuted else { return }
+            guard let self,
+                  self.isRunning,
+                  !self.isMuted,
+                  !self.stoppedFlag.value,
+                  !self.backgroundPausedFlag.value
+            else { return }
             self.pausedByInterruption = false
             if self.audioEngine?.isRunning != true {
                 self.tearDownEngineOnLifecycleQueue()
@@ -121,7 +145,7 @@ final class MobileAudioPlayer: @unchecked Sendable {
                 if hadActiveEngine {
                     self.configureAudioSession(active: false)
                 }
-            } else if self.isRunning && !self.stoppedFlag.value {
+            } else if self.isRunning && !self.stoppedFlag.value && !self.backgroundPausedFlag.value {
                 self.pausedByInterruption = false
                 self.configureAudioSession(active: true)
                 _ = self.startEngineOnLifecycleQueue()
@@ -131,9 +155,9 @@ final class MobileAudioPlayer: @unchecked Sendable {
 
     /// Feeds incoming Opus or 48 kHz stereo PCM audio packets from Rust off the main thread.
     func enqueue(_ packet: AudioPacketModel) {
-        guard !mutedFlag.value && !stoppedFlag.value else { return }
+        guard !mutedFlag.value && !stoppedFlag.value && !backgroundPausedFlag.value else { return }
         decodeQueue.async { [weak self] in
-            guard let self, !self.mutedFlag.value && !self.stoppedFlag.value else { return }
+            guard let self, !self.mutedFlag.value && !self.stoppedFlag.value && !self.backgroundPausedFlag.value else { return }
             self.decodeOnQueue(packet)
         }
     }
@@ -288,7 +312,9 @@ final class MobileAudioPlayer: @unchecked Sendable {
                       !activeEngine.isRunning,
                       self.isRunning,
                       !self.isMuted,
-                      !self.pausedByInterruption
+                      !self.pausedByInterruption,
+                      !self.backgroundPausedFlag.value,
+                      !self.stoppedFlag.value
                 else { return }
                 self.tearDownEngineOnLifecycleQueue()
                 self.resetDecoderAndRingBufferSync()
@@ -331,7 +357,7 @@ final class MobileAudioPlayer: @unchecked Sendable {
                 guard let self else { return }
                 self.tearDownEngineOnLifecycleQueue()
                 self.resetDecoderAndRingBufferSync()
-                if self.isRunning && !self.isMuted && !self.pausedByInterruption {
+                if self.isRunning && !self.isMuted && !self.pausedByInterruption && !self.backgroundPausedFlag.value && !self.stoppedFlag.value {
                     self.configureAudioSession(active: true)
                     _ = self.startEngineOnLifecycleQueue()
                 }
@@ -366,7 +392,7 @@ final class MobileAudioPlayer: @unchecked Sendable {
             // when iOS omits `.shouldResume` (e.g. after Siri or a transient notification).
             pausedByInterruption = false
             let opts = AVAudioSession.InterruptionOptions(rawValue: rawOpts)
-            if wasPaused && isRunning && !isMuted && opts.contains(.shouldResume) {
+            if wasPaused && isRunning && !isMuted && !backgroundPausedFlag.value && !stoppedFlag.value && opts.contains(.shouldResume) {
                 resetDecoderAndRingBufferSync()
                 configureAudioSession(active: true)
                 _ = startEngineOnLifecycleQueue()
@@ -378,7 +404,7 @@ final class MobileAudioPlayer: @unchecked Sendable {
 
     private func handleRouteChange(rawReason: UInt?) {
         guard let rawReason, let reason = AVAudioSession.RouteChangeReason(rawValue: rawReason) else { return }
-        guard isRunning && !isMuted && !pausedByInterruption else { return }
+        guard isRunning && !isMuted && !pausedByInterruption && !backgroundPausedFlag.value && !stoppedFlag.value else { return }
 
         switch reason {
         case .oldDeviceUnavailable, .newDeviceAvailable:

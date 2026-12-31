@@ -57,13 +57,13 @@ At release time, `ios-testflight`:
 
 ### Build Numbers, Branches & Store Compliance
 
-- **Unsigned PR CI vs. Manual Release:** Pull requests and `develop` pushes run `mobile-ci.yml` (`ios-ci`) with zero Apple signing secrets. Simulator tests use ad-hoc signing (`CODE_SIGN_IDENTITY="-"`) so Keychain XCTests pass without `-34018`, while arm64 device builds run with `CODE_SIGNING_ALLOWED=NO`.
+- **Unsigned PR CI vs. Manual Release:** Pull requests and `develop` pushes run `mobile-ci.yml` (`ios-ci` on `xcode-27` / iOS 27 SDK) with zero Apple signing secrets. Simulator tests use ad-hoc signing (`CODE_SIGN_IDENTITY="-"`) so Keychain XCTests pass without `-34018`, while arm64 device builds run with `CODE_SIGNING_ALLOWED=NO`. Signed releases run `ios-testflight` on `xcode-27` (iOS 27 SDK).
 - **Monotonic Build Numbers:** `mobile-release.yml` sets `CURRENT_PROJECT_VERSION` on both `VersyxDesk` and `VersyxShareExtension` to `base_version_code * 1000 + github.run_number` (where `base_version_code = MAJOR * 10000 + MINOR * 100 + PATCH`, for example `300001`), or uses the optional `build_number_override` input. This prevents TestFlight from rejecting repeat uploads from `develop` or `main`.
 - **Triggering Releases:** Run **Mobile Store Release** manually via `workflow_dispatch` on any branch (select `platform: ios`, `upload_testflight: true`), or push a tag matching `Cargo.toml`'s `[workspace.package].version`: `mobile-ios-vX.Y.Z` (iOS only), `mobile-android-vX.Y.Z` (Android only), or `mobile-vX.Y.Z` (both platforms; optional `-dev.N` / `-rc.N` suffixes supported).
 - **App Store Metadata Included in Repo:**
-  - `ITSAppUsesNonExemptEncryption: false` and Bluetooth/Camera/Face ID/Local Network usage strings in [mobile/ios/App/Info.plist](../mobile/ios/App/Info.plist).
-  - Privacy manifests in both [mobile/ios/App/PrivacyInfo.xcprivacy](../mobile/ios/App/PrivacyInfo.xcprivacy) and [mobile/ios/ShareExtension/PrivacyInfo.xcprivacy](../mobile/ios/ShareExtension/PrivacyInfo.xcprivacy) (`NSPrivacyTracking: false`, zero collected data types).
-  - Opaque 1024×1024 RGB app icon (`AppIcon-1024.png`, zero alpha channel) in [mobile/ios/App/Resources/Assets.xcassets/AppIcon.appiconset/Contents.json](../mobile/ios/App/Resources/Assets.xcassets/AppIcon.appiconset/Contents.json).
+  - `ITSAppUsesNonExemptEncryption: false` and Bluetooth/Camera/Face ID/Local Network usage strings in [mobile/ios/App/Info.plist](../mobile/ios/App/Info.plist) (foreground audio only; `UIBackgroundModes` omitted to comply with Guideline 2.5.4). Because `versyxdesk-mobile-core` bundles third-party open-source TLS/SSH/backup crypto, verify U.S. EAR 15 CFR § 742.15(b) public source notification (and France distribution rules) before App Store submission, or set this flag to `true` and complete App Store Connect's Export Compliance questionnaire.
+  - Privacy manifests in both [mobile/ios/App/PrivacyInfo.xcprivacy](../mobile/ios/App/PrivacyInfo.xcprivacy) (`CA92.1`, `C617.1`, `3B52.1`, `35F9.1`) and [mobile/ios/ShareExtension/PrivacyInfo.xcprivacy](../mobile/ios/ShareExtension/PrivacyInfo.xcprivacy) (`C617.1`, `3B52.1`) declaring `NSPrivacyTracking: false` and zero collected data types.
+  - Bundled `LICENSE`, `NOTICE`, and `THIRD_PARTY_LICENSES_MOBILE.txt` viewable in-app under **About → Licenses**, plus opaque 1024×1024 RGB app icon (`AppIcon-1024.png`, zero alpha channel) in [mobile/ios/App/Resources/Assets.xcassets/AppIcon.appiconset/Contents.json](../mobile/ios/App/Resources/Assets.xcassets/AppIcon.appiconset/Contents.json).
 
 ---
 

@@ -69,7 +69,7 @@ struct CompanionHomeView: View {
             }
         }
         .sheet(isPresented: Binding(
-            get: { companionStore.pendingPairingDraft != nil || showPairManualSheet },
+            get: { !vault.isLocked && (companionStore.pendingPairingDraft != nil || showPairManualSheet) },
             set: { open in
                 if !open {
                     companionStore.pendingPairingDraft = nil
@@ -1082,7 +1082,9 @@ struct CompanionHomeView: View {
             let accessed = url.startAccessingSecurityScopedResource()
             defer { if accessed { url.stopAccessingSecurityScopedResource() } }
             do {
-                let data = try Data(contentsOf: url)
+                let handle = try FileHandle(forReadingFrom: url)
+                defer { try? handle.close() }
+                let data = try handle.read(upToCount: SavedHostSecrets.maxSshPrivateKeyBytes + 1) ?? Data()
                 guard data.count <= SavedHostSecrets.maxSshPrivateKeyBytes else {
                     pairError = l10n.tr(.editorErrKeyTooLarge, fallback: "Private key file is too large (maximum 1 MB).")
                     return

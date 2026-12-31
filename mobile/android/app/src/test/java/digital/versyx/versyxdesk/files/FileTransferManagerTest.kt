@@ -87,5 +87,35 @@ class FileTransferManagerTest {
         // Filename sanitization blocks path traversal and control characters
         assertEquals("secret.txt", FileTransferManager.sanitizeFilename("../../etc/secret.txt"))
         assertEquals("bad_name.bin", FileTransferManager.sanitizeFilename("bad:name.bin"))
+
+        // External share URI validation blocks file:// and own FileProvider/package authorities
+        val pkg = "digital.versyx.versyxdesk"
+        assertTrue(
+            FileTransferManager.validateExternalContentUriParts("content", "com.android.providers.media.documents", pkg),
+        )
+        assertEquals(
+            false,
+            FileTransferManager.validateExternalContentUriParts("file", "", pkg),
+        )
+        assertEquals(
+            false,
+            FileTransferManager.validateExternalContentUriParts("content", "$pkg.fileprovider", pkg),
+        )
+        assertEquals(
+            false,
+            FileTransferManager.validateExternalContentUriParts("content", pkg, pkg),
+        )
+        assertEquals(
+            false,
+            FileTransferManager.validateExternalContentUriParts("content", "0@$pkg.fileprovider", pkg),
+        )
+        assertEquals(
+            false,
+            FileTransferManager.validateExternalContentUriParts("content", "10@$pkg", pkg),
+        )
+        assertEquals(
+            false,
+            FileTransferManager.validateExternalContentUriParts("content", "$pkg.fileprovider:443", pkg),
+        )
     }
 }

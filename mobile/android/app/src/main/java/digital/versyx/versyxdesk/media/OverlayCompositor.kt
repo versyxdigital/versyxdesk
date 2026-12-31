@@ -186,8 +186,9 @@ class OverlayCompositor : Closeable {
     }
 
     fun updateCursor(cursor: RemoteCursorInfo): OverlayCursorState = synchronized(lock) {
-        if (cursor.shapeId == lastCursorShapeId && cursorState != null) {
-            val updated = cursorState!!.copy(
+        val existingCursor = cursorState
+        if (cursor.shapeId == lastCursorShapeId && existingCursor != null) {
+            val updated = existingCursor.copy(
                 visible = cursor.visible,
                 hotspotX = cursor.hotspotX,
                 hotspotY = cursor.hotspotY,

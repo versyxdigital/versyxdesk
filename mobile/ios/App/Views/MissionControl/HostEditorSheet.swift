@@ -843,7 +843,9 @@ struct HostEditorSheet: View {
             let accessed = url.startAccessingSecurityScopedResource()
             defer { if accessed { url.stopAccessingSecurityScopedResource() } }
             do {
-                let data = try Data(contentsOf: url)
+                let handle = try FileHandle(forReadingFrom: url)
+                defer { try? handle.close() }
+                let data = try handle.read(upToCount: SavedHostSecrets.maxSshPrivateKeyBytes + 1) ?? Data()
                 guard data.count <= SavedHostSecrets.maxSshPrivateKeyBytes else {
                     errorMessage = l10n.tr(.editorErrKeyTooLarge, fallback: "Private key file is too large (maximum 1 MB).")
                     return

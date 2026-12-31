@@ -167,7 +167,9 @@ struct FileTransferSheet: View {
             selectedPhotoForUpload = nil
             Task {
                 if let picked = try? await item.loadTransferable(type: PickedMediaFile.self) {
-                    viewModel.uploadLocalFile(url: picked.fileUrl, remoteDir: nil, deleteTempAfterTransfer: true)
+                    if viewModel.uploadLocalFile(url: picked.fileUrl, remoteDir: nil, deleteTempAfterTransfer: true) == nil {
+                        try? FileManager.default.removeItem(at: picked.fileUrl)
+                    }
                 }
             }
         }

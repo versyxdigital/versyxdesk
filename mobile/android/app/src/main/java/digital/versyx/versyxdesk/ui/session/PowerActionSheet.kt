@@ -32,6 +32,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import digital.versyx.versyxdesk.core.L10n
 import digital.versyx.versyxdesk.core.RemotePowerActionKind
 import digital.versyx.versyxdesk.ui.theme.VersyxColors
 import digital.versyx.versyxdesk.ui.theme.VersyxMonoStyles
@@ -58,17 +59,39 @@ fun PowerActionSheet(
 
     pendingConfirm?.let { action ->
         val label = when (action) {
-            RemotePowerActionKind.LOCK -> "Lock Workstation"
-            RemotePowerActionKind.SLEEP -> "Sleep PC"
-            RemotePowerActionKind.RESTART -> "Restart PC"
+            RemotePowerActionKind.LOCK -> L10n.string("mobile.session.power_lock", "Lock")
+            RemotePowerActionKind.SLEEP -> L10n.string("mobile.session.power_sleep", "Sleep")
+            RemotePowerActionKind.RESTART -> L10n.string("common.restart", "Restart")
+        }
+        val confirmMessage = when (action) {
+            RemotePowerActionKind.LOCK -> L10n.stringFmt(
+                "mobile.session.power_confirm_lock",
+                mapOf("host" to hostName),
+                "This will lock $hostName.",
+            )
+            RemotePowerActionKind.SLEEP -> L10n.stringFmt(
+                "mobile.session.power_confirm_sleep",
+                mapOf("host" to hostName),
+                "This will put $hostName to sleep.",
+            )
+            RemotePowerActionKind.RESTART -> L10n.stringFmt(
+                "mobile.session.power_confirm_restart",
+                mapOf("host" to hostName),
+                "This will restart $hostName.",
+            )
         }
         AlertDialog(
             onDismissRequest = { pendingConfirm = null },
             containerColor = VersyxColors.Surface,
-            title = { Text("Confirm $label?", color = VersyxColors.TextPrimary) },
+            title = {
+                Text(
+                    L10n.stringFmt("mobile.session.power_confirm_action", mapOf("action" to label), "Confirm $label?"),
+                    color = VersyxColors.TextPrimary,
+                )
+            },
             text = {
                 Text(
-                    text = "Execute $label on $hostName now? Active remote sessions may disconnect.",
+                    text = confirmMessage,
                     color = VersyxColors.TextSecondary,
                 )
             },
@@ -85,7 +108,7 @@ fun PowerActionSheet(
             },
             dismissButton = {
                 TextButton(onClick = { pendingConfirm = null }) {
-                    Text("Cancel", color = VersyxColors.TextSecondary)
+                    Text(L10n.string("common.cancel", "Cancel"), color = VersyxColors.TextSecondary)
                 }
             },
         )
@@ -108,13 +131,17 @@ fun PowerActionSheet(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text(
-                text = "Host Controls & Power",
+                text = L10n.string("mobile.session.power_title", "Remote Power"),
                 style = MaterialTheme.typography.titleMedium,
                 color = VersyxColors.TextPrimary,
             )
 
             if (privacyCurtainSupported && privacyCurtainAllowed) {
-                Text("PRIVACY CURTAIN", style = VersyxMonoStyles.MicroBadge, color = VersyxColors.TextMuted)
+                Text(
+                    L10n.string("mobile.session.privacy_curtain", "Privacy curtain").uppercase(),
+                    style = VersyxMonoStyles.MicroBadge,
+                    color = VersyxColors.TextMuted,
+                )
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         text = "Blank physical monitor on host",
@@ -148,7 +175,11 @@ fun PowerActionSheet(
                 HorizontalDivider(color = VersyxColors.Hairline, thickness = 1.dp)
             }
 
-            Text("REMOTE POWER (OWNER ONLY)", style = VersyxMonoStyles.MicroBadge, color = VersyxColors.TextMuted)
+            Text(
+                L10n.string("mobile.session.power_options", "Power options").uppercase(),
+                style = VersyxMonoStyles.MicroBadge,
+                color = VersyxColors.TextMuted,
+            )
             if (!powerActionsAllowed) {
                 Text(
                     text = "Remote power actions aren't available for this connection. Enable them in VersyxDesk Host settings using an Owner access token.",
@@ -164,7 +195,7 @@ fun PowerActionSheet(
                         .fillMaxWidth()
                         .testTag("power_lock_btn"),
                 ) {
-                    Text("Lock Workstation", color = VersyxColors.TextPrimary)
+                    Text(L10n.string("mobile.session.power_lock", "Lock"), color = VersyxColors.TextPrimary)
                 }
                 OutlinedButton(
                     onClick = { pendingConfirm = RemotePowerActionKind.SLEEP },
@@ -174,7 +205,7 @@ fun PowerActionSheet(
                         .fillMaxWidth()
                         .testTag("power_sleep_btn"),
                 ) {
-                    Text("Sleep PC…", color = VersyxColors.AccentWarning)
+                    Text(L10n.string("mobile.session.power_sleep", "Sleep"), color = VersyxColors.AccentWarning)
                 }
                 OutlinedButton(
                     onClick = { pendingConfirm = RemotePowerActionKind.RESTART },
@@ -188,7 +219,7 @@ fun PowerActionSheet(
                         .fillMaxWidth()
                         .testTag("power_restart_btn"),
                 ) {
-                    Text("Restart PC…")
+                    Text(L10n.string("common.restart", "Restart"))
                 }
             }
             Spacer(modifier = Modifier.height(8.dp))

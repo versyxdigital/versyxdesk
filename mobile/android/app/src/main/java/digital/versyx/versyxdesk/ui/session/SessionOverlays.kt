@@ -32,6 +32,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import digital.versyx.versyxdesk.core.L10n
 import digital.versyx.versyxdesk.core.SessionLifecycleState
 import digital.versyx.versyxdesk.ui.theme.VersyxColors
 import digital.versyx.versyxdesk.ui.theme.VersyxMonoStyles
@@ -95,7 +96,11 @@ fun SessionStateOverlay(
                             strokeWidth = 2.dp,
                             color = VersyxColors.TextPrimary,
                         )
-                        Text("Connecting to $hostName", style = MaterialTheme.typography.titleMedium, color = VersyxColors.TextPrimary)
+                        Text(
+                            L10n.stringFmt("common.connecting_host", mapOf("host" to hostName), "Connecting to $hostName"),
+                            style = MaterialTheme.typography.titleMedium,
+                            color = VersyxColors.TextPrimary,
+                        )
                         Text("Establishing a secure connection…", style = MaterialTheme.typography.bodySmall, color = VersyxColors.TextMuted)
                         Spacer(modifier = Modifier.height(4.dp))
                         OutlinedButton(
@@ -103,7 +108,7 @@ fun SessionStateOverlay(
                             shape = RoundedCornerShape(VersyxRadius.Control),
                             border = BorderStroke(1.dp, VersyxColors.Hairline),
                         ) {
-                            Text("Cancel", color = VersyxColors.TextSecondary)
+                            Text(L10n.string("common.cancel", "Cancel"), color = VersyxColors.TextSecondary)
                         }
                     }
 
@@ -118,9 +123,18 @@ fun SessionStateOverlay(
                             }
                         }
                         Text("KNOCK TO CONNECT", style = VersyxMonoStyles.MicroBadge, color = VersyxColors.AccentWarning)
-                        Text("Waiting for approval on $hostName", style = MaterialTheme.typography.titleMedium, color = VersyxColors.TextPrimary, textAlign = TextAlign.Center)
                         Text(
-                            text = "Approve the incoming connection prompt on the Windows Host Card (${remainingSecs}s remaining).",
+                            L10n.string("mobile.session.waiting_approval", "Waiting for approval on $hostName"),
+                            style = MaterialTheme.typography.titleMedium,
+                            color = VersyxColors.TextPrimary,
+                            textAlign = TextAlign.Center,
+                        )
+                        Text(
+                            text = L10n.stringFmt(
+                                "mobile.session.waiting_approval_body",
+                                mapOf("host" to hostName),
+                                "Approval is required on $hostName. Approve this connection on the PC to continue.",
+                            ) + " (${remainingSecs}s)",
                             style = MaterialTheme.typography.bodySmall,
                             color = VersyxColors.TextMuted,
                             textAlign = TextAlign.Center,
@@ -131,7 +145,7 @@ fun SessionStateOverlay(
                             shape = RoundedCornerShape(VersyxRadius.Control),
                             border = BorderStroke(1.dp, VersyxColors.HairlineStrong),
                         ) {
-                            Text("Cancel", color = VersyxColors.TextPrimary)
+                            Text(L10n.string("common.cancel", "Cancel"), color = VersyxColors.TextPrimary)
                         }
                     }
 
@@ -142,7 +156,14 @@ fun SessionStateOverlay(
                             color = VersyxColors.AccentWarning,
                         )
                         Text(
-                            text = "Reconnecting (${lifecycleState.attempt}/${lifecycleState.maxAttempts})",
+                            text = L10n.stringFmt(
+                                "mobile.session.reconnecting_attempt",
+                                mapOf(
+                                    "attempt" to lifecycleState.attempt.toString(),
+                                    "max" to lifecycleState.maxAttempts.toString(),
+                                ),
+                                "Reconnecting (${lifecycleState.attempt}/${lifecycleState.maxAttempts})",
+                            ),
                             style = MaterialTheme.typography.titleMedium,
                             color = VersyxColors.TextPrimary,
                         )
@@ -166,7 +187,7 @@ fun SessionStateOverlay(
                                     contentColor = VersyxColors.TextPrimary,
                                 ),
                             ) {
-                                Text("Retry Now")
+                                Text(L10n.string("mobile.session.retry_now", "Retry Now"))
                             }
                             OutlinedButton(
                                 onClick = onDisconnect,
@@ -174,13 +195,17 @@ fun SessionStateOverlay(
                                 shape = RoundedCornerShape(VersyxRadius.Control),
                                 border = BorderStroke(1.dp, VersyxColors.Hairline),
                             ) {
-                                Text("Disconnect", color = VersyxColors.TextSecondary)
+                                Text(L10n.string("common.disconnect", "Disconnect"), color = VersyxColors.TextSecondary)
                             }
                         }
                     }
 
                     is SessionLifecycleState.Disconnected -> {
-                        Text("Disconnected", style = MaterialTheme.typography.titleMedium, color = VersyxColors.AccentError)
+                        Text(
+                            L10n.string("common.disconnected", "Disconnected"),
+                            style = MaterialTheme.typography.titleMedium,
+                            color = VersyxColors.AccentError,
+                        )
                         Text(
                             text = lifecycleState.reason ?: "Remote session closed.",
                             style = MaterialTheme.typography.bodySmall,
@@ -196,7 +221,7 @@ fun SessionStateOverlay(
                                 contentColor = VersyxColors.TextPrimary,
                             ),
                         ) {
-                            Text("Back to Mission Control")
+                            Text(L10n.string("common.mission_control", "Mission Control"))
                         }
                     }
 

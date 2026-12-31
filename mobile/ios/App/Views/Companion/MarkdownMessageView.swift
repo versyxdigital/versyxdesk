@@ -222,7 +222,10 @@ private struct MarkdownCodeBlockView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
-                Text(language?.isEmpty == false ? language! : l10n.tr(.commonCode, fallback: "Code"))
+                Text({
+                    if let language, !language.isEmpty { return language }
+                    return l10n.tr(.commonCode, fallback: "Code")
+                }())
                     .font(VersyxTheme.mono(10.5, weight: .medium))
                     .foregroundStyle(.secondary)
                 Spacer()

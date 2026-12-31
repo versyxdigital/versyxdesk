@@ -345,6 +345,7 @@ final class SessionViewModel: ObservableObject {
             setPointerLocked(false)
             videoDecoder?.setBackgrounded(true)
             renderer?.setBackgrounded(true)
+            audioPlayer?.pauseForBackground()
         } else {
             renderer?.setBackgrounded(false)
             videoDecoder?.setBackgrounded(false)
@@ -1058,7 +1059,9 @@ final class SessionViewModel: ObservableObject {
         guard capabilities.filesAllowed, let driver = sessionDriver else { return nil }
         let transferId = driver.allocateTransferId()
         let filename = url.lastPathComponent
+        let scopedForAttr = url.startAccessingSecurityScopedResource()
         let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.uint64Value ?? 0
+        if scopedForAttr { url.stopAccessingSecurityScopedResource() }
         let item = ActiveTransferItem(id: transferId, filename: filename, isUpload: true, bytesTransferred: 0, totalBytes: size)
         activeTransfers.insert(item, at: 0)
         if deleteTempAfterTransfer {

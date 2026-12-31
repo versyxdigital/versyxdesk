@@ -60,6 +60,7 @@ class FileTransferManager(
     private val sessionProvider: () -> DesktopSessionHandle?,
     private val scope: CoroutineScope,
     private val maxChunkedBytesProvider: () -> Long = { MAX_CHUNKED_FILE_BYTES },
+    private val ownPackageName: String? = null,
 ) : Closeable {
 
     private val _transfers = MutableStateFlow<List<ActiveTransferItem>>(emptyList())
@@ -76,6 +77,9 @@ class FileTransferManager(
         remoteDir: String? = null,
         fallbackName: String? = null,
     ): Long? {
+        if (!validateExternalContentUri(uri, ownPackageName)) {
+            return null
+        }
         val session = sessionProvider() ?: return null
         val transferId = session.allocateTransferId()
         val displayName = sanitizeFilename(
@@ -92,14 +96,33 @@ class FileTransferManager(
         )
 
         scope.launch {
-            val stagingDir = File(stagingRootDir, UPLOAD_STAGING_DIR).apply { mkdirs() }
-            val stagedFile = File(stagingDir, "up_${transferId}_$displayName")
+            var stagedTarget: File? = null
             try {
-                val stagedBytes = withContext(Dispatchers.IO) {
-                    copyUriToFileBounded(contentResolver, uri, stagedFile, maxChunkedBytesProvider())
+                val (canonicalTarget, stagedBytes) = withContext(Dispatchers.IO) {
+                    val stagingDir = File(stagingRootDir, UPLOAD_STAGING_DIR).apply { mkdirs() }
+                    val candidate = File(stagingDir, "up_${transferId}_$displayName")
+                    val canonicalRoot = stagingDir.canonicalFile
+                    val canonicalFile = candidate.canonicalFile
+                    if (!canonicalFile.path.startsWith(canonicalRoot.path + File.separator)) {
+                        throw SecurityException("Invalid staging path.")
+                    }
+                    val bytes = try {
+                        copyUriToFileBounded(
+                            contentResolver = contentResolver,
+                            uri = uri,
+                            dest = canonicalFile,
+                            maxBytes = maxChunkedBytesProvider(),
+                            ownPackageName = ownPackageName,
+                        )
+                    } catch (t: Throwable) {
+                        runCatching { canonicalFile.delete() }
+                        throw t
+                    }
+                    canonicalFile to bytes
                 }
+                stagedTarget = canonicalTarget
                 if (isCancelled(transferId)) {
-                    stagedFile.delete()
+                    withContext(Dispatchers.IO) { runCatching { canonicalTarget.delete() } }
                     return@launch
                 }
                 updateItem(transferId) {
@@ -107,7 +130,7 @@ class FileTransferManager(
                 }
                 val result = session.uploadFileChunked(
                     transferId = transferId,
-                    localPath = stagedFile.absolutePath,
+                    localPath = canonicalTarget.absolutePath,
                     filename = displayName,
                     remoteDir = remoteDir,
                     relativePath = null,
@@ -132,7 +155,10 @@ class FileTransferManager(
                     )
                 }
             } finally {
-                withContext(Dispatchers.IO) { runCatching { stagedFile.delete() } }
+                val targetToDelete = stagedTarget
+                if (targetToDelete != null) {
+                    withContext(Dispatchers.IO) { runCatching { targetToDelete.delete() } }
+                }
             }
         }
         return transferId
@@ -420,12 +446,61 @@ class FileTransferManager(
                 }
             }.getOrNull() ?: uri.lastPathSegment
 
+        const val MAX_SHARED_FILE_BATCH = 16
+
+        /**
+         * Validates an external share or picker [Uri]: requires `content://` scheme with a
+         * non-blank authority and rejects this app's own `FileProvider` / package authority
+         * so untrusted intents can never coerce VersyxDesk into exfiltrating private app files.
+         */
+        fun validateExternalContentUri(uri: Uri, ownPackageName: String?): Boolean =
+            validateExternalContentUriParts(uri.scheme, uri.authority, ownPackageName)
+
+        internal fun validateExternalContentUriParts(
+            scheme: String?,
+            authority: String?,
+            ownPackageName: String?,
+        ): Boolean {
+            if (!ContentResolver.SCHEME_CONTENT.equals(scheme, ignoreCase = true)) {
+                return false
+            }
+            val rawAuth = authority?.trim().orEmpty()
+            // Fail closed on multi-user `userId@authority` prefixes which ContentResolver strips
+            // before dispatching to the provider (e.g. `0@digital.versyx.versyxdesk.fileprovider`).
+            if (rawAuth.isEmpty() || rawAuth.contains('@')) return false
+            val hostAuth = rawAuth.substringAfterLast('@').substringBefore(':').trim()
+            if (hostAuth.isEmpty()) return false
+            val pkg = ownPackageName?.trim().orEmpty()
+            if (pkg.isNotEmpty()) {
+                if (hostAuth.equals(pkg, ignoreCase = true) ||
+                    hostAuth.equals("$pkg.fileprovider", ignoreCase = true) ||
+                    hostAuth.startsWith("$pkg.", ignoreCase = true)
+                ) {
+                    return false
+                }
+            }
+            return true
+        }
+
+        /** Removes orphaned temporary upload staging files left behind by interrupted sessions. */
+        fun pruneStaleStagingFiles(stagingRootDir: File) {
+            val stagingDir = File(stagingRootDir, UPLOAD_STAGING_DIR)
+            if (!stagingDir.isDirectory) return
+            stagingDir.listFiles()?.forEach { f ->
+                runCatching { if (f.isFile) f.delete() }
+            }
+        }
+
         internal fun copyUriToFileBounded(
             contentResolver: ContentResolver,
             uri: Uri,
             dest: File,
             maxBytes: Long,
+            ownPackageName: String? = null,
         ): Long {
+            if (!validateExternalContentUri(uri, ownPackageName)) {
+                throw SecurityException("Unsupported or restricted file URI.")
+            }
             val input = contentResolver.openInputStream(uri)
                 ?: throw IOException("Unable to read selected file.")
             var total = 0L

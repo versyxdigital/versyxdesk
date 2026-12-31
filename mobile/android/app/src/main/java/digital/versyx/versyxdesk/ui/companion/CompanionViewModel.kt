@@ -2,21 +2,17 @@ package digital.versyx.versyxdesk.ui.companion
 
 import digital.versyx.versyxdesk.companion.CompanionAgentRunDto
 import digital.versyx.versyxdesk.companion.CompanionApprovalDto
-import digital.versyx.versyxdesk.companion.CompanionApprovalsEnvelope
 import digital.versyx.versyxdesk.companion.CompanionConversationThreadDto
 import digital.versyx.versyxdesk.companion.CompanionCoopBoardDto
 import digital.versyx.versyxdesk.companion.CompanionCoopSnapshotDto
 import digital.versyx.versyxdesk.companion.CompanionHostDto
 import digital.versyx.versyxdesk.companion.CompanionJson
 import digital.versyx.versyxdesk.companion.CompanionPlaybookDto
-import digital.versyx.versyxdesk.companion.CompanionPlaybooksEnvelope
 import digital.versyx.versyxdesk.companion.CompanionRunPlaybookRequestDto
 import digital.versyx.versyxdesk.companion.CompanionSendMessageRequestDto
 import digital.versyx.versyxdesk.companion.CompanionSessionDto
 import digital.versyx.versyxdesk.companion.CompanionSummaryDto
-import digital.versyx.versyxdesk.companion.CompanionThreadEnvelope
 import digital.versyx.versyxdesk.companion.CompanionThreadSummaryDto
-import digital.versyx.versyxdesk.companion.CompanionThreadsEnvelope
 import digital.versyx.versyxdesk.companion.CompanionWatcherAlertDto
 import digital.versyx.versyxdesk.companion.CompanionWsApprovalsDto
 import digital.versyx.versyxdesk.companion.CompanionWsBoardUpdateDto
@@ -48,11 +44,13 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.builtins.ListSerializer
 import java.io.Closeable
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import java.util.UUID
 
 enum class CompanionConnectionState {
     IDLE,
@@ -78,12 +76,22 @@ data class CompanionUiState(
     val coopBoardBySessionId: Map<String, CompanionCoopBoardDto> = emptyMap(),
     val recentAlerts: List<CompanionWatcherAlertDto> = emptyList(),
     val showPlaybooksSheet: Boolean = false,
+    val pendingPairing: ParsedCompanionPairing? = null,
     val statusBanner: String? = null,
     val errorBanner: String? = null,
     val vaultLockedReason: String? = null,
 ) {
     val activeBridge: SavedCompanionBridge?
         get() = pairedBridges.firstOrNull { it.id == activeBridgeId } ?: pairedBridges.firstOrNull()
+
+    fun matchingExistingBridge(pairing: ParsedCompanionPairing): SavedCompanionBridge? {
+        val normHost = pairing.host.trim()
+        val normFp = pairing.fingerprint.replace(":", "").trim().lowercase(Locale.ROOT)
+        return pairedBridges.firstOrNull { existing ->
+            (existing.host.equals(normHost, ignoreCase = true) && existing.port == pairing.port) ||
+                (normFp.isNotEmpty() && existing.pinnedCertSha256.equals(normFp, ignoreCase = true))
+        }
+    }
 }
 
 /**
@@ -119,7 +127,13 @@ class CompanionViewModel(
                         nextState = CompanionConnectionState.IDLE,
                         lockReason = null,
                     )
-                    _uiState.update { it.copy(pairedBridges = emptyList(), activeBridgeId = null) }
+                    _uiState.update {
+                        it.copy(
+                            pairedBridges = emptyList(),
+                            activeBridgeId = null,
+                            pendingPairing = null,
+                        )
+                    }
                 } else {
                     val bridges = snap.companions
                     val prevActiveId = _uiState.value.activeBridgeId
@@ -136,11 +150,30 @@ class CompanionViewModel(
         }
     }
 
-    /** Saves a scanned `versyxdesk://companion?...` pairing into Android Keystore Vault and connects. */
+    /** Queues an incoming `versyxdesk://companion?...` pairing draft for explicit user confirmation. */
+    fun receivePairingDraft(pairing: ParsedCompanionPairing) {
+        if (vaultManager.snapshot.value.lockState !is VaultLockState.Unlocked) return
+        _uiState.update { it.copy(activeThread = null, pendingPairing = pairing, errorBanner = null) }
+    }
+
+    fun dismissPendingPairing() {
+        _uiState.update { it.copy(pendingPairing = null) }
+    }
+
+    /** Persists and connects the user-confirmed pending Companion pairing draft. */
+    fun confirmPendingPairing(): Result<SavedCompanionBridge>? {
+        val draft = _uiState.value.pendingPairing ?: return null
+        _uiState.update { it.copy(pendingPairing = null) }
+        return pairFromUri(draft)
+    }
+
+    /** Saves a confirmed `versyxdesk://companion?...` pairing into Android Keystore Vault and connects. */
     fun pairFromUri(pairing: ParsedCompanionPairing): Result<SavedCompanionBridge> {
         val fp = runCatching { coreBridge.normalizeCertFingerprint(pairing.fingerprint) }
             .getOrElse { return Result.failure(it) }
+        val existingId = _uiState.value.matchingExistingBridge(pairing)?.id
         val bridge = SavedCompanionBridge(
+            id = existingId ?: UUID.randomUUID().toString(),
             name = pairing.name?.takeIf { it.isNotBlank() } ?: pairing.host,
             host = pairing.host.trim(),
             port = pairing.port.coerceIn(1, 65535),
@@ -209,12 +242,18 @@ class CompanionViewModel(
                 }
                 val threadsRaw = withContext(ioDispatcher) { client.listThreadsJson(null, false) }
                 val threads = runCatching {
-                    CompanionJson.decodeFromString(CompanionThreadsEnvelope.serializer(), threadsRaw).threads
+                    CompanionJson.decodeFromString(
+                        ListSerializer(CompanionThreadSummaryDto.serializer()),
+                        threadsRaw,
+                    )
                 }.getOrDefault(emptyList())
 
                 val playbooksRaw = withContext(ioDispatcher) { client.listPlaybooksJson(null) }
                 val playbooks = runCatching {
-                    CompanionJson.decodeFromString(CompanionPlaybooksEnvelope.serializer(), playbooksRaw).playbooks
+                    CompanionJson.decodeFromString(
+                        ListSerializer(CompanionPlaybookDto.serializer()),
+                        playbooksRaw,
+                    )
                 }.getOrDefault(emptyList())
 
                 _uiState.update {
@@ -241,7 +280,7 @@ class CompanionViewModel(
         scope.launch {
             runCompanionCall {
                 val raw = withContext(ioDispatcher) { client.getThreadJson(threadId) }
-                val thread = CompanionJson.decodeFromString(CompanionThreadEnvelope.serializer(), raw).thread
+                val thread = CompanionJson.decodeFromString(CompanionConversationThreadDto.serializer(), raw)
                 _uiState.update { it.copy(activeThread = thread) }
                 val matchingSession = _uiState.value.sessions.firstOrNull { it.hostId == thread.hostId }
                 if (matchingSession != null) {
@@ -260,7 +299,7 @@ class CompanionViewModel(
         scope.launch {
             runCompanionCall {
                 val raw = withContext(ioDispatcher) { client.createThreadJson(hostId, title) }
-                val thread = CompanionJson.decodeFromString(CompanionThreadEnvelope.serializer(), raw).thread
+                val thread = CompanionJson.decodeFromString(CompanionConversationThreadDto.serializer(), raw)
                 _uiState.update { it.copy(activeThread = thread) }
                 refreshAll()
             }
@@ -272,7 +311,7 @@ class CompanionViewModel(
         scope.launch {
             runCompanionCall {
                 val raw = withContext(ioDispatcher) { client.branchThreadJson(threadId, messageId, title) }
-                val branched = CompanionJson.decodeFromString(CompanionThreadEnvelope.serializer(), raw).thread
+                val branched = CompanionJson.decodeFromString(CompanionConversationThreadDto.serializer(), raw)
                 _uiState.update {
                     it.copy(
                         activeThread = branched,
@@ -604,14 +643,26 @@ class CompanionViewModel(
                 }
                 refreshAll()
             } catch (e: CoreBridgeException) {
-                if (e.kind == CoreBridgeException.Kind.VAULT_LOCKED) {
-                    handleDesktopVaultLocked(e.message ?: "Desktop Security Vault is locked.")
-                } else {
-                    _uiState.update {
-                        it.copy(
-                            connectionState = CompanionConnectionState.ERROR,
-                            errorBanner = e.message ?: "Unable to connect to Companion Bridge.",
+                when (e.kind) {
+                    CoreBridgeException.Kind.VAULT_LOCKED -> {
+                        handleDesktopVaultLocked(e.message ?: "Desktop Security Vault is locked.")
+                    }
+                    CoreBridgeException.Kind.AUTH_FAILED -> {
+                        wipeSensitiveStateAndDisconnect(
+                            nextState = CompanionConnectionState.ERROR,
+                            lockReason = null,
                         )
+                        _uiState.update {
+                            it.copy(errorBanner = e.message ?: "Companion session unauthorized or revoked.")
+                        }
+                    }
+                    else -> {
+                        _uiState.update {
+                            it.copy(
+                                connectionState = CompanionConnectionState.ERROR,
+                                errorBanner = e.message ?: "Unable to connect to Companion Bridge.",
+                            )
+                        }
                     }
                 }
             } catch (e: Exception) {
@@ -658,10 +709,23 @@ class CompanionViewModel(
         try {
             block()
         } catch (e: CoreBridgeException) {
-            if (e.kind == CoreBridgeException.Kind.VAULT_LOCKED) {
-                handleDesktopVaultLocked(e.message ?: "Desktop Security Vault is locked.")
-            } else {
-                _uiState.update { it.copy(errorBanner = e.message ?: "Companion request failed.") }
+            when (e.kind) {
+                CoreBridgeException.Kind.VAULT_LOCKED -> {
+                    handleDesktopVaultLocked(e.message ?: "Desktop Security Vault is locked.")
+                }
+                CoreBridgeException.Kind.AUTH_FAILED -> {
+                    // Fail closed on HTTP 401 (device revoked / session expired): drop client and wipe RAM.
+                    wipeSensitiveStateAndDisconnect(
+                        nextState = CompanionConnectionState.ERROR,
+                        lockReason = null,
+                    )
+                    _uiState.update {
+                        it.copy(errorBanner = e.message ?: "Companion session unauthorized or revoked.")
+                    }
+                }
+                else -> {
+                    _uiState.update { it.copy(errorBanner = e.message ?: "Companion request failed.") }
+                }
             }
         } catch (e: Exception) {
             _uiState.update { it.copy(errorBanner = e.message ?: "Companion request failed.") }

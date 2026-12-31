@@ -104,15 +104,15 @@ fun RemoteShellDrawer(
                     modifier = Modifier.weight(1f),
                 )
                 if (shellOpen) {
-                    ShellChip(label = "Copy", onClick = onCopyPlainText)
-                    ShellChip(label = "Clear", onClick = onClearTerminal)
-                    ShellChip(label = "End", accent = VersyxColors.AccentError, onClick = onCloseShell)
+                    ShellChip(label = L10n.string("common.copy", "Copy"), onClick = onCopyPlainText)
+                    ShellChip(label = L10n.string("common.clear", "Clear"), onClick = onClearTerminal)
+                    ShellChip(label = L10n.string("common.close", "Close"), accent = VersyxColors.AccentError, onClick = onCloseShell)
                 }
             }
 
             if (!shellAllowed) {
                 Text(
-                    text = statusMessage ?: "Integrated Remote Shell is disabled on the Windows host or requires an Owner token.",
+                    text = statusMessage ?: L10n.string("mobile.session.shell_disabled", "Remote Shell disabled by host."),
                     style = MaterialTheme.typography.bodySmall,
                     color = VersyxColors.TextMuted,
                 )
@@ -185,7 +185,13 @@ fun RemoteShellDrawer(
                     OutlinedTextField(
                         value = commandLine,
                         onValueChange = { commandLine = it },
-                        placeholder = { Text("Enter command…", style = VersyxMonoStyles.Terminal, color = VersyxColors.TextMuted) },
+                        placeholder = {
+                            Text(
+                                L10n.string("mobile.session.shell_placeholder", "Type command…"),
+                                style = VersyxMonoStyles.Terminal,
+                                color = VersyxColors.TextMuted,
+                            )
+                        },
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                         keyboardActions = KeyboardActions(
@@ -210,7 +216,7 @@ fun RemoteShellDrawer(
                             .testTag("shell_command_input"),
                     )
                     ShellChip(
-                        label = "Run",
+                        label = L10n.string("common.send", "Send"),
                         accent = VersyxColors.AccentLive,
                         onClick = {
                             if (shellOpen) {

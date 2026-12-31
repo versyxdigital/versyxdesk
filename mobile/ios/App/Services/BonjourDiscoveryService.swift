@@ -107,7 +107,7 @@ final class BonjourDiscoveryService: ObservableObject {
             }
 
             let displayName = txtDict["name"]?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let finalName = (displayName?.isEmpty == false) ? displayName! : name
+            let finalName: String = if let displayName, !displayName.isEmpty { displayName } else { name }
             let hostVersion = txtDict["ver"] ?? txtDict["v"]
             let certFpPrefix = txtDict["fp"]
             let quicEnabled = txtDict["quic"] != "0"

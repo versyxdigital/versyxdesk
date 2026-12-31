@@ -62,14 +62,24 @@ class MobileAudioPlayerTest {
         assertEquals(0, player.totalPlcFrames)
         assertEquals(1920, sink.writtenSamples)
 
-        // Jump seq=1 -> seq=10 (8 missing frames) -> PLC capped strictly at 3 frames + 1 live frame.
-        player.enqueuePacket(IncomingAudioPacket.Opus(seq = 10, payload = byteArrayOf(4, 5, 6)))
+        // Duplicate seq=1 and late out-of-order seq=0 are dropped quietly without rewinding.
+        player.enqueuePacket(IncomingAudioPacket.Opus(seq = 1, payload = byteArrayOf(1, 2, 3)))
+        player.enqueuePacket(IncomingAudioPacket.Opus(seq = 0, payload = byteArrayOf(1, 2, 3)))
+        assertEquals(1920, sink.writtenSamples)
+
+        // Small gap seq=1 -> seq=5 (3 missing frames) -> 3 PLC frames + 1 live frame.
+        player.enqueuePacket(IncomingAudioPacket.Opus(seq = 5, payload = byteArrayOf(4, 5, 6)))
         assertEquals(3, player.totalPlcFrames)
         assertEquals(1920 * 5, sink.writtenSamples)
 
+        // Large gap seq=5 -> seq=20 (> 3 missing) -> resets decoder and decodes live frame without stale PLC burst.
+        player.enqueuePacket(IncomingAudioPacket.Opus(seq = 20, payload = byteArrayOf(7, 8, 9)))
+        assertEquals(3, player.totalPlcFrames)
+        assertEquals(1920 * 6, sink.writtenSamples)
+
         // Direct RDP 48 kHz PCM packet writes straight through without invoking Opus decoder.
         val pcmBefore = sink.writtenSamples
-        player.enqueuePacket(IncomingAudioPacket.PcmStereo48k(seq = 11, samples = FloatArray(960) { 0.25f }))
+        player.enqueuePacket(IncomingAudioPacket.PcmStereo48k(seq = 21, samples = FloatArray(960) { 0.25f }))
         assertEquals(pcmBefore + 960, sink.writtenSamples)
 
         player.close()
@@ -93,7 +103,7 @@ class MobileAudioPlayerTest {
         player.onFocusStateChanged(AudioFocusState.GAINED)
         assertEquals(0.8f, sink.currentGain, 0.001f)
 
-        // Simulated queued latency > 140 ms triggers jitter trim flush before writing.
+        // Simulated queued latency > 250 ms triggers jitter trim safety flush before writing.
         sink.simulatedQueuedFrames = MobileAudioPlayer.MAX_QUEUED_FRAMES_48K + 500
         player.enqueuePacket(IncomingAudioPacket.PcmStereo48k(seq = 1, samples = FloatArray(16)))
         assertEquals(1, player.totalJitterTrims)

@@ -32,6 +32,7 @@ import androidx.compose.material.icons.outlined.QrCodeScanner
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.SmartToy
 import androidx.compose.material.icons.outlined.Stop
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
@@ -41,6 +42,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -48,6 +50,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.SecureFlagPolicy
 import digital.versyx.versyxdesk.companion.CompanionApprovalDto
 import digital.versyx.versyxdesk.core.L10n
 import digital.versyx.versyxdesk.ui.theme.VersyxColors
@@ -77,6 +81,8 @@ fun CompanionHomeScreen(
     onCreateThread: (hostId: String) -> Unit,
     onOpenPlaybooks: () -> Unit,
     onDismissBanner: () -> Unit,
+    onConfirmPendingPairing: () -> Unit = {},
+    onDismissPendingPairing: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     Column(
@@ -102,14 +108,21 @@ fun CompanionHomeScreen(
                 )
                 val sub = when (state.connectionState) {
                     CompanionConnectionState.CONNECTED ->
-                        state.sessionMeta?.desktopName ?: state.activeBridge?.name ?: "Connected"
-                    CompanionConnectionState.CONNECTING -> "Connecting securely…"
+                        state.sessionMeta?.desktopName ?: state.activeBridge?.name ?: L10n.string("common.connected", "Connected")
+                    CompanionConnectionState.CONNECTING ->
+                        L10n.string("mobile.companion.connecting_desktop", "Connecting securely to your desktop…")
                     CompanionConnectionState.DESKTOP_VAULT_LOCKED ->
                         L10n.string("mobile.companion.desktop_vault_locked", "Desktop Vault Locked")
-                    CompanionConnectionState.ERROR -> "Connection error"
-                    CompanionConnectionState.IDLE -> "Not connected"
+                    CompanionConnectionState.ERROR -> L10n.string("common.disconnected", "Disconnected")
+                    CompanionConnectionState.IDLE -> L10n.string("common.disconnected", "Disconnected")
                 }
-                Text(sub, style = MaterialTheme.typography.bodySmall, color = VersyxColors.TextMuted)
+                Text(
+                    sub,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = VersyxColors.TextMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
             if (state.connectionState == CompanionConnectionState.CONNECTED) {
                 IconButton(onClick = onOpenPlaybooks, modifier = Modifier.testTag("companion_playbooks_btn")) {
@@ -265,7 +278,7 @@ fun CompanionHomeScreen(
                                 shape = RoundedCornerShape(VersyxRadius.Control),
                                 border = BorderStroke(1.dp, VersyxColors.HairlineStrong),
                             ) {
-                                Text("Retry Connection", color = VersyxColors.TextPrimary)
+                                Text(L10n.string("common.retry", "Retry"), color = VersyxColors.TextPrimary)
                             }
                         }
                     }
@@ -362,7 +375,12 @@ fun CompanionHomeScreen(
                         // Threads header + quick create
                         item(key = "hdr_threads") {
                             Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                Text("CONVERSATION THREADS", style = VersyxMonoStyles.MicroBadge, color = VersyxColors.TextMuted, modifier = Modifier.weight(1f))
+                                Text(
+                                    L10n.string("mobile.companion.section_threads", "Threads").uppercase(),
+                                    style = VersyxMonoStyles.MicroBadge,
+                                    color = VersyxColors.TextMuted,
+                                    modifier = Modifier.weight(1f),
+                                )
                                 val defaultHostId = state.sessions.firstOrNull()?.hostId ?: state.hosts.firstOrNull()?.id
                                 if (defaultHostId != null) {
                                     IconButton(onClick = { onCreateThread(defaultHostId) }, modifier = Modifier.size(28.dp)) {
@@ -404,7 +422,11 @@ fun CompanionHomeScreen(
                         // Region Watcher Alerts
                         if (state.recentAlerts.isNotEmpty()) {
                             item(key = "hdr_alerts") {
-                                Text("REGION WATCHER ALERTS", style = VersyxMonoStyles.MicroBadge, color = VersyxColors.TextMuted)
+                                Text(
+                                    L10n.string("mobile.companion.section_alerts", "Region watcher alerts").uppercase(),
+                                    style = VersyxMonoStyles.MicroBadge,
+                                    color = VersyxColors.TextMuted,
+                                )
                             }
                             items(state.recentAlerts.take(10), key = { it.alertId }) { alert ->
                                 Surface(
@@ -426,5 +448,86 @@ fun CompanionHomeScreen(
                 }
             }
         }
+    }
+
+    state.pendingPairing?.let { draft ->
+        val existingMatch = state.matchingExistingBridge(draft)
+        val trimmedHost = draft.host.trim()
+        val isLoopback = trimmedHost.equals("127.0.0.1", ignoreCase = true) ||
+            trimmedHost.equals("localhost", ignoreCase = true) ||
+            trimmedHost == "::1" ||
+            trimmedHost == "[::1]" ||
+            draft.tunnelSsh
+        val cleanFp = draft.fingerprint.replace(":", "").trim().uppercase()
+        val fpPreview = if (cleanFp.length > 16) "${cleanFp.take(16)}…${cleanFp.takeLast(8)}" else cleanFp
+
+        AlertDialog(
+            onDismissRequest = onDismissPendingPairing,
+            properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
+            containerColor = VersyxColors.Surface,
+            titleContentColor = VersyxColors.TextPrimary,
+            textContentColor = VersyxColors.TextSecondary,
+            title = {
+                Text(L10n.string("mobile.companion.pair_desktop", "Pair Desktop"))
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = draft.name?.takeIf { it.isNotBlank() } ?: draft.host,
+                        style = MaterialTheme.typography.titleSmall,
+                        color = VersyxColors.TextPrimary,
+                    )
+                    Text(
+                        text = "${draft.host}:${draft.port}",
+                        style = VersyxMonoStyles.MicroBadge,
+                        color = VersyxColors.TextMuted,
+                    )
+                    if (!draft.device.isNullOrBlank()) {
+                        Text(
+                            text = draft.device,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = VersyxColors.TextMuted,
+                        )
+                    }
+                    if (fpPreview.isNotEmpty()) {
+                        Text(
+                            text = "Fingerprint: $fpPreview",
+                            style = VersyxMonoStyles.MicroBadge,
+                            color = VersyxColors.TextMuted,
+                        )
+                    }
+                    if (existingMatch != null) {
+                        Text(
+                            text = "This will replace your existing paired desktop \"${existingMatch.name}\" and update its pinned certificate and access token.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = VersyxColors.AccentWarning,
+                        )
+                    }
+                    if (isLoopback) {
+                        Text(
+                            text = "This pairing link uses a local-only address (127.0.0.1). On your PC, open VersyxDesk → Security Vault → Mobile Companion, select LAN & Tailscale, and scan a new QR code.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = VersyxColors.AccentWarning,
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                OutlinedButton(
+                    onClick = onConfirmPendingPairing,
+                    enabled = !isLoopback,
+                    shape = RoundedCornerShape(VersyxRadius.Control),
+                    border = BorderStroke(1.dp, VersyxColors.TextPrimary),
+                    modifier = Modifier.testTag("companion_confirm_pair_btn"),
+                ) {
+                    Text(L10n.string("mobile.companion.pair_desktop", "Pair Desktop"), color = VersyxColors.TextPrimary)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = onDismissPendingPairing) {
+                    Text(L10n.string("common.cancel", "Cancel"), color = VersyxColors.TextMuted)
+                }
+            },
+        )
     }
 }

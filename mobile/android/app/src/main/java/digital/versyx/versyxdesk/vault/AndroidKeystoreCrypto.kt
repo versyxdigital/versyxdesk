@@ -113,7 +113,7 @@ class AndroidKeystoreCrypto(
             cipher.init(Cipher.ENCRYPT_MODE, key)
         } catch (e: KeyPermanentlyInvalidatedException) {
             throw VaultKeyInvalidatedException(
-                "Hardware keystore key was invalidated after biometric re-enrollment.",
+                "Biometric credentials changed on this device. Re-authenticate to recover access.",
                 e,
             )
         }
@@ -135,7 +135,7 @@ class AndroidKeystoreCrypto(
             cipher.init(Cipher.DECRYPT_MODE, key, spec)
         } catch (e: KeyPermanentlyInvalidatedException) {
             throw VaultKeyInvalidatedException(
-                "Hardware keystore key was invalidated after biometric re-enrollment.",
+                "Biometric credentials changed on this device. Re-authenticate to recover access.",
                 e,
             )
         }

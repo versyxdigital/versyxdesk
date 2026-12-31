@@ -54,6 +54,32 @@ final class VaultCoordinatorTests: XCTestCase {
         await vault.unlock()
         XCTAssertFalse(vault.isLocked)
         XCTAssertEqual(try vault.loadSecrets(forHostId: "h1").passwordOrToken, "VXD-DEMO-1234")
+
+        // Attempting to disable Vault Lock while locked must fail closed with `.vaultLocked`.
+        vault.lockNow()
+        do {
+            try await vault.setBiometricLockEnabled(false)
+            XCTFail("Expected vaultLocked error when disabling while locked")
+        } catch let err as VaultError {
+            XCTAssertEqual(err, .vaultLocked)
+        }
+        XCTAssertTrue(vault.biometricLockEnabled)
+
+        // Disabling Vault Lock while unlocked requires biometric re-authentication.
+        await vault.unlock()
+        bio.shouldSucceed = false
+        let callsBeforeFailedDisable = bio.authenticateCalls
+        do {
+            try await vault.setBiometricLockEnabled(false)
+            XCTFail("Expected biometric failure when disabling Vault Lock")
+        } catch {
+            XCTAssertTrue(vault.biometricLockEnabled)
+        }
+        XCTAssertEqual(bio.authenticateCalls, callsBeforeFailedDisable + 1)
+
+        bio.shouldSucceed = true
+        try await vault.setBiometricLockEnabled(false)
+        XCTAssertFalse(vault.biometricLockEnabled)
     }
 
     func testScenePhasePrivacyVeilAndIdleTimeoutRelock() async throws {

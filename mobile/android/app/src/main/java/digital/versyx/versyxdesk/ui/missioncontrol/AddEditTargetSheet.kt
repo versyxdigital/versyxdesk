@@ -56,6 +56,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.SecureFlagPolicy
 import digital.versyx.versyxdesk.core.DiscoveredTarget
+import digital.versyx.versyxdesk.core.L10n
 import digital.versyx.versyxdesk.core.ParsedHostPairing
 import digital.versyx.versyxdesk.core.RdpSecurityMode
 import digital.versyx.versyxdesk.core.SavedSshTunnel
@@ -160,7 +161,7 @@ fun AddEditTargetSheet(
                 ) {
                     Icon(Icons.Outlined.QrCodeScanner, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("Scan QR", style = MaterialTheme.typography.labelMedium)
+                    Text(L10n.string("mobile.qr.scan_qr", "Scan QR"), style = MaterialTheme.typography.labelMedium)
                 }
             }
 
@@ -213,7 +214,7 @@ fun AddEditTargetSheet(
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = "NEARBY & TAILSCALE",
+                            text = L10n.string("mobile.editor.nearby_header", "Nearby computers").uppercase(),
                             style = VersyxMonoStyles.MicroBadge,
                             color = VersyxColors.TextMuted,
                         )
@@ -302,18 +303,23 @@ fun AddEditTargetSheet(
                 }
             }
 
-            VersyxInputField(label = "Display Name", value = name, onValueChange = { name = it }, placeholder = "Workstation")
+            VersyxInputField(
+                label = L10n.string("mobile.editor.field_name", "Name"),
+                value = name,
+                onValueChange = { name = it },
+                placeholder = L10n.string("mobile.editor.placeholder_workstation", "Workstation"),
+            )
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 VersyxInputField(
-                    label = "Hostname or IP",
+                    label = L10n.string("mobile.editor.field_address", "Address"),
                     value = hostname,
                     onValueChange = { hostname = it },
                     placeholder = "192.0.2.10 or 100.x.y.z",
                     modifier = Modifier.weight(2.2f),
                 )
                 VersyxInputField(
-                    label = "Port",
+                    label = L10n.string("mobile.editor.field_port", "Port"),
                     value = portText,
                     onValueChange = { portText = it.filter(Char::isDigit) },
                     placeholder = protocol.defaultPort().toString(),
@@ -324,16 +330,27 @@ fun AddEditTargetSheet(
 
             if (protocol == TargetProtocol.RDP) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    VersyxInputField(label = "Username", value = username, onValueChange = { username = it }, modifier = Modifier.weight(1.4f))
-                    VersyxInputField(label = "Domain", value = domain, onValueChange = { domain = it }, placeholder = "Optional", modifier = Modifier.weight(1f))
+                    VersyxInputField(
+                        label = L10n.string("mobile.editor.field_username", "Username"),
+                        value = username,
+                        onValueChange = { username = it },
+                        modifier = Modifier.weight(1.4f),
+                    )
+                    VersyxInputField(
+                        label = L10n.string("mobile.editor.field_domain", "Domain"),
+                        value = domain,
+                        onValueChange = { domain = it },
+                        placeholder = L10n.string("mobile.common.optional", "Optional"),
+                        modifier = Modifier.weight(1f),
+                    )
                 }
             }
 
             VersyxInputField(
                 label = when (protocol) {
-                    TargetProtocol.NATIVE -> "Access Token (VXD-…)"
-                    TargetProtocol.RDP -> "Windows Password"
-                    TargetProtocol.VNC -> "VNC Password"
+                    TargetProtocol.NATIVE -> L10n.string("mobile.editor.field_access_token", "Access token")
+                    TargetProtocol.RDP -> L10n.string("common.password", "Password")
+                    TargetProtocol.VNC -> L10n.string("common.password", "Password")
                 },
                 value = password,
                 onValueChange = { password = it },
@@ -487,7 +504,7 @@ fun AddEditTargetSheet(
                 ) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         VersyxInputField(
-                            label = "Jump Host",
+                            label = L10n.string("mobile.editor.field_jump_host", "Jump host"),
                             value = sshJumpHost,
                             onValueChange = { updated ->
                                 sshJumpHost = updated
@@ -501,21 +518,25 @@ fun AddEditTargetSheet(
                                     sshKeyPassphrase = ""
                                     sshPassword = ""
                                     sshPinnedHostKey = ""
-                                    sshProbeNotice = "Bastion changed — re-enter credentials and Probe & Pin host key."
+                                    sshProbeNotice = "Jump host changed — re-enter credentials and verify the server key."
                                 }
                             },
                             placeholder = "bastion.example.net",
                             modifier = Modifier.weight(2.2f),
                         )
                         VersyxInputField(
-                            label = "SSH Port",
+                            label = L10n.string("mobile.editor.field_ssh_port", "SSH port"),
                             value = sshJumpPortText,
                             onValueChange = { sshJumpPortText = it.filter(Char::isDigit) },
                             keyboardType = KeyboardType.Number,
                             modifier = Modifier.weight(1f),
                         )
                     }
-                    VersyxInputField(label = "SSH Username", value = sshUsername, onValueChange = { sshUsername = it })
+                    VersyxInputField(
+                        label = L10n.string("mobile.editor.field_username", "Username"),
+                        value = sshUsername,
+                        onValueChange = { sshUsername = it },
+                    )
 
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         SshAuthMode.entries.forEach { mode ->
@@ -529,7 +550,11 @@ fun AddEditTargetSheet(
                                     .clickable { sshAuthMethod = mode },
                             ) {
                                 Text(
-                                    text = if (mode == SshAuthMode.PRIVATE_KEY) "Private Key (PEM)" else "Password",
+                                    text = if (mode == SshAuthMode.PRIVATE_KEY) {
+                                        L10n.string("mobile.editor.field_private_key", "Private key")
+                                    } else {
+                                        L10n.string("common.password", "Password")
+                                    },
                                     style = MaterialTheme.typography.labelMedium,
                                     color = if (sel) VersyxColors.TextPrimary else VersyxColors.TextMuted,
                                     modifier = Modifier.padding(vertical = 8.dp, horizontal = 10.dp),
@@ -544,7 +569,11 @@ fun AddEditTargetSheet(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(
-                                text = if (sshPrivateKeyPem.isBlank()) "No private key loaded" else "Private key loaded and stored securely",
+                                text = if (sshPrivateKeyPem.isBlank()) {
+                                    L10n.string("mobile.editor.field_private_key", "Private key")
+                                } else {
+                                    L10n.string("mobile.editor.key_loaded", "Key loaded")
+                                },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = if (sshPrivateKeyPem.isBlank()) VersyxColors.TextMuted else VersyxColors.AccentLive,
                                 modifier = Modifier.weight(1f),
@@ -556,18 +585,21 @@ fun AddEditTargetSheet(
                             ) {
                                 Icon(Icons.Outlined.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
-                                Text("Import PEM", style = MaterialTheme.typography.labelMedium)
+                                Text(
+                                    L10n.string("mobile.editor.import_file", "Import file…"),
+                                    style = MaterialTheme.typography.labelMedium,
+                                )
                             }
                         }
                         VersyxInputField(
-                            label = "Key Passphrase (optional)",
+                            label = L10n.string("mobile.editor.field_key_passphrase", "Key passphrase"),
                             value = sshKeyPassphrase,
                             onValueChange = { sshKeyPassphrase = it },
                             isSecret = true,
                         )
                     } else {
                         VersyxInputField(
-                            label = "SSH Password",
+                            label = L10n.string("mobile.editor.field_ssh_password", "SSH password"),
                             value = sshPassword,
                             onValueChange = { sshPassword = it },
                             isSecret = true,
@@ -575,7 +607,7 @@ fun AddEditTargetSheet(
                     }
 
                     VersyxInputField(
-                        label = "Pinned Host Key (SHA256:…)",
+                        label = L10n.string("mobile.editor.field_server_fingerprint", "Server fingerprint"),
                         value = sshPinnedHostKey,
                         onValueChange = { sshPinnedHostKey = it },
                         placeholder = "SHA256:…",

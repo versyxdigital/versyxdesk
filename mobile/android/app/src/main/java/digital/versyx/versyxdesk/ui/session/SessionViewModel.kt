@@ -289,6 +289,7 @@ class SessionViewModel(
             val cap = _uiState.value.capabilities?.maxChunkedFileBytes ?: 0L
             if (cap > 0L) cap else FileTransferManager.MAX_CHUNKED_FILE_BYTES
         },
+        ownPackageName = context.packageName,
     )
 
     private val videoDecoder = HardwareVideoDecoder(
@@ -1084,6 +1085,35 @@ class SessionViewModel(
         val uris = onConsumePendingShareUris()
         _uiState.update { it.copy(pendingShareCount = 0) }
         uris.forEach { uri -> fileTransferManager.enqueueUriUpload(contentResolver, uri, remoteDir) }
+    }
+
+    fun updatePendingShareCount(count: Int, notifyUser: Boolean = false) {
+        _uiState.update {
+            it.copy(
+                pendingShareCount = count.coerceAtLeast(0),
+                errorToast = if (notifyUser && count > 0) {
+                    "$count shared file(s) ready — open Files to review and send."
+                } else {
+                    it.errorToast
+                },
+            )
+        }
+    }
+
+    /** Dismisses all modal session sheets/drawers so Vault Lock always occludes session UI. */
+    fun dismissAllSessionSheets() {
+        _uiState.update {
+            it.copy(
+                menuExpanded = false,
+                keymapEditMode = false,
+                selectedKeymapControlId = null,
+                showDisplaySheet = false,
+                showFileBrowserSheet = false,
+                showShellDrawer = false,
+                showSupportChatDrawer = false,
+                showPowerSheet = false,
+            )
+        }
     }
 
     fun downloadRemoteFile(filename: String, remoteDir: String?) {

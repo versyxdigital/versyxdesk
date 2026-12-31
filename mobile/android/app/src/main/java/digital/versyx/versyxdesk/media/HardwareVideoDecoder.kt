@@ -268,9 +268,7 @@ class HardwareVideoDecoder(
     }
 
     private fun decodeFrameLocked(frame: EncodedVideoFrame) {
-        val targetSurface = surface
-        val hasValidSurface = targetSurface != null && targetSurface.isValid
-        if (!hasValidSurface) return
+        val targetSurface = surface?.takeIf { it.isValid } ?: return
 
         val parsed = try {
             coreBridge.parseAnnexBAccessUnit(frame.codec, frame.annexB)
@@ -284,7 +282,7 @@ class HardwareVideoDecoder(
                 requestKeyframeThrottled(force = false)
             }
             is VideoDecodeStateMachine.Action.ConfigureAndDecode -> {
-                if (configureCodecLocked(action, targetSurface!!)) {
+                if (configureCodecLocked(action, targetSurface)) {
                     queueAndDrainLocked(
                         annexB = action.annexB,
                         isKeyframe = action.isKeyframe,

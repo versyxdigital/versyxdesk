@@ -50,6 +50,7 @@ import digital.versyx.versyxdesk.core.L10n
 import digital.versyx.versyxdesk.core.LocalL10nLocale
 import digital.versyx.versyxdesk.core.ParsedVersyxUri
 import digital.versyx.versyxdesk.core.SavedTarget
+import digital.versyx.versyxdesk.files.FileTransferManager
 import digital.versyx.versyxdesk.notifications.CompanionNotificationManager
 import digital.versyx.versyxdesk.ui.companion.CompanionHomeScreen
 import digital.versyx.versyxdesk.ui.companion.CompanionPlaybooksSheet
@@ -101,6 +102,8 @@ class MainActivity : FragmentActivity() {
     private var showLanguagePickerState = mutableStateOf(false)
     private var suppressNextBackgroundLock: Boolean = false
     private val pendingSharedUris = mutableListOf<Uri>()
+    private val pendingLockedSharedUris = mutableListOf<Uri>()
+    private var pendingLockedDeepLinkUri: String? = null
     private var requestNotifPermissionCallback: (() -> Unit)? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -130,6 +133,9 @@ class MainActivity : FragmentActivity() {
         )
 
         lifecycleScope.launch {
+            withContext(Dispatchers.IO) {
+                FileTransferManager.pruneStaleStagingFiles(FileTransferManager.defaultRoot(applicationContext))
+            }
             val prefs = app.preferencesStore.preferencesFlow.first()
             L10n.configure(app.coreBridge, prefs.languageTag)
             app.vaultManager.initialize(requireBiometricUnlock = prefs.biometricLockEnabled)
@@ -172,7 +178,8 @@ class MainActivity : FragmentActivity() {
                     val protectScreen = !vaultUnlocked ||
                         mcState.showAddEditSheet ||
                         mcState.showVaultSheet ||
-                        compState.showPlaybooksSheet
+                        compState.showPlaybooksSheet ||
+                        compState.pendingPairing != null
                     LaunchedEffect(protectScreen) {
                         if (protectScreen) {
                             window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
@@ -181,13 +188,26 @@ class MainActivity : FragmentActivity() {
                         }
                     }
 
-                    // Dismiss secret-bearing sheets immediately whenever Vault locks.
+                    // Dismiss secret-bearing & session modal sheets immediately whenever Vault locks,
+                    // and replay deferred deep links / shared files once unlocked.
                     LaunchedEffect(vaultUnlocked) {
                         if (!vaultUnlocked) {
                             missionControlVm.dismissAddEditSheet()
                             missionControlVm.dismissVaultSheet()
                             companionVm.dismissPlaybooksSheet()
+                            companionVm.dismissPendingPairing()
+                            activeSessionVmState.value?.dismissAllSessionSheets()
                             showLanguagePicker = false
+                        } else {
+                            pendingLockedDeepLinkUri?.let { deferred ->
+                                pendingLockedDeepLinkUri = null
+                                routePairingUri(deferred, app)
+                            }
+                            if (pendingLockedSharedUris.isNotEmpty()) {
+                                val drained = pendingLockedSharedUris.toList()
+                                pendingLockedSharedUris.clear()
+                                queueValidatedSharedUris(drained)
+                            }
                         }
                     }
 
@@ -325,6 +345,13 @@ class MainActivity : FragmentActivity() {
                                                     onCreateThread = { hostId -> companionVm.createThread(hostId) },
                                                     onOpenPlaybooks = companionVm::openPlaybooksSheet,
                                                     onDismissBanner = companionVm::clearBanners,
+                                                    onConfirmPendingPairing = {
+                                                        val res = companionVm.confirmPendingPairing()
+                                                        if (res?.isSuccess == true) {
+                                                            requestNotifPermissionCallback?.invoke()
+                                                        }
+                                                    },
+                                                    onDismissPendingPairing = companionVm::dismissPendingPairing,
                                                 )
                                             }
                                         }
@@ -382,7 +409,7 @@ class MainActivity : FragmentActivity() {
                                                         suppressNextBackgroundLock = false
                                                         pendingPemCallback = null
                                                         missionControlVm.reportError(
-                                                            err.message ?: "No document picker available for SSH PEM import.",
+                                                            err.message ?: "No document picker available for private key import.",
                                                         )
                                                     }
                                             },
@@ -584,32 +611,50 @@ class MainActivity : FragmentActivity() {
 
     private fun handleIncomingIntent(intent: Intent?, app: VersyxDeskApp) {
         if (intent == null) return
+        val unlocked = app.vaultManager.snapshot.value.lockState is VaultLockState.Unlocked
         if (intent.getBooleanExtra(CompanionNotificationManager.EXTRA_OPEN_COMPANION_TAB, false)) {
             activeRouteState.value = AppRoute.COMPANION
         }
         extractDeepLink(intent)?.let { uri ->
-            routePairingUri(uri, app)
+            if (!unlocked) {
+                pendingLockedDeepLinkUri = uri
+            } else {
+                routePairingUri(uri, app)
+            }
             return
         }
         val shared = extractSharedFileUris(intent)
         if (shared.isNotEmpty()) {
-            val activeVm = activeSessionVmState.value
-            if (activeVm != null && activeRouteState.value == AppRoute.SESSION) {
-                shared.forEach { u -> activeVm.uploadUri(contentResolver, u, null) }
+            if (!unlocked) {
+                val room = (FileTransferManager.MAX_SHARED_FILE_BATCH - pendingLockedSharedUris.size).coerceAtLeast(0)
+                if (room > 0) {
+                    pendingLockedSharedUris.addAll(shared.take(room))
+                }
             } else {
-                pendingSharedUris.addAll(shared)
-                missionControlVm.reportError(
-                    "${pendingSharedUris.size} shared file(s) queued — connect to a PC and open Files to send.",
-                )
+                queueValidatedSharedUris(shared)
             }
+        }
+    }
+
+    private fun queueValidatedSharedUris(uris: List<Uri>) {
+        val room = (FileTransferManager.MAX_SHARED_FILE_BATCH - pendingSharedUris.size).coerceAtLeast(0)
+        if (room > 0) {
+            pendingSharedUris.addAll(uris.take(room))
+        }
+        val activeVm = activeSessionVmState.value
+        if (activeVm != null && activeRouteState.value == AppRoute.SESSION) {
+            activeVm.updatePendingShareCount(pendingSharedUris.size, notifyUser = true)
+        } else {
+            missionControlVm.reportError(
+                "${pendingSharedUris.size} shared file(s) queued — connect to a PC and open Files to send.",
+            )
         }
     }
 
     private fun routePairingUri(rawUri: String, app: VersyxDeskApp) {
         val parsed = runCatching { app.coreBridge.parseVersyxUri(rawUri.trim()) }.getOrNull()
         if (parsed is ParsedVersyxUri.Companion) {
-            companionVm.pairFromUri(parsed.pairing)
-            requestNotifPermissionCallback?.invoke()
+            companionVm.receivePairingDraft(parsed.pairing)
             activeRouteState.value = AppRoute.COMPANION
         } else {
             missionControlVm.handlePairingUriString(rawUri)
@@ -671,24 +716,30 @@ class MainActivity : FragmentActivity() {
     }
 
     @Suppress("DEPRECATION")
-    private fun extractSharedFileUris(intent: Intent): List<Uri> = when (intent.action) {
-        Intent.ACTION_SEND -> {
-            val uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
-            } else {
-                intent.getParcelableExtra(Intent.EXTRA_STREAM)
+    private fun extractSharedFileUris(intent: Intent): List<Uri> {
+        val raw = when (intent.action) {
+            Intent.ACTION_SEND -> {
+                val uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM)
+                }
+                listOfNotNull(uri)
             }
-            listOfNotNull(uri)
-        }
-        Intent.ACTION_SEND_MULTIPLE -> {
-            val list = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
-            } else {
-                intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+            Intent.ACTION_SEND_MULTIPLE -> {
+                val list = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+                }
+                list.orEmpty()
             }
-            list.orEmpty()
+            else -> emptyList()
         }
-        else -> emptyList()
+        return raw
+            .filter { FileTransferManager.validateExternalContentUri(it, packageName) }
+            .distinct()
+            .take(FileTransferManager.MAX_SHARED_FILE_BATCH)
     }
 }
 

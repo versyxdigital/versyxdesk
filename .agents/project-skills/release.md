@@ -5,8 +5,8 @@ Loaded on demand by `prepare-release`. `prepare-release` keeps its approval gate
 ## Release Branch & Tag Policy
 
 - **Release flow:** Develop and prepare releases on `develop`, then merge `develop` → `main` via PR. Pushing or merging to `main` triggers `.github/workflows/release.yml`, which compiles Windows x64 release binaries plus optional signed universal/ABI-split Android APKs (when Android signing secrets are configured), generates a unified `SHA256SUMS.txt`, and atomically publishes a GitHub Release when tag `vX.Y.Z` does not already exist on `origin`.
-- **Mobile store distribution:** `.github/workflows/mobile-release.yml` builds and signs iOS TestFlight IPAs (`ios-testflight` on `macos-latest`) and Google Play `.aab` bundles (`android-play-store` on `ubuntu-latest`) via `workflow_dispatch` (from any branch) or `mobile-vX.Y.Z` tags. See `docs/MOBILE-RELEASE.md` for signing secrets, monotonic build numbers, and store checklists.
-- **Tag format:** `vX.Y.Z` for desktop + direct Android APK GitHub Releases (derived automatically in CI from `[workspace.package].version` in `Cargo.toml`); optional `mobile-vX.Y.Z` for mobile store uploads.
+- **Mobile store distribution:** `.github/workflows/mobile-release.yml` builds and signs iOS TestFlight IPAs (`ios-testflight` on `xcode-27` / iOS 27 SDK) and Google Play `.aab` bundles (`android-play-store` on `ubuntu-latest`) via `workflow_dispatch` (from any branch) or `mobile-vX.Y.Z` / `mobile-ios-vX.Y.Z` / `mobile-android-vX.Y.Z` tags. See `docs/MOBILE-RELEASE.md` for signing secrets, monotonic build numbers, and store checklists.
+- **Tag format:** `vX.Y.Z` for desktop + direct Android APK GitHub Releases (derived automatically in CI from `[workspace.package].version` in `Cargo.toml`); optional `mobile-vX.Y.Z`, `mobile-ios-vX.Y.Z`, or `mobile-android-vX.Y.Z` for mobile store uploads.
 - **Skip-CI / docs-only convention:** Include `[skip ci]` in the merge or head commit message for docs-only commits merged directly to `main` that should not trigger `.github/workflows/release.yml`.
 
 ## Owned Version Files & Artefacts
@@ -14,7 +14,7 @@ Loaded on demand by `prepare-release`. `prepare-release` keeps its approval gate
 - **Version-bearing files:**
   - `Cargo.toml` (`[workspace.package].version`)
   - `Cargo.lock` (refresh workspace package versions via `cargo update --workspace` and verify with `cargo check --locked --workspace`)
-  - `mobile/android/app/build.gradle.kts` (`versyxVersionName` matching `X.Y.Z` and `versyxVersionCode = MAJOR*10000 + MINOR*100 + PATCH`)
+  - `mobile/android/app/build.gradle.kts` (`versyxVersionName` matching `X.Y.Z` and fallback `versyxVersionCode = MAJOR*10000 + MINOR*100 + PATCH`; CI release workflows scale to `base_code * 1000 [+ github.run_number]`)
   - `mobile/ios/project.yml` (shared `settings.base` `MARKETING_VERSION` matching `X.Y.Z` and bumped `CURRENT_PROJECT_VERSION`, inherited verbatim by both `VersyxDesk` and `VersyxShareExtension`)
   - `docs/ROADMAP.md` (header `current release: vX.Y.Z`, shipped milestone checkboxes, and `*(vX.Y.Z)*` annotations)
   - `docs/history/plans/README.md` (update shipped milestone's Release cell from `` `In Progress` `` to `` `vX.Y.Z` ``)

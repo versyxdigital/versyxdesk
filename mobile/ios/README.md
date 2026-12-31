@@ -67,6 +67,6 @@ To avoid TestFlight duplicate-build rejections across repeated uploads for the s
 
 ## 4. Privacy, Export Compliance & Licensing
 
-- **Privacy Manifests:** `App/PrivacyInfo.xcprivacy` (`CA92.1`, `C617.1`, `35F9.1`) and `ShareExtension/PrivacyInfo.xcprivacy` (`C617.1`) declare `NSPrivacyTracking = false` and zero collected user data types.
-- **Export Compliance:** `App/Info.plist` sets `ITSAppUsesNonExemptEncryption = false` (standard exempt TLS 1.3, SSH, and open-source local vault encryption).
-- **Fonts & Open-Source Attribution:** Bundled `Geist` and `Geist Mono` fonts under `App/Resources/Fonts/` are licensed under the SIL Open Font License 1.1 (`OFL.txt`). VersyxDesk is licensed under Apache-2.0 (`LICENSE`, `NOTICE`, `THIRD_PARTY_LICENSES_MOBILE.txt`).
+- **Privacy Manifests:** `App/PrivacyInfo.xcprivacy` (`CA92.1`, `C617.1`, `3B52.1`, `35F9.1`) and `ShareExtension/PrivacyInfo.xcprivacy` (`C617.1`, `3B52.1`) declare `NSPrivacyTracking = false` and zero collected user data types.
+- **Export Compliance:** `App/Info.plist` sets `ITSAppUsesNonExemptEncryption = false`. Because `libversyxdesk_mobile_core.a` statically bundles third-party open-source cryptography (`ring`, `rustls`, `quinn`, `russh`, `chacha20poly1305`, `argon2`), verify that the U.S. EAR 15 CFR § 742.15(b) public source notification has been filed for `https://github.com/versyxdigital/versyxdesk` (and check France App Store rules) before submission. Otherwise, switch the flag to `true` and complete App Store Connect's Export Compliance questionnaire.
+- **Fonts & Open-Source Attribution:** Bundled `Geist` and `Geist Mono` fonts under `App/Resources/Fonts/` are licensed under the SIL Open Font License 1.1 (`OFL.txt`). `project.yml` bundles `LICENSE`, `NOTICE`, and `THIRD_PARTY_LICENSES_MOBILE.txt` directly into `VersyxDesk.app` and exposes them in-app under **About → Licenses**.

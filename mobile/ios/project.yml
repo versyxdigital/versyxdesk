@@ -91,6 +91,18 @@ targets:
         excludes:
           - "*.h"
           - "*.modulemap"
+      - path: ../../LICENSE
+        type: file
+        group: Licenses
+        buildPhase: resources
+      - path: ../../NOTICE
+        type: file
+        group: Licenses
+        buildPhase: resources
+      - path: ../../THIRD_PARTY_LICENSES_MOBILE.txt
+        type: file
+        group: Licenses
+        buildPhase: resources
     dependencies:
       - target: VersyxAtomics
       - target: VersyxDeskLogic

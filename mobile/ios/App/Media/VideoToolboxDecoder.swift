@@ -358,7 +358,7 @@ final class VideoToolboxDecoder: @unchecked Sendable {
 
         VTSessionSetProperty(createdSession, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         // Prefer low-latency hardware clocking over power-saving batching when supported by the OS.
-        VTSessionSetProperty(createdSession, key: "MaximizePowerEfficiency" as CFString, value: kCFBooleanFalse)
+        VTSessionSetProperty(createdSession, key: kVTDecompressionPropertyKey_MaximizePowerEfficiency, value: kCFBooleanFalse)
         session = createdSession
         return true
     }

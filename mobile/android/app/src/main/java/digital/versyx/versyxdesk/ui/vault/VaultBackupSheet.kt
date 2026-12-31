@@ -48,6 +48,7 @@ import androidx.compose.ui.window.SecureFlagPolicy
 import digital.versyx.versyxdesk.core.AppUiPreferences
 import digital.versyx.versyxdesk.core.BackupImportData
 import digital.versyx.versyxdesk.core.BackupRestoreMode
+import digital.versyx.versyxdesk.core.L10n
 import digital.versyx.versyxdesk.ui.theme.VersyxColors
 import digital.versyx.versyxdesk.ui.theme.VersyxMonoStyles
 import digital.versyx.versyxdesk.ui.theme.VersyxRadius
@@ -105,12 +106,19 @@ fun VaultBackupSheet(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Outlined.Shield, contentDescription = null, tint = VersyxColors.TextPrimary, modifier = Modifier.size(20.dp))
                 Spacer(modifier = Modifier.width(8.dp))
-                Text("Security Vault & Backup", style = MaterialTheme.typography.headlineSmall, color = VersyxColors.TextPrimary)
+                Text(
+                    L10n.string("mobile.hosts.security_vault", "Security Vault"),
+                    style = MaterialTheme.typography.headlineSmall,
+                    color = VersyxColors.TextPrimary,
+                )
             }
 
             // Tab switcher
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf("Vault Lock", "Backup & Restore").forEachIndexed { idx, title ->
+                listOf(
+                    L10n.string("mobile.vault.section_app_lock", "App lock"),
+                    L10n.string("mobile.hosts.backup_restore", "Backup & Restore"),
+                ).forEachIndexed { idx, title ->
                     val sel = activeTab == idx
                     Surface(
                         shape = RoundedCornerShape(VersyxRadius.Control),
@@ -164,14 +172,23 @@ fun VaultBackupSheet(
                         )
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("Disconnect live sessions on lock", style = MaterialTheme.typography.bodyMedium, color = VersyxColors.TextPrimary, modifier = Modifier.weight(1f))
+                        Text(
+                            L10n.string("mobile.vault.disconnect_on_lock", "Disconnect active session"),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = VersyxColors.TextPrimary,
+                            modifier = Modifier.weight(1f),
+                        )
                         Switch(
                             checked = disconnectOnLock,
                             onCheckedChange = { disconnectOnLock = it },
                             colors = SwitchDefaults.colors(checkedTrackColor = VersyxColors.AccentLive),
                         )
                     }
-                    Text("Idle Auto-Lock", style = MaterialTheme.typography.bodySmall, color = VersyxColors.TextSecondary)
+                    Text(
+                        L10n.string("mobile.vault.auto_lock", "Auto-lock"),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = VersyxColors.TextSecondary,
+                    )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         listOf(0 to "Never", 1 to "1m", 5 to "5m", 15 to "15m").forEach { (mins, label) ->
                             val sel = autoLockMinutes == mins
@@ -206,18 +223,30 @@ fun VaultBackupSheet(
                         contentColor = VersyxColors.TextPrimary,
                     ),
                 ) {
-                    Text("Save Vault Policy")
+                    Text(L10n.string("common.save", "Save"))
                 }
             } else {
                 // Export backup
-                Text("EXPORT BACKUP", style = VersyxMonoStyles.MicroBadge, color = VersyxColors.TextMuted)
                 Text(
-                    text = "Create a secure, password-protected backup that you can restore on another device.",
+                    L10n.string("mobile.backup.section_export", "Export backup").uppercase(),
+                    style = VersyxMonoStyles.MicroBadge,
+                    color = VersyxColors.TextMuted,
+                )
+                Text(
+                    text = L10n.string(
+                        "mobile.backup.export_footer",
+                        "Create a secure, password-protected backup that you can restore on another device.",
+                    ),
                     style = MaterialTheme.typography.bodySmall,
                     color = VersyxColors.TextMuted,
                 )
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Include saved passwords and access keys", style = MaterialTheme.typography.bodySmall, color = VersyxColors.TextPrimary, modifier = Modifier.weight(1f))
+                    Text(
+                        L10n.string("mobile.backup.include_secrets", "Include saved passwords and keys"),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = VersyxColors.TextPrimary,
+                        modifier = Modifier.weight(1f),
+                    )
                     Switch(
                         checked = exportIncludeSecrets,
                         onCheckedChange = { exportIncludeSecrets = it },
@@ -229,7 +258,12 @@ fun VaultBackupSheet(
                     onValueChange = { exportPassphrase = it },
                     singleLine = true,
                     visualTransformation = PasswordVisualTransformation(),
-                    placeholder = { Text("Backup password (min 12 characters)", color = VersyxColors.TextDisabled) },
+                    placeholder = {
+                        Text(
+                            L10n.string("mobile.backup.min_chars", "Min 10 characters"),
+                            color = VersyxColors.TextDisabled,
+                        )
+                    },
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(VersyxRadius.Control),
                     colors = OutlinedTextFieldDefaults.colors(
@@ -243,7 +277,7 @@ fun VaultBackupSheet(
                 )
                 OutlinedButton(
                     onClick = { onRequestExportBackup(exportIncludeSecrets, exportPassphrase) },
-                    enabled = exportPassphrase.length >= 12,
+                    enabled = exportPassphrase.length >= 10,
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(VersyxRadius.Control),
                     border = BorderStroke(1.dp, VersyxColors.HairlineStrong),
@@ -254,15 +288,22 @@ fun VaultBackupSheet(
                 ) {
                     Icon(Icons.Outlined.Download, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("Create Backup")
+                    Text(L10n.string("mobile.backup.create_backup", "Create Backup"))
                 }
 
                 HorizontalDivider(color = VersyxColors.Hairline, thickness = 1.dp)
 
                 // Import backup with preview
-                Text("IMPORT BACKUP", style = VersyxMonoStyles.MicroBadge, color = VersyxColors.TextMuted)
                 Text(
-                    text = "Restore your connections and settings from a VersyxDesk backup. You’ll be able to review everything before importing.",
+                    L10n.string("mobile.backup.section_import", "Import backup").uppercase(),
+                    style = VersyxMonoStyles.MicroBadge,
+                    color = VersyxColors.TextMuted,
+                )
+                Text(
+                    text = L10n.string(
+                        "mobile.backup.import_footer",
+                        "Restore your connections and settings from a VersyxDesk backup. You’ll be able to review everything before importing.",
+                    ),
                     style = MaterialTheme.typography.bodySmall,
                     color = VersyxColors.TextMuted,
                 )
@@ -271,7 +312,7 @@ fun VaultBackupSheet(
                     onValueChange = { importPassphrase = it },
                     singleLine = true,
                     visualTransformation = PasswordVisualTransformation(),
-                    placeholder = { Text("Backup password", color = VersyxColors.TextDisabled) },
+                    placeholder = { Text(L10n.string("common.password", "Password"), color = VersyxColors.TextDisabled) },
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(VersyxRadius.Control),
                     colors = OutlinedTextFieldDefaults.colors(
@@ -296,7 +337,7 @@ fun VaultBackupSheet(
                 ) {
                     Icon(Icons.Outlined.UploadFile, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("Choose Backup File")
+                    Text(L10n.string("mobile.backup.choose_file", "Choose File…"))
                 }
 
                 if (backupPreview != null) {
@@ -338,7 +379,7 @@ fun VaultBackupSheet(
                                     contentColor = VersyxColors.TextPrimary,
                                 ),
                             ) {
-                                Text("Merge")
+                                Text(L10n.string("mobile.backup.mode_merge", "Merge"))
                             }
                             OutlinedButton(
                                 onClick = { onConfirmApplyBackup(BackupRestoreMode.REPLACE) },
@@ -350,7 +391,7 @@ fun VaultBackupSheet(
                                     contentColor = VersyxColors.AccentWarning,
                                 ),
                             ) {
-                                Text("Replace")
+                                Text(L10n.string("mobile.backup.mode_replace", "Replace"))
                             }
                         }
                     }

@@ -52,76 +52,89 @@ struct RemoteFileBrowserSheet: View {
                                 .font(VersyxTheme.ui(12))
                                 .foregroundStyle(VersyxTheme.warningAmber)
                                 .listRowBackground(VersyxTheme.surface)
-                        } else if resp.currentPath == nil {
-                            ForEach(resp.roots) { root in
-                                Button {
-                                    Task { await viewModel.browseRemoteDir(path: root.path) }
-                                } label: {
-                                    HStack {
-                                        Image(systemName: "internaldrive")
-                                            .foregroundStyle(VersyxTheme.textSecondary)
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text(root.label)
-                                                .font(VersyxTheme.ui(14, weight: .medium))
-                                                .foregroundStyle(VersyxTheme.textPrimary)
-                                            Text(root.path)
-                                                .font(VersyxTheme.mono(11))
-                                                .foregroundStyle(VersyxTheme.textMuted)
-                                        }
-                                    }
+                        } else {
+                            if let err = resp.error, !err.isEmpty {
+                                Label {
+                                    Text(err)
+                                        .font(VersyxTheme.ui(12))
+                                        .foregroundStyle(VersyxTheme.errorRed)
+                                } icon: {
+                                    Image(systemName: "exclamationmark.triangle.fill")
+                                        .foregroundStyle(VersyxTheme.errorRed)
                                 }
                                 .listRowBackground(VersyxTheme.surface)
                             }
-                        } else {
-                            ForEach(resp.entries) { entry in
-                                HStack {
-                                    Image(systemName: entry.isDir ? "folder.fill" : "doc")
-                                        .foregroundStyle(entry.isDir ? VersyxTheme.textPrimary : VersyxTheme.textSecondary)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(entry.name)
-                                            .font(VersyxTheme.ui(13, weight: .medium))
-                                            .foregroundStyle(VersyxTheme.textPrimary)
-                                            .lineLimit(1)
-                                        if !entry.isDir {
-                                            Text(ByteCountFormatter.string(fromByteCount: Int64(min(entry.size, UInt64(Int64.max))), countStyle: .file))
-                                                .font(VersyxTheme.mono(10))
-                                                .foregroundStyle(VersyxTheme.textMuted)
+                            if resp.currentPath == nil {
+                                ForEach(resp.roots) { root in
+                                    Button {
+                                        Task { await viewModel.browseRemoteDir(path: root.path) }
+                                    } label: {
+                                        HStack {
+                                            Image(systemName: "internaldrive")
+                                                .foregroundStyle(VersyxTheme.textSecondary)
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(root.label)
+                                                    .font(VersyxTheme.ui(14, weight: .medium))
+                                                    .foregroundStyle(VersyxTheme.textPrimary)
+                                                Text(root.path)
+                                                    .font(VersyxTheme.mono(11))
+                                                    .foregroundStyle(VersyxTheme.textMuted)
+                                            }
                                         }
                                     }
-                                    Spacer()
-                                    if entry.isDir {
-                                        Image(systemName: "chevron.right")
-                                            .font(.system(size: 11))
-                                            .foregroundStyle(VersyxTheme.textDim)
-                                    }
+                                    .listRowBackground(VersyxTheme.surface)
                                 }
-                                .contentShape(Rectangle())
-                                .onTapGesture {
-                                    let fullPath = joinWindowsPath(dir: resp.currentPath ?? "", name: entry.name)
-                                    if entry.isDir {
-                                        Task { await viewModel.browseRemoteDir(path: fullPath) }
-                                    } else {
-                                        viewModel.downloadRemoteFile(remoteFilename: entry.name, remoteDir: resp.currentPath)
-                                        viewModel.requestSheetTransition(to: .fileTransfers)
-                                    }
-                                }
-                                .swipeActions(edge: .trailing) {
-                                    if !entry.readonly {
-                                        Button(role: .destructive) {
-                                            deletingEntry = entry
-                                        } label: {
-                                            Label(l10n.common(.delete, fallback: "Delete"), systemImage: "trash")
+                            } else {
+                                ForEach(resp.entries) { entry in
+                                    HStack {
+                                        Image(systemName: entry.isDir ? "folder.fill" : "doc")
+                                            .foregroundStyle(entry.isDir ? VersyxTheme.textPrimary : VersyxTheme.textSecondary)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(entry.name)
+                                                .font(VersyxTheme.ui(13, weight: .medium))
+                                                .foregroundStyle(VersyxTheme.textPrimary)
+                                                .lineLimit(1)
+                                            if !entry.isDir {
+                                                Text(ByteCountFormatter.string(fromByteCount: Int64(min(entry.size, UInt64(Int64.max))), countStyle: .file))
+                                                    .font(VersyxTheme.mono(10))
+                                                    .foregroundStyle(VersyxTheme.textMuted)
+                                            }
                                         }
-                                        Button {
-                                            renameDraft = entry.name
-                                            renamingEntry = entry
-                                        } label: {
-                                            Label(l10n.common(.rename, fallback: "Rename"), systemImage: "pencil")
+                                        Spacer()
+                                        if entry.isDir {
+                                            Image(systemName: "chevron.right")
+                                                .font(.system(size: 11))
+                                                .foregroundStyle(VersyxTheme.textDim)
                                         }
-                                        .tint(VersyxTheme.hover)
                                     }
+                                    .contentShape(Rectangle())
+                                    .onTapGesture {
+                                        let fullPath = joinWindowsPath(dir: resp.currentPath ?? "", name: entry.name)
+                                        if entry.isDir {
+                                            Task { await viewModel.browseRemoteDir(path: fullPath) }
+                                        } else {
+                                            viewModel.downloadRemoteFile(remoteFilename: entry.name, remoteDir: resp.currentPath)
+                                            viewModel.requestSheetTransition(to: .fileTransfers)
+                                        }
+                                    }
+                                    .swipeActions(edge: .trailing) {
+                                        if !entry.readonly {
+                                            Button(role: .destructive) {
+                                                deletingEntry = entry
+                                            } label: {
+                                                Label(l10n.common(.delete, fallback: "Delete"), systemImage: "trash")
+                                            }
+                                            Button {
+                                                renameDraft = entry.name
+                                                renamingEntry = entry
+                                            } label: {
+                                                Label(l10n.common(.rename, fallback: "Rename"), systemImage: "pencil")
+                                            }
+                                            .tint(VersyxTheme.hover)
+                                        }
+                                    }
+                                    .listRowBackground(VersyxTheme.surface)
                                 }
-                                .listRowBackground(VersyxTheme.surface)
                             }
                         }
                     } else if viewModel.fileBrowserLoading {

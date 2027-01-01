@@ -352,12 +352,20 @@ def resolve_local_folder_for_asc_locale(device_dir: Path, asc_locale: str) -> Op
     direct = device_dir / asc_locale
     if direct.is_dir():
         return direct
-    # Smart English fallback (e.g. local folder en-GB can satisfy en-US if en-US isn't separately built)
-    if asc_locale in ("en-GB", "en-US"):
-        for alt in ("en-GB", "en-US"):
-            cand = device_dir / alt
-            if cand.is_dir():
-                return cand
+    # Regional fallback for App Store Connect regional variants sharing our 12 catalogs
+    fallbacks = {
+        "en-GB": ("en-GB", "en-US"),
+        "en-US": ("en-GB", "en-US"),
+        "en-AU": ("en-GB", "en-US"),
+        "en-CA": ("en-GB", "en-US"),
+        "es-MX": ("es-ES",),
+        "fr-CA": ("fr-FR",),
+        "pt-PT": ("pt-BR",),
+    }
+    for alt in fallbacks.get(asc_locale, ()):
+        cand = device_dir / alt
+        if cand.is_dir():
+            return cand
     return None
 
 

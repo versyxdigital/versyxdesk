@@ -330,9 +330,8 @@ impl CompanionAuthState {
         }
 
         let mut id_bytes = [0u8; 16];
-        let mut server_nonce = [0u8; 32];
         rand::rng().fill_bytes(&mut id_bytes);
-        rand::rng().fill_bytes(&mut server_nonce);
+        let server_nonce: [u8; 32] = rand::random();
         let challenge_id: String = id_bytes.iter().map(|b| format!("{b:02x}")).collect();
 
         challenges.insert(

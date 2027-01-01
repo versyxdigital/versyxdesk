@@ -28,7 +28,6 @@ use futures_util::{SinkExt, StreamExt};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, header};
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper_util::rt::TokioIo;
-use rand::RngCore;
 use rustls::pki_types::ServerName;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -289,13 +288,12 @@ impl CompanionBridgeClient {
         })?;
 
         // 3. Generate non-zero CSPRNG client_nonce and compute channel-bound HMAC.
-        let mut client_nonce = [0u8; 32];
-        loop {
-            rand::rng().fill_bytes(&mut client_nonce);
-            if !crate::companion::proto::is_all_zero_nonce(&client_nonce) {
-                break;
+        let client_nonce: [u8; 32] = loop {
+            let candidate: [u8; 32] = rand::random();
+            if !crate::companion::proto::is_all_zero_nonce(&candidate) {
+                break candidate;
             }
-        }
+        };
         let client_hmac = compute_companion_client_hmac(
             device_token.as_str(),
             &cert_sha256,

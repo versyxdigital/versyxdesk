@@ -117,13 +117,13 @@ pub fn decode_hex32(raw: &str) -> Option<[u8; 32]> {
     if bytes.len() != 64 {
         return None;
     }
-    let mut out = [0u8; 32];
-    for (idx, chunk) in bytes.as_chunks::<2>().0.iter().enumerate() {
-        let hi = hex_nibble(chunk[0])?;
-        let lo = hex_nibble(chunk[1])?;
-        out[idx] = (hi << 4) | lo;
-    }
-    Some(out)
+    let decoded: Option<Vec<u8>> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|chunk| Some((hex_nibble(chunk[0])? << 4) | hex_nibble(chunk[1])?))
+        .collect();
+    decoded?.try_into().ok()
 }
 
 fn hex_nibble(b: u8) -> Option<u8> {
@@ -515,11 +515,26 @@ mod tests {
 
     #[test]
     fn channel_bound_hmac_verifies_and_rejects_tampering_or_zero_nonce() {
-        let cert = [0x11u8; 32];
-        let other_cert = [0x22u8; 32];
-        let sn = [0x33u8; 32];
-        let cn = [0x44u8; 32];
-        let zero = [0u8; 32];
+        let cert: [u8; 32] = rand::random();
+        let other_cert: [u8; 32] = loop {
+            let candidate: [u8; 32] = rand::random();
+            if candidate != cert {
+                break candidate;
+            }
+        };
+        let sn: [u8; 32] = loop {
+            let candidate: [u8; 32] = rand::random();
+            if !is_all_zero_nonce(&candidate) {
+                break candidate;
+            }
+        };
+        let cn: [u8; 32] = loop {
+            let candidate: [u8; 32] = rand::random();
+            if !is_all_zero_nonce(&candidate) {
+                break candidate;
+            }
+        };
+        let zero = decode_hex32(&"00".repeat(32)).expect("valid all-zero 64-char hex");
         let tok = "VXDC-DEMO-TEST-ABCD-1234-EFGH";
 
         let c_mac = compute_companion_client_hmac(tok, &cert, &sn, &cn);

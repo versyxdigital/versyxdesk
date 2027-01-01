@@ -249,6 +249,23 @@ def boot_and_configure_simulator(udid: str, device_class: str) -> None:
     run_cmd(status_cmd, check=True)
 
 
+def verify_live_desktop_not_blank(png_path: Path) -> None:
+    """Verifies the middle Metal desktop band (42%..65% Y) actually rendered the workstation UI
+    rather than an empty black frame from a missed initial keyframe."""
+    try:
+        from PIL import Image, ImageStat
+    except ImportError:
+        return
+    with Image.open(png_path) as im:
+        w, h = im.size
+        crop = im.crop((int(w * 0.12), int(h * 0.42), int(w * 0.88), int(h * 0.65))).convert("L")
+        mean = ImageStat.Stat(crop).mean[0]
+        if mean < 8.0:
+            raise RuntimeError(
+                f"{png_path.name} Metal desktop band appears blank/black (mean luminance {mean:.1f} < 8.0)"
+            )
+
+
 def dump_recent_crash_reports() -> None:
     diag_dir = Path.home() / "Library" / "Logs" / "DiagnosticReports"
     if not diag_dir.is_dir():
@@ -323,6 +340,8 @@ def capture_locale_once(
         )
         strip_png_alpha_to_rgb(out_png)
         w, h, _ = read_png_info(out_png)
+        if screen == "01_live_desktop":
+            verify_live_desktop_not_blank(out_png)
         if recorded_dims is None:
             recorded_dims = (w, h)
         print(f"[capture]     {spec.asc_locale}/{screen}.png ({w}x{h}, {time.monotonic() - s_t0:.1f}s)", flush=True)

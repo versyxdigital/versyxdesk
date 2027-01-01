@@ -75,7 +75,7 @@ private struct ScreenshotDemoCopy: Sendable {
                 buildServerDesc: "Hôte CI et Docker",
                 homePcDesc: "Prêt pour Wake-on-LAN",
                 approvalLabel: "Lancer les tests",
-                approvalActionSummary: "Clic sur Run Tests (880, 410)",
+                approvalActionSummary: "Clic sur Run Tests (880, 452)",
                 threadTitle: "Vérifier l'état du système",
                 threadPrompt: "Vérifie l'état du système et de Docker sur Studio Workstation.",
                 threadReplyMarkdown: """
@@ -100,7 +100,7 @@ private struct ScreenshotDemoCopy: Sendable {
                 buildServerDesc: "CI- & Docker-Host",
                 homePcDesc: "Bereit für Wake-on-LAN",
                 approvalLabel: "Tests ausführen",
-                approvalActionSummary: "Klick auf Run Tests (880, 410)",
+                approvalActionSummary: "Klick auf Run Tests (880, 452)",
                 threadTitle: "Systemzustand prüfen",
                 threadPrompt: "Prüfe Systemzustand und Docker-Status auf Studio Workstation.",
                 threadReplyMarkdown: """
@@ -125,7 +125,7 @@ private struct ScreenshotDemoCopy: Sendable {
                 buildServerDesc: "Servidor CI y Docker",
                 homePcDesc: "Listo para Wake-on-LAN",
                 approvalLabel: "Ejecutar pruebas",
-                approvalActionSummary: "Clic en Run Tests (880, 410)",
+                approvalActionSummary: "Clic en Run Tests (880, 452)",
                 threadTitle: "Revisar estado del sistema",
                 threadPrompt: "Revisa el estado del sistema y de Docker en Studio Workstation.",
                 threadReplyMarkdown: """
@@ -150,7 +150,7 @@ private struct ScreenshotDemoCopy: Sendable {
                 buildServerDesc: "Host CI e Docker",
                 homePcDesc: "Pronto per Wake-on-LAN",
                 approvalLabel: "Avvia i test",
-                approvalActionSummary: "Clic su Run Tests (880, 410)",
+                approvalActionSummary: "Clic su Run Tests (880, 452)",
                 threadTitle: "Controlla stato sistema",
                 threadPrompt: "Controlla lo stato del sistema e di Docker su Studio Workstation.",
                 threadReplyMarkdown: """
@@ -175,7 +175,7 @@ private struct ScreenshotDemoCopy: Sendable {
                 buildServerDesc: "Host CI i Docker",
                 homePcDesc: "Gotowy na Wake-on-LAN",
                 approvalLabel: "Uruchom testy",
-                approvalActionSummary: "Kliknięcie Run Tests (880, 410)",
+                approvalActionSummary: "Kliknięcie Run Tests (880, 452)",
                 threadTitle: "Sprawdź stan systemu",
                 threadPrompt: "Sprawdź stan systemu i kontenerów Docker na Studio Workstation.",
                 threadReplyMarkdown: """
@@ -200,7 +200,7 @@ private struct ScreenshotDemoCopy: Sendable {
                 buildServerDesc: "Host de CI e Docker",
                 homePcDesc: "Pronto para Wake-on-LAN",
                 approvalLabel: "Executar testes",
-                approvalActionSummary: "Clique em Run Tests (880, 410)",
+                approvalActionSummary: "Clique em Run Tests (880, 452)",
                 threadTitle: "Verificar saúde do sistema",
                 threadPrompt: "Verifique a saúde do sistema e o status do Docker no Studio Workstation.",
                 threadReplyMarkdown: """
@@ -225,7 +225,7 @@ private struct ScreenshotDemoCopy: Sendable {
                 buildServerDesc: "Сервер CI и Docker",
                 homePcDesc: "Готов к Wake-on-LAN",
                 approvalLabel: "Запустить тесты",
-                approvalActionSummary: "Клик по Run Tests (880, 410)",
+                approvalActionSummary: "Клик по Run Tests (880, 452)",
                 threadTitle: "Проверка состояния системы",
                 threadPrompt: "Проверь состояние системы и статус Docker на Studio Workstation.",
                 threadReplyMarkdown: """
@@ -250,7 +250,7 @@ private struct ScreenshotDemoCopy: Sendable {
                 buildServerDesc: "Сервер CI та Docker",
                 homePcDesc: "Готовий до Wake-on-LAN",
                 approvalLabel: "Запустити тести",
-                approvalActionSummary: "Клік по Run Tests (880, 410)",
+                approvalActionSummary: "Клік по Run Tests (880, 452)",
                 threadTitle: "Перевірка стану системи",
                 threadPrompt: "Перевір стан системи та статус Docker на Studio Workstation.",
                 threadReplyMarkdown: """
@@ -275,7 +275,7 @@ private struct ScreenshotDemoCopy: Sendable {
                 buildServerDesc: "CI・Docker ホスト",
                 homePcDesc: "Wake-on-LAN 対応",
                 approvalLabel: "テストを実行",
-                approvalActionSummary: "Run Tests をクリック (880, 410)",
+                approvalActionSummary: "Run Tests をクリック (880, 452)",
                 threadTitle: "システム状態を確認",
                 threadPrompt: "Studio Workstation のシステム状態と Docker の稼働状況を確認して。",
                 threadReplyMarkdown: """
@@ -300,7 +300,7 @@ private struct ScreenshotDemoCopy: Sendable {
                 buildServerDesc: "CI 与 Docker 主机",
                 homePcDesc: "支持 Wake-on-LAN 唤醒",
                 approvalLabel: "运行测试",
-                approvalActionSummary: "点击 Run Tests (880, 410)",
+                approvalActionSummary: "点击 Run Tests (880, 452)",
                 threadTitle: "检查系统健康状态",
                 threadPrompt: "检查 Studio Workstation 的系统状态和 Docker 容器运行情况。",
                 threadReplyMarkdown: """
@@ -325,7 +325,7 @@ private struct ScreenshotDemoCopy: Sendable {
                 buildServerDesc: "CI 및 Docker 호스트",
                 homePcDesc: "Wake-on-LAN 준비됨",
                 approvalLabel: "테스트 실행",
-                approvalActionSummary: "Run Tests 클릭 (880, 410)",
+                approvalActionSummary: "Run Tests 클릭 (880, 452)",
                 threadTitle: "시스템 상태 확인",
                 threadPrompt: "Studio Workstation의 시스템 상태와 Docker 컨테이너를 확인해 줘.",
                 threadReplyMarkdown: """
@@ -350,7 +350,7 @@ private struct ScreenshotDemoCopy: Sendable {
                 buildServerDesc: "CI & Docker host",
                 homePcDesc: "Wake-on-LAN ready",
                 approvalLabel: "Run Release Tests",
-                approvalActionSummary: "Click Run Tests (880, 410)",
+                approvalActionSummary: "Click Run Tests (880, 452)",
                 threadTitle: "Check system health",
                 threadPrompt: "Inspect system health and Docker status on Studio Workstation.",
                 threadReplyMarkdown: """
@@ -484,7 +484,7 @@ private enum ScreenshotDesktopCanvasRenderer {
     private static func drawGhostPreviewDesktop(in cg: CGContext, size: CGSize) {
         drawBackgroundGradient(in: cg, size: size)
 
-        // Clean centered CI / Release Runner window with a prominent "Run Tests" button at (880, 410)
+        // Clean centered CI / Release Runner window with a prominent "Run Tests" button at (880, 452)
         let winRect = CGRect(x: 120, y: 84, width: 1040, height: 520)
         drawWindowFrame(in: cg, rect: winRect, title: "Workspace Runner — Studio Workstation", scale: 1.0)
 
@@ -509,8 +509,8 @@ private enum ScreenshotDesktopCanvasRenderer {
             y += idx == 0 ? 40 : 34
         }
 
-        // Primary action button centered at (880, 410) inside 1280x720 canvas
-        let btnRect = CGRect(x: 786, y: 380, width: 188, height: 60)
+        // Primary action button centered at (880, 452) inside 1280x720 canvas
+        let btnRect = CGRect(x: 786, y: 422, width: 188, height: 60)
         let btnPath = UIBezierPath(roundedRect: btnRect, cornerRadius: 12)
         UIColor(red: 0.13, green: 0.77, blue: 0.37, alpha: 0.22).setFill()
         btnPath.fill()
@@ -530,7 +530,7 @@ private enum ScreenshotDesktopCanvasRenderer {
         ))
 
         // Secondary cancel button to its left
-        let cancelRect = CGRect(x: 606, y: 380, width: 156, height: 60)
+        let cancelRect = CGRect(x: 606, y: 422, width: 156, height: 60)
         let cancelPath = UIBezierPath(roundedRect: cancelRect, cornerRadius: 12)
         UIColor(white: 0.18, alpha: 1).setFill()
         cancelPath.fill()
@@ -858,6 +858,40 @@ private final class ScreenshotKeymapStorage: KeymapStorageProtocol, @unchecked S
 private final class ScreenshotSessionDriver: DesktopSessionDriverProtocol, @unchecked Sendable {
     private let lock = NSLock()
     private var nextId: UInt64 = 100
+    private var nextFrameSeq: UInt64 = 1
+    private weak var observer: DesktopSessionObserverProtocol?
+    private let desktopWidth: UInt32
+    private let desktopHeight: UInt32
+    private let desktopRgba: Data
+
+    init(
+        observer: DesktopSessionObserverProtocol,
+        desktopWidth: UInt32,
+        desktopHeight: UInt32,
+        desktopRgba: Data
+    ) {
+        self.observer = observer
+        self.desktopWidth = desktopWidth
+        self.desktopHeight = desktopHeight
+        self.desktopRgba = desktopRgba
+    }
+
+    func emitDesktopFrame() {
+        lock.lock()
+        let seq = nextFrameSeq
+        nextFrameSeq += 1
+        let obs = observer
+        lock.unlock()
+        obs?.onRgbaFrame(
+            RgbaFrameModel(
+                monitorIndex: 0,
+                width: desktopWidth,
+                height: desktopHeight,
+                seq: seq,
+                rgba: desktopRgba
+            )
+        )
+    }
 
     func disconnect() {}
     func setNetworkChanged() {}
@@ -875,7 +909,9 @@ private final class ScreenshotSessionDriver: DesktopSessionDriverProtocol, @unch
     func sendClipboardText(_ text: String) {}
     func sendClipboardImage(pngBytes: Data) throws {}
     func selectMonitor(_ monitorIndex: UInt32) {}
-    func requestKeyframe() {}
+    func requestKeyframe() {
+        emitDesktopFrame()
+    }
     func setAudioEnabled(_ enabled: Bool) {}
     func setVideoCodecConfig(_ config: VideoCodecConfigModel) throws {}
     func reportVideoDecodeOk() {}
@@ -1020,11 +1056,11 @@ private final class ScreenshotCompanionDriver: CompanionClientDriverProtocol, @u
                     action: CompanionActionPreviewDTO(
                         type: "click",
                         x: 880,
-                        y: 410,
+                        y: 452,
                         button: "left",
                         resolvedX: 880,
-                        resolvedY: 410,
-                        resolvedRect: CompanionUiRectDTO(x: 786, y: 380, width: 188, height: 60),
+                        resolvedY: 452,
+                        resolvedRect: CompanionUiRectDTO(x: 786, y: 422, width: 188, height: 60),
                         resolvedLabel: "Run Tests"
                     ),
                     actionMeta: CompanionActionPreviewMetaDTO(willSubmit: true),
@@ -1250,10 +1286,15 @@ private final class ScreenshotCoreBridge: VersyxCoreBridgeProtocol, @unchecked S
     }
 
     func connectSession(spec: HostConnectionSpec, observer: DesktopSessionObserverProtocol) throws -> DesktopSessionDriverProtocol {
-        let driver = ScreenshotSessionDriver()
         let w = desktopWidth
         let h = desktopHeight
         let rgba = desktopRgba
+        let driver = ScreenshotSessionDriver(
+            observer: observer,
+            desktopWidth: w,
+            desktopHeight: h,
+            desktopRgba: rgba
+        )
 
         DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + 0.04) {
             let monitors = [
@@ -1335,9 +1376,11 @@ private final class ScreenshotCoreBridge: VersyxCoreBridgeProtocol, @unchecked S
                     quicCwndBytes: 262_144
                 )
             )
-            observer.onRgbaFrame(
-                RgbaFrameModel(monitorIndex: 0, width: w, height: h, seq: 1, rgba: rgba)
-            )
+            driver.emitDesktopFrame()
+            // Re-emit once after initial scenePhase `.inactive -> .active` transition settles.
+            DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + 0.35) {
+                driver.emitDesktopFrame()
+            }
         }
         return driver
     }
@@ -1651,6 +1694,7 @@ struct ScreenshotShowcaseRootView: View {
     private func applySessionStateImmediately(_ vm: SessionViewModel, for screen: ScreenshotScreenId) {
         switch screen {
         case .liveDesktop:
+            vm.requestKeyframe()
             vm.applyScreenshotShowcaseState(
                 expandedTelemetry: true,
                 keyboardBar: .shortcuts,

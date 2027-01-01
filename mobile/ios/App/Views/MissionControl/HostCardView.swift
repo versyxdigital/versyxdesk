@@ -77,8 +77,11 @@ struct HostCardView: View {
 
             if isSleeping && host.hasValidWolMac {
                 Button(action: onWake) {
-                    Label(l10n.tr(.commonWake, fallback: "Wake"), systemImage: "power")
-                        .font(.subheadline.weight(.medium))
+                    HStack(spacing: 5) {
+                        Image(systemName: "power")
+                        Text(l10n.tr(.commonWake, fallback: "Wake"))
+                    }
+                    .font(.subheadline.weight(.medium))
                 }
                 .buttonStyle(.bordered)
                 .tint(VersyxTheme.warningAmber)

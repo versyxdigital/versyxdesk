@@ -8,22 +8,35 @@ private enum RootShellTab: Hashable {
 
 @main
 struct VersyxDeskApp: App {
-    @Environment(\.scenePhase) private var scenePhase
+    #if DEBUG
+    private let screenshotConfig: ScreenshotShowcaseConfig? = ScreenshotShowcaseConfig.fromProcessArguments()
+    #endif
 
-    private let coreBridge: UniFfiCoreBridge
-    private let shareInbox: ShareInboxService
-    private let notificationService: CompanionNotificationService
-    @StateObject private var vault: VaultCoordinator
-    @StateObject private var store: MissionControlStore
-    @StateObject private var l10n: LocalizationStore
-    @StateObject private var keymapStore: KeymapProfileStore
-    @StateObject private var companionStore: CompanionStore
-    @State private var selectedTab: RootShellTab = .targets
-    @State private var activeSession: ActiveSessionLaunch?
-    @State private var showRootQRScanner: Bool = false
-    @State private var qrScanOriginTab: RootShellTab = .targets
-    @State private var pendingScannedQrPayload: String?
-    @State private var pendingLockedDeepLinkUrl: URL?
+    var body: some Scene {
+        WindowGroup {
+            #if DEBUG
+            if let screenshotConfig {
+                ScreenshotShowcaseRootView(config: screenshotConfig)
+            } else {
+                LiveVersyxDeskRootView()
+            }
+            #else
+            LiveVersyxDeskRootView()
+            #endif
+        }
+    }
+}
+
+@MainActor
+private final class LiveAppContainer: ObservableObject {
+    let coreBridge: UniFfiCoreBridge
+    let shareInbox: ShareInboxService
+    let notificationService: CompanionNotificationService
+    let vault: VaultCoordinator
+    let store: MissionControlStore
+    let l10n: LocalizationStore
+    let keymapStore: KeymapProfileStore
+    let companionStore: CompanionStore
 
     init() {
         let bridge = UniFfiCoreBridge()
@@ -48,16 +61,53 @@ struct VersyxDeskApp: App {
         self.coreBridge = bridge
         self.shareInbox = shareSvc
         self.notificationService = notifSvc
-        _vault = StateObject(wrappedValue: vaultCoord)
-        _store = StateObject(wrappedValue: mcStore)
-        _l10n = StateObject(wrappedValue: locStore)
-        _keymapStore = StateObject(wrappedValue: kmStore)
-        _companionStore = StateObject(wrappedValue: compStore)
+        self.vault = vaultCoord
+        self.store = mcStore
+        self.l10n = locStore
+        self.keymapStore = kmStore
+        self.companionStore = compStore
     }
+}
 
-    var body: some Scene {
-        WindowGroup {
-            ZStack {
+@MainActor
+private struct LiveVersyxDeskRootView: View {
+    @StateObject private var container = LiveAppContainer()
+
+    var body: some View {
+        LiveVersyxDeskContentView(
+            coreBridge: container.coreBridge,
+            shareInbox: container.shareInbox,
+            notificationService: container.notificationService,
+            vault: container.vault,
+            store: container.store,
+            l10n: container.l10n,
+            keymapStore: container.keymapStore,
+            companionStore: container.companionStore
+        )
+    }
+}
+
+@MainActor
+private struct LiveVersyxDeskContentView: View {
+    @Environment(\.scenePhase) private var scenePhase
+
+    let coreBridge: UniFfiCoreBridge
+    let shareInbox: ShareInboxService
+    let notificationService: CompanionNotificationService
+    @ObservedObject var vault: VaultCoordinator
+    @ObservedObject var store: MissionControlStore
+    @ObservedObject var l10n: LocalizationStore
+    @ObservedObject var keymapStore: KeymapProfileStore
+    @ObservedObject var companionStore: CompanionStore
+    @State private var selectedTab: RootShellTab = .targets
+    @State private var activeSession: ActiveSessionLaunch?
+    @State private var showRootQRScanner: Bool = false
+    @State private var qrScanOriginTab: RootShellTab = .targets
+    @State private var pendingScannedQrPayload: String?
+    @State private var pendingLockedDeepLinkUrl: URL?
+
+    var body: some View {
+        ZStack {
                 TabView(selection: $selectedTab) {
                     MissionControlView(
                         store: store,
@@ -197,7 +247,6 @@ struct VersyxDeskApp: App {
                     }
                 }
             }
-        }
     }
 
     private func scanShareInboxIfReady() {

@@ -65,6 +65,14 @@ At release time, `ios-testflight`:
   - Privacy manifests in both [mobile/ios/App/PrivacyInfo.xcprivacy](../mobile/ios/App/PrivacyInfo.xcprivacy) (`CA92.1`, `C617.1`, `3B52.1`, `35F9.1`) and [mobile/ios/ShareExtension/PrivacyInfo.xcprivacy](../mobile/ios/ShareExtension/PrivacyInfo.xcprivacy) (`C617.1`, `3B52.1`) declaring `NSPrivacyTracking: false` and zero collected data types.
   - Bundled `LICENSE`, `NOTICE`, and `THIRD_PARTY_LICENSES_MOBILE.txt` viewable in-app under **About → Licenses**, plus opaque 1024×1024 RGB app icon (`AppIcon-1024.png`, zero alpha channel) in [mobile/ios/App/Resources/Assets.xcassets/AppIcon.appiconset/Contents.json](../mobile/ios/App/Resources/Assets.xcassets/AppIcon.appiconset/Contents.json).
 
+### Automated 12-Locale App Store Screenshots (Zero-Mac Workflow)
+
+Run **Actions → iOS App Store Screenshots → Run workflow** (`.github/workflows/ios-screenshots.yml`) on `xcode-27` to generate sanitized screenshots across all 12 supported locales (`en-GB`/`en-US`, `fr-FR`, `de-DE`, `es-ES`, `it`, `pl`, `pt-BR`, `ru`, `uk`, `ja`, `zh-Hans`, `ko`):
+
+- **How it works:** Builds Debug `VersyxDesk.app` for `iphonesimulator` with simulator-only `XCFramework` (`scripts/build-ios-xcframework.sh --profile debug --sim-only`), boots a 6.9" iPhone Pro Max (and optionally 13" iPad Pro) Simulator with Apple's clean `9:41` status bar, and drives the `#if DEBUG`-only `--versyx-screenshot-mode` showcase ([mobile/ios/App/Debug/ScreenshotShowcaseView.swift](../mobile/ios/App/Debug/ScreenshotShowcaseView.swift) — completely stripped from Release/TestFlight builds) via [scripts/capture-ios-screenshots.py](../scripts/capture-ios-screenshots.py).
+- **Monochrome framing & preview gallery:** [scripts/frame-appstore-screenshots.py](../scripts/frame-appstore-screenshots.py) wraps raw PNGs into exact App Store Connect RGB PNGs (`1320×2868` / `2064×2752`) with localized headlines and generates `preview.html`. Download the workflow artifact ZIP and open `preview.html` locally to review both `framed/` and `raw/` sets across every locale.
+- **Optional direct App Store Connect upload:** Set `upload_to_app_store_connect: true` (using your existing `APP_STORE_CONNECT_API_*` secrets) or run [scripts/upload-appstore-screenshots.py](../scripts/upload-appstore-screenshots.py) locally to upload and order screenshots directly on the editable App Store version for all matching localizations.
+
 ---
 
 ## 3. Android Direct APKs & Google Play (`.aab`)

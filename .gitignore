@@ -7,6 +7,8 @@ agent-activity/
 !.env.example
 .DS_Store
 Thumbs.db
+__pycache__/
+*.pyc
 mobile/ios/Generated/
 mobile/ios/Frameworks/*.xcframework/
 mobile/android/app/src/main/java/uniffi/

@@ -1617,6 +1617,22 @@ final class SessionViewModel: ObservableObject {
             visible: showCursor
         )
     }
+
+    #if DEBUG
+    /// Seeds deterministic UI state (expanded telemetry HUD, keyboard bar, sheets, and sanitized
+    /// file transfer rows) exclusively during `--versyx-screenshot-mode` Simulator captures.
+    func applyScreenshotShowcaseState(
+        expandedTelemetry: Bool = false,
+        keyboardBar: KeyboardBarMode? = nil,
+        activeSheet: SessionActiveSheet? = nil,
+        transfers: [ActiveTransferItem] = []
+    ) {
+        self.isTelemetryExpanded = expandedTelemetry
+        self.keyboardBarMode = keyboardBar
+        self.activeTransfers = transfers
+        self.activeSheet = activeSheet
+    }
+    #endif
 }
 
 /// Lock-guarded hot input dispatch state allowing 120–250 Hz `GCMouse` and `GCController`

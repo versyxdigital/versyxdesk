@@ -1,0 +1,239 @@
+name: iOS App Store Screenshots
+
+on:
+  workflow_dispatch:
+    inputs:
+      devices:
+        description: Device family to capture (Apple only requires 6.9" iPhone; iPad optional)
+        type: choice
+        options:
+          - iphone
+          - both
+          - ipad
+        default: iphone
+      locales:
+        description: Comma-separated BCP-47 locales (e.g. "en,fr,ja") or "all" for all 12 locales
+        type: string
+        required: true
+        default: all
+      english_locale:
+        description: Primary App Store Connect English locale folder name
+        type: choice
+        options:
+          - en-GB
+          - en-US
+        default: en-GB
+      upload_style:
+        description: Screenshot style to upload to App Store Connect (artifact ZIP always includes both)
+        type: choice
+        options:
+          - framed
+          - raw
+        default: framed
+      upload_to_app_store_connect:
+        description: Upload directly to the editable App Store Connect version using existing ASC API secrets
+        type: boolean
+        default: false
+      app_store_version:
+        description: Optional App Store version string (e.g. 0.3.0); leave blank to auto-select the editable version
+        type: string
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-screenshots-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  capture-and-frame:
+    name: Capture & Frame 12-Locale iOS Screenshots
+    runs-on: xcode-27
+    timeout-minutes: 40
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check App Store Connect API secret availability
+        id: asc_gate
+        env:
+          ASC_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          ASC_ISSUER: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          ASC_P8: ${{ secrets.APP_STORE_CONNECT_API_PRIVATE_KEY_P8 }}
+        run: |
+          if [[ -n "$ASC_KEY_ID" && -n "$ASC_ISSUER" && -n "$ASC_P8" ]]; then
+            echo "has_asc=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_asc=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Rust stable toolchain with iOS Simulator target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios-sim
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: mobile-ios-ci
+
+      - name: Install XcodeGen & Pillow (isolated venv)
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          python3 -m venv "$RUNNER_TEMP/shot-venv"
+          "$RUNNER_TEMP/shot-venv/bin/pip" install --quiet --upgrade pip Pillow
+
+      - name: Generate Swift UniFFI bindings (debug)
+        run: bash scripts/generate-mobile-bindings.sh --profile debug --swift-only
+
+      - name: Build simulator-only VersyxDeskMobileCore.xcframework
+        run: bash scripts/build-ios-xcframework.sh --profile debug --sim-only
+
+      - name: Generate Xcode project
+        working-directory: mobile/ios
+        run: xcodegen generate
+
+      - name: Build Debug VersyxDesk.app for iOS Simulator
+        id: build_sim
+        run: |
+          set -euo pipefail
+          DERIVED="$RUNNER_TEMP/VersyxDeskScreenshotsDerived"
+          rm -rf "$DERIVED"
+          xcodebuild build \
+            -project mobile/ios/VersyxDesk.xcodeproj \
+            -scheme VersyxDesk \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -destination "generic/platform=iOS Simulator" \
+            -derivedDataPath "$DERIVED" \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=YES \
+            CODE_SIGN_IDENTITY="-" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=YES \
+            DEVELOPMENT_TEAM=""
+
+          APP_PATH="$DERIVED/Build/Products/Debug-iphonesimulator/VersyxDesk.app"
+          if [[ ! -d "$APP_PATH" ]]; then
+            echo "Expected VersyxDesk.app not found at $APP_PATH" >&2
+            exit 1
+          fi
+          echo "app_path=$APP_PATH" >> "$GITHUB_OUTPUT"
+
+      - name: Capture sanitized multi-locale iOS Simulator screenshots
+        env:
+          APP_PATH: ${{ steps.build_sim.outputs.app_path }}
+          INPUT_DEVICES: ${{ inputs.devices }}
+          INPUT_LOCALES: ${{ inputs.locales }}
+          INPUT_EN_LOCALE: ${{ inputs.english_locale }}
+        run: |
+          set -euo pipefail
+          rm -rf dist-screenshots
+          "$RUNNER_TEMP/shot-venv/bin/python" scripts/capture-ios-screenshots.py \
+            --app-path "$APP_PATH" \
+            --output-dir dist-screenshots/raw \
+            --device "$INPUT_DEVICES" \
+            --locales "$INPUT_LOCALES" \
+            --english-locale "$INPUT_EN_LOCALE"
+
+      - name: Composite monochrome App Store marketing frames & HTML gallery
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/shot-venv/bin/python" scripts/frame-appstore-screenshots.py \
+            --raw-dir dist-screenshots/raw \
+            --framed-dir dist-screenshots/framed \
+            --preview-html dist-screenshots/preview.html
+
+      - name: Summarize generated screenshots
+        run: |
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          from pathlib import Path
+
+          raw_m = json.loads(Path("dist-screenshots/raw/manifest.json").read_text(encoding="utf-8"))
+          framed_m = json.loads(Path("dist-screenshots/framed/manifest.json").read_text(encoding="utf-8"))
+          print("## Generated iOS App Store Screenshots")
+          print("")
+          print("| Device | Simulator | Raw Resolution | Framed Resolution | Locales | Screens / Locale |")
+          print("| --- | --- | --- | --- | --- | --- |")
+          for dev, info in raw_m.get("devices", {}).items():
+              f_info = framed_m.get("devices", {}).get(dev, {})
+              locs = sorted(info.get("locales", {}).keys())
+              n_screens = len(info.get("screens", []))
+              print(
+                  f"| `{dev}` | {info.get('simulator_name')} ({info.get('simulator_os')}) "
+                  f"| `{info.get('width')}×{info.get('height')}` "
+                  f"| `{f_info.get('width')}×{f_info.get('height')}` "
+                  f"| {len(locs)} ({', '.join(f'`{l}`' for l in locs)}) | {n_screens} |"
+              )
+          print("")
+          print("Download the **`versyxdesk-ios-screenshots-*`** artifact ZIP and open `preview.html` in any browser to inspect all locales (both Framed and Raw).")
+          print("")
+          PY
+
+      - name: Upload localized screenshots artifact (framed, raw & preview.html)
+        uses: actions/upload-artifact@v4
+        with:
+          name: versyxdesk-ios-screenshots-${{ inputs.devices }}-${{ github.run_number }}
+          path: dist-screenshots/
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Upload screenshots to App Store Connect
+        if: inputs.upload_to_app_store_connect == true && steps.asc_gate.outputs.has_asc == 'true'
+        env:
+          ASC_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          ASC_ISSUER: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          ASC_P8: ${{ secrets.APP_STORE_CONNECT_API_PRIVATE_KEY_P8 }}
+          UPLOAD_STYLE: ${{ inputs.upload_style }}
+          APP_VERSION: ${{ inputs.app_store_version }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$ASC_KEY_ID" =~ ^[A-Za-z0-9]+$ ]]; then
+            echo "Invalid APP_STORE_CONNECT_API_KEY_ID format." >&2
+            exit 1
+          fi
+          KEY_DIR="$RUNNER_TEMP/asc-keys"
+          KEY_FILE="$KEY_DIR/AuthKey_${ASC_KEY_ID}.p8"
+          mkdir -p "$KEY_DIR"
+          chmod 700 "$KEY_DIR"
+          if printf '%s' "$ASC_P8" | grep -q 'BEGIN PRIVATE KEY'; then
+            printf '%s\n' "$ASC_P8" > "$KEY_FILE"
+          else
+            printf '%s' "$ASC_P8" | tr -d '[:space:]' | base64 --decode > "$KEY_FILE"
+          fi
+          chmod 600 "$KEY_FILE"
+
+          EXTRA_ARGS=()
+          if [[ -n "$APP_VERSION" ]]; then
+            EXTRA_ARGS=(--version "$APP_VERSION")
+          fi
+
+          python3 scripts/upload-appstore-screenshots.py \
+            --screenshots-dir "dist-screenshots/${UPLOAD_STYLE}" \
+            --bundle-id digital.versyx.versyxdesk \
+            --key-id "$ASC_KEY_ID" \
+            --issuer-id "$ASC_ISSUER" \
+            --key-file "$KEY_FILE" \
+            --summary-md "$GITHUB_STEP_SUMMARY" \
+            ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
+
+      - name: Fail clearly if App Store Connect upload requested without secrets
+        if: inputs.upload_to_app_store_connect == true && steps.asc_gate.outputs.has_asc == 'false'
+        run: |
+          echo "upload_to_app_store_connect=true was selected, but APP_STORE_CONNECT_API_* secrets are not configured." >&2
+          exit 1
+
+      - name: Clean up ephemeral App Store Connect private key
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/asc-keys"

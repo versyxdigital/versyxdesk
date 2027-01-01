@@ -79,6 +79,17 @@ struct SessionControlsSheet: View {
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var l10n: LocalizationStore
     @EnvironmentObject private var vault: VaultCoordinator
+    @State private var selectedDetent: PresentationDetent
+
+    init(
+        viewModel: SessionViewModel,
+        initialDetent: PresentationDetent = .medium,
+        onDisconnect: @escaping () -> Void
+    ) {
+        self.viewModel = viewModel
+        self.onDisconnect = onDisconnect
+        _selectedDetent = State(initialValue: initialDetent)
+    }
 
     private var hasAnyToolCapability: Bool {
         viewModel.capabilities.clipboardAllowed
@@ -112,7 +123,7 @@ struct SessionControlsSheet: View {
             }
         }
         .preferredColorScheme(.dark)
-        .presentationDetents([.medium, .large])
+        .presentationDetents([.medium, .large], selection: $selectedDetent)
         .presentationDragIndicator(.visible)
         .onChange(of: vault.isLocked) { _, locked in
             if locked { dismiss() }

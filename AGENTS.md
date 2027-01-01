@@ -26,11 +26,15 @@ VersyxDesk is a 4-crate Cargo workspace (Rust 2024 edition; Windows 10/11 MSVC d
 │   ├── ci.yml                         # PR & develop checks: cross-platform core + workspace Clippy (-D warnings), license audit, workspace tests
 │   ├── mobile-ci.yml                  # Mobile CI matrix: Rust loopback soak (Windows), SwiftPM/XCFramework/Simulator XCTest (macOS), cargo-ndk/Gradle/16 KB/API 34 Emulator (Linux)
 │   ├── release.yml                    # Main push: Windows x64 EXEs + optional signed Android APKs, unified SHA256SUMS.txt, atomic GitHub Release
-│   └── mobile-release.yml             # Store distribution: signed iOS IPA -> TestFlight (macOS) & signed Android Play .aab -> Play Console (Linux)
+│   ├── mobile-release.yml             # Store distribution: signed iOS IPA -> TestFlight (macOS) & signed Android Play .aab -> Play Console (Linux)
+│   └── ios-screenshots.yml            # Zero-Mac 12-locale iOS Simulator screenshot capture, Versyx monochrome framing & optional App Store Connect API upload
 ├── scripts/
 │   ├── audit-licenses.ps1             # Cross-platform Rust (Windows/iOS/Android), Swift & Gradle SPDX license audit + THIRD_PARTY_LICENSES{_MOBILE}.txt sync
 │   ├── generate-mobile-bindings.{ps1,sh} # Deterministic UniFFI Swift & Kotlin bindings generator (--swift-only / --kotlin-only; outputs gitignored)
-│   ├── build-ios-xcframework.sh       # Deterministic static-lib-only VersyxDeskMobileCore.xcframework builder (aarch64-apple-ios + sim)
+│   ├── build-ios-xcframework.sh       # Deterministic static-lib-only VersyxDeskMobileCore.xcframework builder (aarch64-apple-ios + sim; --device-only / --sim-only)
+│   ├── capture-ios-screenshots.py     # Captures sanitized 24-bit RGB iOS Simulator PNGs across all 12 locales via #if DEBUG showcase mode
+│   ├── frame-appstore-screenshots.py  # Composites Versyx monochrome App Store marketing cards (12 locales) & preview.html gallery
+│   ├── upload-appstore-screenshots.py # Direct App Store Connect REST API v1 screenshot uploader (ES256 JWT, pre-flight PNG validation, ordering)
 │   ├── verify-android-16kb-alignment.sh # Verifies Android 16 KB ELF PT_LOAD alignment, required .so libs, and APK ZIP_STORED offset alignment
 │   └── run-android-instrumented.sh    # Single-command Android API 34 Emulator instrumentation runner for android-emulator-runner@v2
 ├── mobile/

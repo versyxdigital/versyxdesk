@@ -168,9 +168,13 @@ struct CompanionHomeView: View {
 
                     VStack(spacing: 10) {
                         Button(action: onScanQR) {
-                            Label(l10n.tr(.qrScanQr, fallback: "Scan QR Code"), systemImage: "qrcode.viewfinder")
-                                .lineLimit(1)
-                                .frame(maxWidth: .infinity)
+                            HStack(spacing: 8) {
+                                Image(systemName: "qrcode.viewfinder")
+                                Text(l10n.tr(.qrScanQr, fallback: "Scan QR Code"))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.large)
@@ -179,9 +183,12 @@ struct CompanionHomeView: View {
                             resetPairingDraftFields()
                             showPairManualSheet = true
                         } label: {
-                            Label(l10n.tr(.qrPasteLink, fallback: "Paste Link"), systemImage: "link")
-                                .lineLimit(1)
-                                .frame(maxWidth: .infinity)
+                            HStack(spacing: 8) {
+                                Image(systemName: "link")
+                                Text(l10n.tr(.qrPasteLink, fallback: "Paste Link"))
+                                    .lineLimit(1)
+                            }
+                            .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.large)
@@ -462,8 +469,13 @@ struct CompanionHomeView: View {
                             Button {
                                 Task { await companionStore.resolveApproval(approval, approved: true) }
                             } label: {
-                                Label(l10n.tr(.companionApprove, fallback: "Approve"), systemImage: "checkmark")
-                                    .frame(maxWidth: .infinity)
+                                HStack(spacing: 6) {
+                                    Image(systemName: "checkmark")
+                                    Text(l10n.tr(.companionApprove, fallback: "Approve"))
+                                        .lineLimit(1)
+                                }
+                                .foregroundStyle(.white)
+                                .frame(maxWidth: .infinity)
                             }
                             .buttonStyle(.borderedProminent)
                             .tint(VersyxTheme.liveGreen)
@@ -471,8 +483,12 @@ struct CompanionHomeView: View {
                             Button(role: .destructive) {
                                 Task { await companionStore.resolveApproval(approval, approved: false) }
                             } label: {
-                                Label(l10n.tr(.companionDeny, fallback: "Deny"), systemImage: "xmark")
-                                    .frame(maxWidth: .infinity)
+                                HStack(spacing: 6) {
+                                    Image(systemName: "xmark")
+                                    Text(l10n.tr(.companionDeny, fallback: "Deny"))
+                                        .lineLimit(1)
+                                }
+                                .frame(maxWidth: .infinity)
                             }
                             .buttonStyle(.bordered)
                         }

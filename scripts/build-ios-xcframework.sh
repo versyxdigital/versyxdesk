@@ -2,12 +2,13 @@
 # Deterministically builds `mobile/ios/Frameworks/VersyxDeskMobileCore.xcframework`
 # (static-library-only, no duplicated module.modulemap; project.yml binds Generated/versyxdesk_mobile_coreFFI.modulemap).
 # Usage:
-#   scripts/build-ios-xcframework.sh [--profile debug|release] [--device-only] [--include-x86-sim]
+#   scripts/build-ios-xcframework.sh [--profile debug|release] [--device-only|--sim-only] [--include-x86-sim]
 
 set -euo pipefail
 
 PROFILE="release"
 DEVICE_ONLY=0
+SIM_ONLY=0
 INCLUDE_X86_SIM=0
 
 while [[ $# -gt 0 ]]; do
@@ -18,6 +19,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --device-only)
       DEVICE_ONLY=1
+      shift
+      ;;
+    --sim-only)
+      SIM_ONLY=1
       shift
       ;;
     --include-x86-sim)
@@ -40,6 +45,11 @@ if [[ "$PROFILE" != "debug" && "$PROFILE" != "release" ]]; then
   exit 2
 fi
 
+if [[ "$DEVICE_ONLY" -eq 1 && "$SIM_ONLY" -eq 1 ]]; then
+  echo "--device-only and --sim-only are mutually exclusive." >&2
+  exit 2
+fi
+
 if [[ "$(uname -s)" != "Darwin" ]]; then
   echo "scripts/build-ios-xcframework.sh must run on macOS (Xcode required)." >&2
   exit 1
@@ -59,15 +69,17 @@ export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-17.0}"
 
 cd "$REPO_ROOT"
 
-echo "[xcframework] Building versyxdesk-mobile-core ($PROFILE) for aarch64-apple-ios..."
-cargo build --locked -p versyxdesk-mobile-core --target aarch64-apple-ios ${CARGO_PROFILE_ARGS[@]+"${CARGO_PROFILE_ARGS[@]}"}
-IOS_DEVICE_LIB="$REPO_ROOT/target/aarch64-apple-ios/$PROFILE/libversyxdesk_mobile_core.a"
-if [[ ! -f "$IOS_DEVICE_LIB" ]]; then
-  echo "Missing built static library: $IOS_DEVICE_LIB" >&2
-  exit 1
+XCFRAMEWORK_ARGS=()
+if [[ "$SIM_ONLY" -eq 0 ]]; then
+  echo "[xcframework] Building versyxdesk-mobile-core ($PROFILE) for aarch64-apple-ios..."
+  cargo build --locked -p versyxdesk-mobile-core --target aarch64-apple-ios ${CARGO_PROFILE_ARGS[@]+"${CARGO_PROFILE_ARGS[@]}"}
+  IOS_DEVICE_LIB="$REPO_ROOT/target/aarch64-apple-ios/$PROFILE/libversyxdesk_mobile_core.a"
+  if [[ ! -f "$IOS_DEVICE_LIB" ]]; then
+    echo "Missing built static library: $IOS_DEVICE_LIB" >&2
+    exit 1
+  fi
+  XCFRAMEWORK_ARGS+=(-library "$IOS_DEVICE_LIB")
 fi
-
-XCFRAMEWORK_ARGS=(-library "$IOS_DEVICE_LIB")
 TEMP_LIPO_DIR=""
 cleanup() {
   if [[ -n "$TEMP_LIPO_DIR" && -d "$TEMP_LIPO_DIR" ]]; then

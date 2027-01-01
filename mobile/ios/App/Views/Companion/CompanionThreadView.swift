@@ -244,8 +244,8 @@ struct CompanionThreadView: View {
 
     private func messageBubble(_ msg: CompanionMessageDTO) -> some View {
         let isUser = msg.role.lowercased() == "user"
-        let activeRun = liveRun(for: msg)
-        let isRunning = (activeRun?.isLive == true) || (msg.executionSummary?.isLive == true)
+        let activeRun = isUser ? nil : liveRun(for: msg)
+        let isRunning = !isUser && ((activeRun?.isLive == true) || (msg.executionSummary?.isLive == true))
         let trimmedContent = msg.content.trimmingCharacters(in: .whitespacesAndNewlines)
 
         return VStack(alignment: isUser ? .trailing : .leading, spacing: 5) {
@@ -315,7 +315,7 @@ struct CompanionThreadView: View {
                             .controlSize(.mini)
                         }
                     }
-                } else if let summary = msg.executionSummary {
+                } else if !isUser, let summary = msg.executionSummary {
                     if let err = summary.error, !err.isEmpty {
                         Label {
                             Text(err)

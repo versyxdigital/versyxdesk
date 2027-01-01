@@ -13,6 +13,10 @@ struct RemoteSessionView: View {
     @StateObject private var viewModel: SessionViewModel
     @Binding var pendingShareBatchId: String?
     let onDismiss: () -> Void
+    #if DEBUG
+    private let showcaseControlsDetent: PresentationDetent
+    private let onShowcaseViewModelReady: ((SessionViewModel) -> Void)?
+    #endif
 
     init(
         spec: HostConnectionSpec,
@@ -42,7 +46,47 @@ struct RemoteSessionView: View {
         )
         self._pendingShareBatchId = pendingShareBatchId
         self.onDismiss = onDismiss
+        #if DEBUG
+        self.showcaseControlsDetent = .medium
+        self.onShowcaseViewModelReady = nil
+        #endif
     }
+
+    #if DEBUG
+    init(
+        spec: HostConnectionSpec,
+        coreBridge: VersyxCoreBridgeProtocol,
+        keymapStore: KeymapProfileStore,
+        shareInbox: ShareInboxService,
+        keyDeck: [ShortcutButtonModel],
+        initialTouchMode: TouchInputMode,
+        naturalScrolling: Bool,
+        autoSyncClipboard: Bool,
+        controllerFallbackToKeymap: Bool,
+        pendingShareBatchId: Binding<String?>,
+        showcaseControlsDetent: PresentationDetent,
+        onShowcaseViewModelReady: @escaping (SessionViewModel) -> Void,
+        onDismiss: @escaping () -> Void
+    ) {
+        _viewModel = StateObject(
+            wrappedValue: SessionViewModel(
+                spec: spec,
+                coreBridge: coreBridge,
+                keymapStore: keymapStore,
+                shareInbox: shareInbox,
+                keyDeck: keyDeck,
+                initialTouchMode: initialTouchMode,
+                naturalScrolling: naturalScrolling,
+                autoSyncClipboard: autoSyncClipboard,
+                controllerFallbackToKeymap: controllerFallbackToKeymap
+            )
+        )
+        self._pendingShareBatchId = pendingShareBatchId
+        self.onDismiss = onDismiss
+        self.showcaseControlsDetent = showcaseControlsDetent
+        self.onShowcaseViewModelReady = onShowcaseViewModelReady
+    }
+    #endif
 
     var body: some View {
         GeometryReader { geo in
@@ -200,6 +244,19 @@ struct RemoteSessionView: View {
         }) { sheet in
             switch sheet {
             case .controls:
+                #if DEBUG
+                SessionControlsSheet(
+                    viewModel: viewModel,
+                    initialDetent: showcaseControlsDetent,
+                    onDisconnect: {
+                        viewModel.disconnect()
+                        onDismiss()
+                    }
+                )
+                .environmentObject(l10n)
+                .environmentObject(vault)
+                .environment(\.locale, l10n.swiftUILocale)
+                #else
                 SessionControlsSheet(
                     viewModel: viewModel,
                     onDisconnect: {
@@ -210,6 +267,7 @@ struct RemoteSessionView: View {
                 .environmentObject(l10n)
                 .environmentObject(vault)
                 .environment(\.locale, l10n.swiftUILocale)
+                #endif
             case .displaySettings:
                 DisplaySettingsSheet(viewModel: viewModel)
                     .environmentObject(l10n)
@@ -239,6 +297,9 @@ struct RemoteSessionView: View {
         }
         .onAppear {
             viewModel.start()
+            #if DEBUG
+            onShowcaseViewModelReady?(viewModel)
+            #endif
         }
         .onDisappear {
             viewModel.disconnect()

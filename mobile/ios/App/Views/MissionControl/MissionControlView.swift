@@ -402,9 +402,13 @@ struct MissionControlView: View {
 
             VStack(spacing: 10) {
                 Button(action: onOpenQRScanner) {
-                    Label(l10n.tr(.qrScanQr, fallback: "Scan QR Code"), systemImage: "qrcode.viewfinder")
-                        .lineLimit(1)
-                        .frame(maxWidth: .infinity)
+                    HStack(spacing: 8) {
+                        Image(systemName: "qrcode.viewfinder")
+                        Text(l10n.tr(.qrScanQr, fallback: "Scan QR Code"))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
@@ -412,9 +416,12 @@ struct MissionControlView: View {
                 Button {
                     editorContext = EditorSheetContext(editingHost: nil, pairingDraft: nil)
                 } label: {
-                    Label(l10n.tr(.hostsAddPc, fallback: "Add PC"), systemImage: "plus")
-                        .lineLimit(1)
-                        .frame(maxWidth: .infinity)
+                    HStack(spacing: 8) {
+                        Image(systemName: "plus")
+                        Text(l10n.tr(.hostsAddPc, fallback: "Add PC"))
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.large)

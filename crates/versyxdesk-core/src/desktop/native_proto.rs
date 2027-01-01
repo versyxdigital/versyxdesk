@@ -689,12 +689,54 @@ pub fn coalesce_relative_mouse_deltas(dx_a: i32, dy_a: i32, dx_b: i32, dy_b: i32
             .clamp(-RELATIVE_MOUSE_DELTA_MAX, RELATIVE_MOUSE_DELTA_MAX),
     )
 }
-/// Minimum Adaptive Bitrate target in kbps (1.5 Mbps).
+/// Minimum Adaptive Bitrate target in kbps (1.5 Mbps desktop default).
 pub const VIDEO_MIN_BITRATE_KBPS: u32 = 1_500;
-/// Default Auto bitrate ceiling in kbps (15 Mbps).
+/// Minimum Adaptive Bitrate target in kbps for cellular/low-bandwidth mobile streams (300 kbps).
+pub const VIDEO_CELLULAR_MIN_BITRATE_KBPS: u32 = 300;
+/// Default Auto bitrate ceiling in kbps (15 Mbps desktop default).
 pub const VIDEO_DEFAULT_AUTO_MAX_BITRATE_KBPS: u32 = 15_000;
+/// Default Auto bitrate ceiling in kbps when `low_bandwidth_profile` is active (4 Mbps).
+pub const VIDEO_CELLULAR_DEFAULT_MAX_BITRATE_KBPS: u32 = 4_000;
 /// Maximum user-configurable bitrate ceiling in kbps (50 Mbps).
 pub const VIDEO_MAX_BITRATE_KBPS: u32 = 50_000;
+/// Bounds for client-requested explicit FPS cap (`0` = host default).
+pub const VIDEO_MIN_FPS_CAP: u32 = 10;
+pub const VIDEO_MAX_FPS_CAP: u32 = 120;
+/// Bounds for client-requested keyframe/GOP cadence in seconds (`0` = profile default).
+pub const VIDEO_MIN_KEYFRAME_INTERVAL_SECS: u32 = 2;
+/// Default desktop GOP interval (8 s) over reliable TLS/QUIC Media streams; explicit client
+/// `RequestKeyframe` handles instant recovery on reconnect, decode error, or monitor switch
+/// without periodic 2 s IDR bitrate spikes.
+pub const VIDEO_DEFAULT_KEYFRAME_INTERVAL_SECS: u32 = 8;
+pub const VIDEO_MAX_KEYFRAME_INTERVAL_SECS: u32 = 10;
+/// Maximum simultaneous touch contacts carried in a single `0x3F TouchEvent` frame.
+pub const MAX_TOUCH_CONTACTS_PER_EVENT: usize = 10;
+/// Fixed header length (bytes) for `0x3F TouchEvent` (`monitor_index: u32 + contact_count: u8`).
+pub const TOUCH_EVENT_HEADER_BYTES: usize = 5;
+/// Fixed wire size (bytes) per touch contact inside `0x3F TouchEvent`.
+pub const TOUCH_CONTACT_WIRE_BYTES: usize = 20;
+/// Maximum wire payload length (bytes) for `0x3F TouchEvent` (`5 + 10 * 20 = 205 B`).
+pub const MAX_TOUCH_EVENT_PAYLOAD_BYTES: usize =
+    TOUCH_EVENT_HEADER_BYTES + MAX_TOUCH_CONTACTS_PER_EVENT * TOUCH_CONTACT_WIRE_BYTES;
+/// Maximum touch contact bounding-box width/height in remote desktop pixels.
+pub const TOUCH_CONTACT_MAX_DIM: u16 = 512;
+/// Maximum touch contact pressure level (`0..=1024`, matching Win32 `POINTER_TOUCH_INFO`).
+pub const TOUCH_PRESSURE_MAX: u16 = 1024;
+/// Touch contact flags bitmask on `0x3F TouchEvent`.
+pub const TOUCH_FLAG_PRIMARY: u8 = 0x01;
+pub const TOUCH_FLAG_CONFIDENCE: u8 = 0x02;
+pub const TOUCH_FLAGS_MASK: u8 = 0x03;
+/// Exact wire payload length (bytes) for `0x3E GamepadEvent`.
+pub const GAMEPAD_EVENT_PAYLOAD_BYTES: usize = 17;
+/// Maximum simultaneous virtual XInput controller slots (`0..=3`).
+pub const MAX_GAMEPAD_SLOTS: u8 = 4;
+/// `flags` bit 0 on `0x3E GamepadEvent`: `1` = plugged in / active, `0` = unplug slot.
+pub const GAMEPAD_FLAG_CONNECTED: u8 = 0x01;
+pub const GAMEPAD_FLAGS_MASK: u8 = 0x01;
+/// Valid Xbox 360 / XUSB 16-bit button bitmask (bit 11 reserved).
+pub const GAMEPAD_BUTTONS_VALID_MASK: u16 = 0xF7FF;
+/// Maximum JSON bytes permitted in a single `0x4C GamepadStatus` packet.
+pub const MAX_GAMEPAD_STATUS_BYTES: usize = 512;
 /// Maximum discrete supported display modes returned in one `0x42 DisplayModeResponse`.
 pub const MAX_DISPLAY_MODES_PER_RESPONSE: usize = 32;
 /// Minimum safe resolution width/height allowed for dynamic display resizing.
@@ -782,6 +824,8 @@ const TAG_SUPPORT_CHAT_MESSAGE: u8 = 0x3A;
 const TAG_SHELL_CONTROL: u8 = 0x3B;
 const TAG_SHELL_INPUT: u8 = 0x3C;
 const TAG_FILE_BROWSER_REQUEST: u8 = 0x3D;
+const TAG_GAMEPAD_EVENT: u8 = 0x3E;
+const TAG_TOUCH_EVENT: u8 = 0x3F;
 // Placed at 0x40..=0x5F (skipping 0x20..=0x3F client->host range) so host->client tags never collide.
 const TAG_POWER_ACTION_RESULT: u8 = 0x40;
 const TAG_AUTH_PENDING: u8 = 0x41;
@@ -795,6 +839,253 @@ const TAG_SUPPORT_CHAT_EVENT: u8 = 0x48;
 const TAG_SHELL_OUTPUT: u8 = 0x49;
 const TAG_SHELL_EVENT: u8 = 0x4A;
 const TAG_FILE_BROWSER_RESPONSE: u8 = 0x4B;
+const TAG_GAMEPAD_STATUS: u8 = 0x4C;
+
+/// Lifecycle phase for a native multi-touch contact (`0x3F TouchEvent`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum TouchPhase {
+    Down = 0,
+    Move = 1,
+    Up = 2,
+    Cancel = 3,
+}
+
+impl TouchPhase {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Down),
+            1 => Some(Self::Move),
+            2 => Some(Self::Up),
+            3 => Some(Self::Cancel),
+            _ => None,
+        }
+    }
+}
+
+/// Single finger contact carried inside `0x3F TouchEvent` (exact 20 bytes on wire).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TouchContact {
+    pub contact_id: u32,
+    pub phase: TouchPhase,
+    pub flags: u8,
+    pub x: i32,
+    pub y: i32,
+    pub contact_width: u16,
+    pub contact_height: u16,
+    pub pressure: u16,
+}
+
+impl TouchContact {
+    pub fn sanitized(self) -> Self {
+        Self {
+            contact_id: self.contact_id,
+            phase: self.phase,
+            flags: self.flags & TOUCH_FLAGS_MASK,
+            x: self.x.clamp(0, MAX_NATIVE_FB_WIDTH as i32),
+            y: self.y.clamp(0, MAX_NATIVE_FB_HEIGHT as i32),
+            contact_width: self.contact_width.min(TOUCH_CONTACT_MAX_DIM),
+            contact_height: self.contact_height.min(TOUCH_CONTACT_MAX_DIM),
+            pressure: self.pressure.min(TOUCH_PRESSURE_MAX),
+        }
+    }
+
+    pub fn is_primary(self) -> bool {
+        (self.flags & TOUCH_FLAG_PRIMARY) != 0
+    }
+
+    pub fn has_confidence(self) -> bool {
+        (self.flags & TOUCH_FLAG_CONFIDENCE) != 0
+    }
+}
+
+/// Client-to-host native multi-touch frame (`0x3F`, strictly human-only, `1..=10` contacts).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TouchEventPayload {
+    pub monitor_index: u32,
+    pub contacts: Vec<TouchContact>,
+}
+
+impl TouchEventPayload {
+    /// Enforces `1..=10` contacts, unique `contact_id` per frame, and clamped coordinates/pressure.
+    pub fn validated(self) -> Result<Self, String> {
+        if self.contacts.is_empty() || self.contacts.len() > MAX_TOUCH_CONTACTS_PER_EVENT {
+            return Err(format!(
+                "TouchEvent contact count {} out of bounds (1..={MAX_TOUCH_CONTACTS_PER_EVENT}).",
+                self.contacts.len()
+            ));
+        }
+        let mut clean = Vec::with_capacity(self.contacts.len());
+        for c in self.contacts {
+            if clean
+                .iter()
+                .any(|prev: &TouchContact| prev.contact_id == c.contact_id)
+            {
+                return Err(format!(
+                    "TouchEvent contains duplicate contact_id {} in the same frame.",
+                    c.contact_id
+                ));
+            }
+            clean.push(c.sanitized());
+        }
+        Ok(Self {
+            monitor_index: self.monitor_index,
+            contacts: clean,
+        })
+    }
+}
+
+/// Client-to-host virtual Xbox 360 / XInput gamepad report (`0x3E`, exact 17 B BE, opt-in Owner-only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GamepadEventPayload {
+    pub slot: u8,
+    pub connected: bool,
+    pub buttons: u16,
+    pub left_trigger: u8,
+    pub right_trigger: u8,
+    pub thumb_lx: i16,
+    pub thumb_ly: i16,
+    pub thumb_rx: i16,
+    pub thumb_ry: i16,
+    pub seq: u16,
+}
+
+impl GamepadEventPayload {
+    pub fn validated(self) -> Result<Self, String> {
+        if self.slot >= MAX_GAMEPAD_SLOTS {
+            return Err(format!(
+                "GamepadEvent slot {} out of bounds (0..={}).",
+                self.slot,
+                MAX_GAMEPAD_SLOTS - 1
+            ));
+        }
+        if !self.connected {
+            return Ok(Self {
+                slot: self.slot,
+                connected: false,
+                buttons: 0,
+                left_trigger: 0,
+                right_trigger: 0,
+                thumb_lx: 0,
+                thumb_ly: 0,
+                thumb_rx: 0,
+                thumb_ry: 0,
+                seq: self.seq,
+            });
+        }
+        Ok(Self {
+            slot: self.slot,
+            connected: true,
+            buttons: self.buttons & GAMEPAD_BUTTONS_VALID_MASK,
+            left_trigger: self.left_trigger,
+            right_trigger: self.right_trigger,
+            thumb_lx: self.thumb_lx,
+            thumb_ly: self.thumb_ly,
+            thumb_rx: self.thumb_rx,
+            thumb_ry: self.thumb_ry,
+            seq: self.seq,
+        })
+    }
+}
+
+/// Host ViGEmBus kernel driver runtime availability reported over `0x4C GamepadStatus`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GamepadDriverState {
+    #[default]
+    NotInstalled,
+    Ready,
+    Error,
+}
+
+/// Event category carried by `0x4C GamepadStatus`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GamepadStatusKind {
+    #[default]
+    Policy,
+    SlotState,
+    Rumble,
+    Error,
+}
+
+/// Structured machine-readable error codes for `0x4C GamepadStatus`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GamepadErrorCode {
+    PolicyDisabled,
+    DriverMissing,
+    SlotBusy,
+    IoError,
+}
+
+/// Host-to-client virtual gamepad policy, slot state, rumble haptic feedback, or error (`0x4C`, <= 512 B JSON).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GamepadStatusPayload {
+    #[serde(default)]
+    pub kind: GamepadStatusKind,
+    #[serde(default)]
+    pub allowed: bool,
+    #[serde(default)]
+    pub driver_state: GamepadDriverState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<u8>,
+    #[serde(default)]
+    pub connected: bool,
+    #[serde(default)]
+    pub active_slots_mask: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub led_number: Option<u8>,
+    #[serde(default)]
+    pub large_motor: u8,
+    #[serde(default)]
+    pub small_motor: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<GamepadErrorCode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+impl GamepadStatusPayload {
+    pub fn sanitized(self) -> Self {
+        let mut out = Self {
+            kind: self.kind,
+            allowed: self.allowed,
+            driver_state: self.driver_state,
+            slot: self.slot.filter(|&s| s < MAX_GAMEPAD_SLOTS),
+            connected: self.connected,
+            active_slots_mask: self.active_slots_mask & 0x0F,
+            led_number: self.led_number.filter(|&n| n < MAX_GAMEPAD_SLOTS),
+            large_motor: self.large_motor,
+            small_motor: self.small_motor,
+            code: self.code,
+            message: sanitize_status_text_utf8(self.message, 180),
+        };
+        while serde_json::to_vec(&out)
+            .map(|v| v.len())
+            .unwrap_or(usize::MAX)
+            > MAX_GAMEPAD_STATUS_BYTES
+        {
+            if let Some(ref mut msg) = out.message {
+                if msg.pop().is_some() {
+                    if msg.is_empty() {
+                        out.message = None;
+                    }
+                    continue;
+                }
+                out.message = None;
+            } else {
+                break;
+            }
+        }
+        out
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -1459,7 +1750,7 @@ impl HostUpdateRequestPayload {
                             "Invalid target version \"{trimmed}\" (expected stable SemVer without build metadata such as 0.1.10)."
                         ));
                     }
-                    let sv = crate::updater::SemVer::parse(trimmed).ok_or_else(|| {
+                    let sv = crate::semver::SemVer::parse(trimmed).ok_or_else(|| {
                         format!("Invalid target version \"{trimmed}\" (expected stable SemVer such as 0.1.10).")
                     })?;
                     if sv.is_prerelease() {
@@ -1536,10 +1827,10 @@ impl HostUpdateStatusPayload {
         let total_bytes = self
             .total_bytes
             .filter(|&n| n > 0)
-            .map(|n| n.min(crate::updater::MAX_BINARY_BYTES));
+            .map(|n| n.min(crate::semver::MAX_BINARY_BYTES));
         let downloaded_bytes = match total_bytes {
             Some(total) => self.downloaded_bytes.min(total),
-            None => self.downloaded_bytes.min(crate::updater::MAX_BINARY_BYTES),
+            None => self.downloaded_bytes.min(crate::semver::MAX_BINARY_BYTES),
         };
         Self {
             phase: self.phase,
@@ -1694,6 +1985,18 @@ pub struct ClientAuthPayload {
     /// recursive folder relative paths, and resumable chunked sync fields. Omitted (`false`) on `<= v0.1.27`.
     #[serde(default)]
     pub file_browser_capable: bool,
+    /// True on clients that can transmit `0x3F TouchEvent` native multi-touch frames.
+    /// Omitted (`false`) on legacy `<= v0.2.0` clients.
+    #[serde(default)]
+    pub touch_input_capable: bool,
+    /// True on clients that can transmit `0x3E GamepadEvent` and handle `0x4C GamepadStatus`.
+    /// Omitted (`false`) on legacy `<= v0.2.0` clients.
+    #[serde(default)]
+    pub gamepad_capable: bool,
+    /// True on clients that understand cellular-friendly ABR bounds (`minBitrateKbps`, `maxFps`,
+    /// `keyframeIntervalSecs`, `lowBandwidthProfile`) on `0x34`/`0x45`. Omitted (`false`) on `<= v0.2.0`.
+    #[serde(default)]
+    pub mobile_abr_capable: bool,
 }
 
 /// Role / capability preset for a host access token (primary Owner or scoped guest/agent token).
@@ -1759,6 +2062,9 @@ pub struct TokenPermissions {
     /// Strictly `Owner`-only unless explicitly granted; intersected with opt-in host `allow_file_browser` & `allow_files`.
     #[serde(default)]
     pub allow_file_browser: bool,
+    /// Strictly primary `Owner`-only; intersected with opt-in host `allow_gamepad` & `allow_input`.
+    #[serde(default)]
+    pub allow_gamepad: bool,
     /// When `true`, forces Attended "Knock to Connect" approval for this token even if the host's
     /// global `require_approval_to_connect` toggle is off.
     #[serde(default)]
@@ -1785,6 +2091,7 @@ impl TokenPermissions {
             allow_remote_update: true,
             allow_remote_shell: true,
             allow_file_browser: true,
+            allow_gamepad: true,
             require_approval: false,
         }
     }
@@ -1802,6 +2109,7 @@ impl TokenPermissions {
             allow_remote_update: false,
             allow_remote_shell: false,
             allow_file_browser: false,
+            allow_gamepad: false,
             require_approval: false,
         }
     }
@@ -1819,6 +2127,7 @@ impl TokenPermissions {
             allow_remote_update: false,
             allow_remote_shell: false,
             allow_file_browser: false,
+            allow_gamepad: false,
             require_approval: true,
         }
     }
@@ -1836,6 +2145,7 @@ impl TokenPermissions {
             allow_remote_update: false,
             allow_remote_shell: false,
             allow_file_browser: false,
+            allow_gamepad: false,
             require_approval: false,
         }
     }
@@ -2008,6 +2318,21 @@ pub struct AuthResultPayload {
     /// Whether arbitrary directory browsing via `0x3D`/`0x4B` is currently allowed (requires opt-in host `allow_file_browser`, `allow_files`, and Owner scope).
     #[serde(default)]
     pub file_browser_allowed: bool,
+    /// Post-auth native multi-touch (`0x3F TouchEvent`) injection capability (strictly human-only; false for `AiAgent` and `<= v0.2.0` hosts).
+    #[serde(default)]
+    pub touch_input_supported: bool,
+    /// Post-auth virtual Xbox 360 gamepad (`0x3E`/`0x4C`) capability (strictly primary Owner-only; false on `<= v0.2.0` hosts).
+    #[serde(default)]
+    pub gamepad_supported: bool,
+    /// Whether virtual gamepad forwarding is currently enabled by the host owner (`allowGamepad`, default false).
+    #[serde(default)]
+    pub gamepad_allowed: bool,
+    /// Whether the optional ViGEmBus driver was detected on the host (disclosed strictly post-auth to primary Owners only).
+    #[serde(default)]
+    pub gamepad_driver_available: bool,
+    /// Post-auth cellular-friendly ABR bounds (`0x34`/`0x45` low-bandwidth floor/FPS/GOP) support.
+    #[serde(default)]
+    pub mobile_abr_supported: bool,
 }
 
 /// Client-to-host Window Control action (`0x35 WindowControlRequest`).
@@ -3458,22 +3783,48 @@ fn default_lossless_text_refinement() -> bool {
     true
 }
 
-/// Client-to-host video codec preference & bitrate ceiling (`0x34`).
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+fn is_false_bool(v: &bool) -> bool {
+    !*v
+}
+
+/// Client-to-host video codec preference, bitrate bounds, and cellular profile (`0x34`).
+/// Desktop callers leaving the optional cellular fields at `0` / `false` serialize byte-for-byte
+/// identically to legacy `v0.1.17+` payloads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VideoCodecConfigPayload {
     #[serde(default)]
     pub mode: VideoCodecMode,
-    /// Bitrate ceiling in kbps (`0` = Auto [up to 15 Mbps]; otherwise clamped to 1,500..=50,000).
+    /// Bitrate ceiling in kbps (`0` = Auto [15 Mbps desktop / 4 Mbps cellular]; otherwise clamped
+    /// to `1,500..=50,000` on desktop or `300..=50,000` when cellular/low-bandwidth is active).
     #[serde(default)]
     pub max_bitrate_kbps: u32,
-    /// When true, emits a 100% lossless LZ4 RGB444 refresh ~750 ms after motion stops so text
+    /// When true, emits a 100% lossless LZ4 RGB444 refresh after motion stops so text
     /// stays razor-sharp with zero YUV 4:2:0 chroma subsampling blur.
     #[serde(default = "default_lossless_text_refinement")]
     pub lossless_text_refinement: bool,
     /// Preferred HDR-to-SDR tone-mapping operator when streaming a Windows 11 HDR monitor.
     #[serde(default)]
     pub hdr_tone_map: HdrToneMapOperator,
+    /// Optional ABR floor in kbps (`0` = profile default: `1,500` desktop / `300` cellular;
+    /// explicit clamped to `300..=effective_max_bitrate_kbps`).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub min_bitrate_kbps: u32,
+    /// Optional capture/encode FPS ceiling (`0` = host default; explicit clamped `10..=120`).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub max_fps: u32,
+    /// Optional GOP / keyframe interval in seconds (`0` = profile default: `2 s` desktop / `4 s` cellular;
+    /// explicit clamped `2..=10`).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub keyframe_interval_secs: u32,
+    /// Enables cellular-friendly ABR defaults (`300 kbps` floor, `4,000 kbps` Auto ceiling,
+    /// fine `100 kbps` steps below `1.5 Mbps`, hysteresis FPS scaling, `4 s` GOP).
+    #[serde(default, skip_serializing_if = "is_false_bool")]
+    pub low_bandwidth_profile: bool,
 }
 
 impl Default for VideoCodecConfigPayload {
@@ -3483,32 +3834,101 @@ impl Default for VideoCodecConfigPayload {
             max_bitrate_kbps: 0,
             lossless_text_refinement: true,
             hdr_tone_map: HdrToneMapOperator::default(),
+            min_bitrate_kbps: 0,
+            max_fps: 0,
+            keyframe_interval_secs: 0,
+            low_bandwidth_profile: false,
         }
     }
 }
 
 impl VideoCodecConfigPayload {
     pub fn sanitized(self) -> Self {
+        let cellular_floor_enabled = self.low_bandwidth_profile
+            || (self.min_bitrate_kbps > 0 && self.min_bitrate_kbps < VIDEO_MIN_BITRATE_KBPS);
+        let max_floor = if cellular_floor_enabled {
+            VIDEO_CELLULAR_MIN_BITRATE_KBPS
+        } else {
+            VIDEO_MIN_BITRATE_KBPS
+        };
         let max_bitrate_kbps = if self.max_bitrate_kbps == 0 {
             0
         } else {
-            self.max_bitrate_kbps
-                .clamp(VIDEO_MIN_BITRATE_KBPS, VIDEO_MAX_BITRATE_KBPS)
+            self.max_bitrate_kbps.clamp(max_floor, VIDEO_MAX_BITRATE_KBPS)
+        };
+        let eff_max = if max_bitrate_kbps == 0 {
+            if self.low_bandwidth_profile {
+                VIDEO_CELLULAR_DEFAULT_MAX_BITRATE_KBPS
+            } else {
+                VIDEO_DEFAULT_AUTO_MAX_BITRATE_KBPS
+            }
+        } else {
+            max_bitrate_kbps
+        };
+        let min_bitrate_kbps = if self.min_bitrate_kbps == 0 {
+            0
+        } else {
+            self.min_bitrate_kbps
+                .clamp(VIDEO_CELLULAR_MIN_BITRATE_KBPS, eff_max)
+        };
+        let max_fps = if self.max_fps == 0 {
+            0
+        } else {
+            self.max_fps.clamp(VIDEO_MIN_FPS_CAP, VIDEO_MAX_FPS_CAP)
+        };
+        let keyframe_interval_secs = if self.keyframe_interval_secs == 0 {
+            0
+        } else {
+            self.keyframe_interval_secs
+                .clamp(VIDEO_MIN_KEYFRAME_INTERVAL_SECS, VIDEO_MAX_KEYFRAME_INTERVAL_SECS)
         };
         Self {
             mode: self.mode,
             max_bitrate_kbps,
             lossless_text_refinement: self.lossless_text_refinement,
             hdr_tone_map: self.hdr_tone_map,
+            min_bitrate_kbps,
+            max_fps,
+            keyframe_interval_secs,
+            low_bandwidth_profile: self.low_bandwidth_profile,
         }
     }
 
     pub fn effective_max_bitrate_kbps(self) -> u32 {
-        if self.max_bitrate_kbps == 0 {
-            VIDEO_DEFAULT_AUTO_MAX_BITRATE_KBPS
+        let clean = self.sanitized();
+        if clean.max_bitrate_kbps == 0 {
+            if clean.low_bandwidth_profile {
+                VIDEO_CELLULAR_DEFAULT_MAX_BITRATE_KBPS
+            } else {
+                VIDEO_DEFAULT_AUTO_MAX_BITRATE_KBPS
+            }
         } else {
-            self.max_bitrate_kbps
-                .clamp(VIDEO_MIN_BITRATE_KBPS, VIDEO_MAX_BITRATE_KBPS)
+            clean.max_bitrate_kbps
+        }
+    }
+
+    pub fn effective_min_bitrate_kbps(self) -> u32 {
+        let clean = self.sanitized();
+        let eff_max = clean.effective_max_bitrate_kbps();
+        if clean.min_bitrate_kbps > 0 {
+            clean
+                .min_bitrate_kbps
+                .clamp(VIDEO_CELLULAR_MIN_BITRATE_KBPS, eff_max)
+        } else if clean.low_bandwidth_profile {
+            VIDEO_CELLULAR_MIN_BITRATE_KBPS.min(eff_max)
+        } else {
+            VIDEO_MIN_BITRATE_KBPS.min(eff_max)
+        }
+    }
+
+    pub fn effective_keyframe_interval_secs(self) -> u32 {
+        let clean = self.sanitized();
+        if clean.keyframe_interval_secs > 0 {
+            clean.keyframe_interval_secs
+        } else if clean.low_bandwidth_profile {
+            4
+        } else {
+            VIDEO_DEFAULT_KEYFRAME_INTERVAL_SECS
         }
     }
 }
@@ -3542,6 +3962,15 @@ pub struct VideoCodecStatusPayload {
     /// Number of displays currently streaming H.264 / HEVC video (`0` in Tiles mode, `1..=4` when active).
     #[serde(default)]
     pub active_video_monitors: u32,
+    /// Active ABR minimum floor in kbps (`0` omitted when legacy/Tiles).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub min_bitrate_kbps: u32,
+    /// Active capture/encode FPS target (`0` omitted when host default/Tiles).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub effective_fps: u32,
+    /// True when the host session is running the cellular low-bandwidth ABR profile.
+    #[serde(default, skip_serializing_if = "is_false_bool")]
+    pub low_bandwidth_profile: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
 }
@@ -3549,6 +3978,7 @@ pub struct VideoCodecStatusPayload {
 impl VideoCodecStatusPayload {
     pub fn sanitized(self) -> Self {
         let hw_accel = self.hardware_accelerated && self.active_codec != ActiveVideoCodec::Tiles;
+        let is_tiles = self.active_codec == ActiveVideoCodec::Tiles;
         let mut out = Self {
             active_codec: self.active_codec,
             hardware_accelerated: hw_accel,
@@ -3560,12 +3990,23 @@ impl VideoCodecStatusPayload {
             hdr_active: self.hdr_active,
             hdr_tone_map: self.hdr_tone_map,
             zero_copy_gpu: self.zero_copy_gpu && hw_accel,
-            active_video_monitors: if self.active_codec == ActiveVideoCodec::Tiles {
+            active_video_monitors: if is_tiles {
                 0
             } else {
                 self.active_video_monitors
                     .min(MAX_SUBSCRIBED_MONITORS as u32)
             },
+            min_bitrate_kbps: if is_tiles {
+                0
+            } else {
+                self.min_bitrate_kbps.min(VIDEO_MAX_BITRATE_KBPS)
+            },
+            effective_fps: if is_tiles {
+                0
+            } else {
+                self.effective_fps.min(VIDEO_MAX_FPS_CAP)
+            },
+            low_bandwidth_profile: self.low_bandwidth_profile,
             message: sanitize_update_text(self.message, 200),
         };
         // Enforce strict backward-compatible `MAX_VIDEO_CODEC_STATUS_BYTES` (512 B) wire ceiling
@@ -3649,6 +4090,7 @@ pub enum NativeMessage {
     ShellOutput(ShellIoPayload),
     ShellEvent(ShellEventPayload),
     FileBrowserResponse(FileBrowserResponsePayload),
+    GamepadStatus(GamepadStatusPayload),
     MouseEvent {
         x: i32,
         y: i32,
@@ -3704,6 +4146,8 @@ pub enum NativeMessage {
     ShellControl(ShellControlPayload),
     ShellInput(ShellIoPayload),
     FileBrowserRequest(FileBrowserRequestPayload),
+    GamepadEvent(GamepadEventPayload),
+    TouchEvent(TouchEventPayload),
 }
 
 /// Computes raw 32-byte SHA-256 digest of a DER-encoded TLS certificate for channel binding.
@@ -3945,6 +4389,7 @@ pub fn build_server_tls_config_with_alpn(
     key_der: Vec<u8>,
     alpn_protocols: &[&[u8]],
 ) -> Result<Arc<rustls::ServerConfig>, String> {
+    crate::ensure_rustls_crypto_provider();
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let certs = vec![CertificateDer::from(cert_der)];
@@ -4025,6 +4470,7 @@ pub fn build_client_tls_config() -> Arc<rustls::ClientConfig> {
 /// Builds a TLS 1.3-only `ClientConfig` backed by `ring` with optional ALPN protocol IDs
 /// (used by both TLS-over-TCP and QUIC `versyxdesk-v2`). Strictly disables 0-RTT early data.
 pub fn build_client_tls_config_with_alpn(alpn_protocols: &[&[u8]]) -> Arc<rustls::ClientConfig> {
+    crate::ensure_rustls_crypto_provider();
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let verifier = Arc::new(SelfSignedCertVerifier {
@@ -4186,14 +4632,35 @@ async fn write_clipboard_image_frame<W: AsyncWrite + Unpin>(
     header[4] = tag;
     header[5..9].copy_from_slice(&img.width.to_be_bytes());
     header[9..13].copy_from_slice(&img.height.to_be_bytes());
-    writer
-        .write_all(&header)
-        .await
-        .map_err(|e| format!("Native write failed: {e}"))?;
-    writer
-        .write_all(&img.png_bytes)
-        .await
-        .map_err(|e| format!("Native write failed: {e}"))?;
+    let mut hdr_off = 0usize;
+    let mut body_off = 0usize;
+    while hdr_off < header.len() || body_off < img.png_bytes.len() {
+        let written = if hdr_off < header.len() {
+            let bufs = [
+                std::io::IoSlice::new(&header[hdr_off..]),
+                std::io::IoSlice::new(&img.png_bytes[body_off..]),
+            ];
+            writer
+                .write_vectored(&bufs)
+                .await
+                .map_err(|e| format!("Native write failed: {e}"))?
+        } else {
+            writer
+                .write(&img.png_bytes[body_off..])
+                .await
+                .map_err(|e| format!("Native write failed: {e}"))?
+        };
+        if written == 0 {
+            return Err("Native write failed: zero bytes written".into());
+        }
+        let hdr_rem = header.len() - hdr_off;
+        if written <= hdr_rem {
+            hdr_off += written;
+        } else {
+            hdr_off = header.len();
+            body_off += written - hdr_rem;
+        }
+    }
     writer
         .flush()
         .await
@@ -4803,6 +5270,53 @@ pub fn encode_native_payload(msg: &NativeMessage) -> Result<(u8, Vec<u8>), Strin
                 return Err("FileBrowserResponse payload exceeds 128 KiB limit".into());
             }
             Ok((TAG_FILE_BROWSER_RESPONSE, bytes))
+        }
+        NativeMessage::TouchEvent(ev) => {
+            let clean = ev.clone().validated()?;
+            let mut out = Vec::with_capacity(
+                TOUCH_EVENT_HEADER_BYTES + clean.contacts.len() * TOUCH_CONTACT_WIRE_BYTES,
+            );
+            out.extend_from_slice(&clean.monitor_index.to_be_bytes());
+            out.push(clean.contacts.len() as u8);
+            for c in &clean.contacts {
+                out.extend_from_slice(&c.contact_id.to_be_bytes());
+                out.push(c.phase as u8);
+                out.push(c.flags & TOUCH_FLAGS_MASK);
+                out.extend_from_slice(&c.x.to_be_bytes());
+                out.extend_from_slice(&c.y.to_be_bytes());
+                out.extend_from_slice(&c.contact_width.to_be_bytes());
+                out.extend_from_slice(&c.contact_height.to_be_bytes());
+                out.extend_from_slice(&c.pressure.to_be_bytes());
+            }
+            Ok((TAG_TOUCH_EVENT, out))
+        }
+        NativeMessage::GamepadEvent(ev) => {
+            let clean = ev.validated()?;
+            let mut out = Vec::with_capacity(GAMEPAD_EVENT_PAYLOAD_BYTES);
+            out.push(clean.slot);
+            out.push(if clean.connected {
+                GAMEPAD_FLAG_CONNECTED
+            } else {
+                0
+            });
+            out.push(0); // reserved
+            out.extend_from_slice(&clean.buttons.to_be_bytes());
+            out.push(clean.left_trigger);
+            out.push(clean.right_trigger);
+            out.extend_from_slice(&clean.thumb_lx.to_be_bytes());
+            out.extend_from_slice(&clean.thumb_ly.to_be_bytes());
+            out.extend_from_slice(&clean.thumb_rx.to_be_bytes());
+            out.extend_from_slice(&clean.thumb_ry.to_be_bytes());
+            out.extend_from_slice(&clean.seq.to_be_bytes());
+            Ok((TAG_GAMEPAD_EVENT, out))
+        }
+        NativeMessage::GamepadStatus(status) => {
+            let clean = status.clone().sanitized();
+            let bytes = serde_json::to_vec(&clean).map_err(|e| e.to_string())?;
+            if bytes.len() > MAX_GAMEPAD_STATUS_BYTES {
+                return Err("GamepadStatus exceeds 512 B limit".into());
+            }
+            Ok((TAG_GAMEPAD_STATUS, bytes))
         }
         NativeMessage::KeyEvent { keysym, pressed } => {
             let mut out = Vec::with_capacity(5);
@@ -5603,6 +6117,102 @@ pub fn decode_native_payload(tag: u8, data: &[u8]) -> Result<NativeMessage, Stri
                 .map_err(|e| format!("Invalid FileBrowserResponse: {e}"))?;
             Ok(NativeMessage::FileBrowserResponse(payload.sanitized()))
         }
+        TAG_TOUCH_EVENT => {
+            if data.len() < TOUCH_EVENT_HEADER_BYTES + TOUCH_CONTACT_WIRE_BYTES
+                || data.len() > MAX_TOUCH_EVENT_PAYLOAD_BYTES
+            {
+                return Err(format!("Invalid TouchEvent length: {} bytes", data.len()));
+            }
+            let monitor_index = u32::from_be_bytes(data[0..4].try_into().unwrap());
+            let count = data[4] as usize;
+            if count == 0 || count > MAX_TOUCH_CONTACTS_PER_EVENT {
+                return Err(format!(
+                    "Invalid TouchEvent contact count {count} (expected 1..={MAX_TOUCH_CONTACTS_PER_EVENT})"
+                ));
+            }
+            let expected_len = TOUCH_EVENT_HEADER_BYTES + count * TOUCH_CONTACT_WIRE_BYTES;
+            if data.len() != expected_len {
+                return Err(format!(
+                    "Invalid TouchEvent length {} for {count} contacts (expected {expected_len})",
+                    data.len()
+                ));
+            }
+            let mut contacts = Vec::with_capacity(count);
+            for idx in 0..count {
+                let off = TOUCH_EVENT_HEADER_BYTES + idx * TOUCH_CONTACT_WIRE_BYTES;
+                let contact_id = u32::from_be_bytes(data[off..off + 4].try_into().unwrap());
+                let phase = TouchPhase::from_u8(data[off + 4])
+                    .ok_or_else(|| format!("Invalid TouchEvent phase {}", data[off + 4]))?;
+                let flags = data[off + 5] & TOUCH_FLAGS_MASK;
+                let x = i32::from_be_bytes(data[off + 6..off + 10].try_into().unwrap());
+                let y = i32::from_be_bytes(data[off + 10..off + 14].try_into().unwrap());
+                let contact_width = u16::from_be_bytes(data[off + 14..off + 16].try_into().unwrap());
+                let contact_height =
+                    u16::from_be_bytes(data[off + 16..off + 18].try_into().unwrap());
+                let pressure = u16::from_be_bytes(data[off + 18..off + 20].try_into().unwrap());
+                contacts.push(TouchContact {
+                    contact_id,
+                    phase,
+                    flags,
+                    x,
+                    y,
+                    contact_width,
+                    contact_height,
+                    pressure,
+                });
+            }
+            Ok(NativeMessage::TouchEvent(
+                TouchEventPayload {
+                    monitor_index,
+                    contacts,
+                }
+                .validated()?,
+            ))
+        }
+        TAG_GAMEPAD_EVENT => {
+            if data.len() != GAMEPAD_EVENT_PAYLOAD_BYTES {
+                return Err(format!(
+                    "Invalid GamepadEvent length {} (expected {GAMEPAD_EVENT_PAYLOAD_BYTES})",
+                    data.len()
+                ));
+            }
+            let slot = data[0];
+            if slot >= MAX_GAMEPAD_SLOTS {
+                return Err(format!("Invalid GamepadEvent slot {slot}"));
+            }
+            let connected = (data[1] & GAMEPAD_FLAG_CONNECTED) != 0;
+            let buttons = u16::from_be_bytes(data[3..5].try_into().unwrap());
+            let left_trigger = data[5];
+            let right_trigger = data[6];
+            let thumb_lx = i16::from_be_bytes(data[7..9].try_into().unwrap());
+            let thumb_ly = i16::from_be_bytes(data[9..11].try_into().unwrap());
+            let thumb_rx = i16::from_be_bytes(data[11..13].try_into().unwrap());
+            let thumb_ry = i16::from_be_bytes(data[13..15].try_into().unwrap());
+            let seq = u16::from_be_bytes(data[15..17].try_into().unwrap());
+            Ok(NativeMessage::GamepadEvent(
+                GamepadEventPayload {
+                    slot,
+                    connected,
+                    buttons,
+                    left_trigger,
+                    right_trigger,
+                    thumb_lx,
+                    thumb_ly,
+                    thumb_rx,
+                    thumb_ry,
+                    seq,
+                }
+                .validated()?,
+            ))
+        }
+        TAG_GAMEPAD_STATUS => {
+            if data.len() > MAX_GAMEPAD_STATUS_BYTES {
+                return Err("GamepadStatus exceeds 512 B limit".into());
+            }
+            let payload: GamepadStatusPayload = serde_json::from_slice(data)
+                .map_err(|e| format!("Invalid GamepadStatus: {e}"))?;
+            Ok(NativeMessage::GamepadStatus(payload.sanitized()))
+        }
         other => Err(format!("Unknown native message tag 0x{other:02x}")),
     }
 }
@@ -6111,6 +6721,109 @@ pub fn apply_frame_update_to_rgba(
 ) -> Result<(), String> {
     let mut scratch = FrameDecodeScratch::default();
     apply_frame_update_to_rgba_with_scratch(buf, cur_w, cur_h, update, &mut scratch)
+}
+
+/// Decodes a single [`DirtyTile`] into a tightly-packed RGBA8888 buffer cropped to framebuffer
+/// bounds `(fb_w × fb_h)`, enforcing the same DoS / LZ4 / JPEG-bomb caps as
+/// [`apply_frame_update_to_rgba_with_scratch`]. Used by external mobile hardware video compositors
+/// (`TileOverlaySinkSlot`) to upload crisp lossless RGB444 text refinement rectangles directly to
+/// Metal/Vulkan textures without maintaining a full-screen CPU framebuffer.
+pub fn decode_dirty_tile_to_rgba(
+    tile: &DirtyTile,
+    fb_w: u32,
+    fb_h: u32,
+    cumulative_decoded: &mut usize,
+) -> Result<Option<(u32, u32, Vec<u8>)>, String> {
+    if tile.x >= fb_w || tile.y >= fb_h || tile.w == 0 || tile.h == 0 {
+        return Ok(None);
+    }
+    if tile.w > MAX_NATIVE_FB_WIDTH || tile.h > MAX_NATIVE_FB_HEIGHT {
+        return Err(format!("DirtyTile dimensions {}x{} exceed max", tile.w, tile.h));
+    }
+    let expected_tile_bytes = (tile.w as usize)
+        .checked_mul(tile.h as usize)
+        .and_then(|p| p.checked_mul(4))
+        .ok_or_else(|| "DirtyTile dimensions overflow".to_string())?;
+    if expected_tile_bytes > 64 * 1024 * 1024 {
+        return Err("DirtyTile exceeds 64 MB uncompressed safety cap".into());
+    }
+    *cumulative_decoded = cumulative_decoded.saturating_add(expected_tile_bytes);
+    if *cumulative_decoded > MAX_NATIVE_DECODED_BYTES_PER_FRAME {
+        return Err("FrameUpdate cumulative decoded tile bytes exceeded 128 MB cap".into());
+    }
+
+    let copy_w = tile.w.min(fb_w - tile.x) as usize;
+    let copy_h = tile.h.min(fb_h - tile.y) as usize;
+    if copy_w == 0 || copy_h == 0 {
+        return Ok(None);
+    }
+
+    let full_rgba: Vec<u8> = match tile.encoding {
+        TileEncoding::RawRgba => {
+            if tile.payload.len() < expected_tile_bytes {
+                return Ok(None);
+            }
+            tile.payload[..expected_tile_bytes].to_vec()
+        }
+        TileEncoding::Lz4Rgba => {
+            if tile.payload.len() < 4 {
+                return Ok(None);
+            }
+            let declared = u32::from_le_bytes(tile.payload[0..4].try_into().unwrap()) as usize;
+            if declared > expected_tile_bytes.saturating_add(64) {
+                return Err(format!(
+                    "LZ4 tile declared {declared} bytes > expected {expected_tile_bytes}"
+                ));
+            }
+            if declared < expected_tile_bytes {
+                return Ok(None);
+            }
+            let mut decoded = vec![0u8; declared];
+            let written = lz4_flex::block::decompress_into(&tile.payload[4..], &mut decoded)
+                .map_err(|e| format!("LZ4 tile decode failed: {e}"))?;
+            if written < expected_tile_bytes {
+                return Err(format!(
+                    "LZ4 tile decoded {written} bytes < expected {expected_tile_bytes}"
+                ));
+            }
+            decoded.truncate(expected_tile_bytes);
+            decoded
+        }
+        TileEncoding::Jpeg => {
+            let opts = DecoderOptions::default()
+                .jpeg_set_out_colorspace(ColorSpace::RGBA)
+                .set_max_width(tile.w as usize)
+                .set_max_height(tile.h as usize);
+            let mut dec = JpegDecoder::new_with_options(ZCursor::new(&tile.payload), opts);
+            dec.decode_headers()
+                .map_err(|e| format!("JPEG tile header decode failed: {e:?}"))?;
+            let (iw, ih) = dec
+                .dimensions()
+                .ok_or_else(|| "JPEG tile missing dimensions".to_string())?;
+            if iw != tile.w as usize || ih != tile.h as usize {
+                return Err(format!(
+                    "JPEG tile dimension mismatch: decoded {iw}x{ih}, header {}x{}",
+                    tile.w, tile.h
+                ));
+            }
+            let mut decoded = vec![0u8; expected_tile_bytes];
+            dec.decode_into(&mut decoded)
+                .map_err(|e| format!("JPEG tile decode failed: {e:?}"))?;
+            decoded
+        }
+    };
+
+    if copy_w == tile.w as usize && copy_h == tile.h as usize {
+        return Ok(Some((copy_w as u32, copy_h as u32, full_rgba)));
+    }
+    let tile_stride = (tile.w as usize) * 4;
+    let copy_bytes = copy_w * 4;
+    let mut cropped = Vec::with_capacity(copy_bytes * copy_h);
+    for row in 0..copy_h {
+        let off = row * tile_stride;
+        cropped.extend_from_slice(&full_rgba[off..off + copy_bytes]);
+    }
+    Ok(Some((copy_w as u32, copy_h as u32, cropped)))
 }
 
 /// Strictly validates a filename for direct native file upload (blocks path traversal & reserved names).
@@ -7475,5 +8188,372 @@ mod m15_proto_tests {
         drop(f_nested);
         drop(f_sibling);
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod m25_proto_tests {
+    use super::*;
+
+    #[test]
+    fn m25_capability_defaults_and_gamepad_token_permissions_are_fail_closed() {
+        let legacy_client: ClientAuthPayload = serde_json::from_value(serde_json::json!({
+            "hmacSha256": vec![1u8; 32],
+            "clientNonce": vec![2u8; 32],
+            "clientName": "Legacy",
+            "preferredQuality": 80
+        }))
+        .expect("legacy ClientAuth");
+        assert!(!legacy_client.touch_input_capable);
+        assert!(!legacy_client.gamepad_capable);
+        assert!(!legacy_client.mobile_abr_capable);
+
+        let legacy_result: AuthResultPayload = serde_json::from_value(serde_json::json!({
+            "ok": true,
+            "message": "OK",
+            "serverHmac": vec![3u8; 32]
+        }))
+        .expect("legacy AuthResult");
+        assert!(!legacy_result.touch_input_supported);
+        assert!(!legacy_result.gamepad_supported);
+        assert!(!legacy_result.gamepad_allowed);
+        assert!(!legacy_result.gamepad_driver_available);
+        assert!(!legacy_result.mobile_abr_supported);
+
+        let legacy_perms: TokenPermissions = serde_json::from_value(serde_json::json!({
+            "allowInput": true
+        }))
+        .expect("legacy TokenPermissions");
+        assert!(!legacy_perms.allow_gamepad);
+
+        assert!(TokenPermissions::owner().allow_gamepad);
+        for role in [
+            TokenRole::ViewOnly,
+            TokenRole::SupportGuest,
+            TokenRole::AiAgent,
+            TokenRole::Custom,
+        ] {
+            assert!(
+                !TokenPermissions::for_role(role).allow_gamepad,
+                "role {role:?} must never allow virtual gamepad"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn m25_touch_gamepad_and_status_wire_roundtrip_and_rejections() {
+        let touch_msg = NativeMessage::TouchEvent(TouchEventPayload {
+            monitor_index: 1,
+            contacts: vec![
+                TouchContact {
+                    contact_id: 10,
+                    phase: TouchPhase::Down,
+                    flags: TOUCH_FLAG_PRIMARY | TOUCH_FLAG_CONFIDENCE | 0xF0, // upper bits masked
+                    x: 960,
+                    y: 540,
+                    contact_width: 24,
+                    contact_height: 28,
+                    pressure: 768,
+                },
+                TouchContact {
+                    contact_id: 11,
+                    phase: TouchPhase::Move,
+                    flags: TOUCH_FLAG_CONFIDENCE,
+                    x: 99_999, // clamped to MAX_NATIVE_FB_WIDTH
+                    y: -50,    // clamped to 0
+                    contact_width: 900,  // clamped to 512
+                    contact_height: 900, // clamped to 512
+                    pressure: 9_999,     // clamped to 1024
+                },
+            ],
+        });
+        let gp_msg = NativeMessage::GamepadEvent(GamepadEventPayload {
+            slot: 2,
+            connected: true,
+            buttons: 0xFFFF, // reserved bit 11 (0x0800) masked to 0xF7FF
+            left_trigger: 200,
+            right_trigger: 255,
+            thumb_lx: -32768,
+            thumb_ly: 32767,
+            thumb_rx: 1234,
+            thumb_ry: -5678,
+            seq: 42,
+        });
+        let gp_unplug = NativeMessage::GamepadEvent(GamepadEventPayload {
+            slot: 2,
+            connected: false,
+            buttons: 0x1234, // zeroed on disconnect
+            left_trigger: 100,
+            right_trigger: 100,
+            thumb_lx: 500,
+            thumb_ly: 500,
+            thumb_rx: 500,
+            thumb_ry: 500,
+            seq: 43,
+        });
+        let gp_status = NativeMessage::GamepadStatus(GamepadStatusPayload {
+            kind: GamepadStatusKind::Rumble,
+            allowed: true,
+            driver_state: GamepadDriverState::Ready,
+            slot: Some(2),
+            connected: true,
+            active_slots_mask: 0xFF, // masked to 0x0F
+            led_number: Some(2),
+            large_motor: 180,
+            small_motor: 90,
+            code: None,
+            message: Some("Rumble active\u{202E}\x07".into()),
+        });
+
+        let (mut writer, mut reader) = tokio::io::duplex(64 * 1024);
+        let to_send = vec![touch_msg, gp_msg, gp_unplug, gp_status];
+        tokio::spawn(async move {
+            for m in &to_send {
+                write_native_message(&mut writer, m).await.unwrap();
+            }
+        });
+
+        match read_native_message(&mut reader).await.unwrap() {
+            NativeMessage::TouchEvent(te) => {
+                assert_eq!(te.monitor_index, 1);
+                assert_eq!(te.contacts.len(), 2);
+                assert_eq!(te.contacts[0].flags, TOUCH_FLAG_PRIMARY | TOUCH_FLAG_CONFIDENCE);
+                assert!(te.contacts[0].is_primary());
+                assert_eq!(te.contacts[1].x, MAX_NATIVE_FB_WIDTH as i32);
+                assert_eq!(te.contacts[1].y, 0);
+                assert_eq!(te.contacts[1].contact_width, TOUCH_CONTACT_MAX_DIM);
+                assert_eq!(te.contacts[1].pressure, TOUCH_PRESSURE_MAX);
+            }
+            other => panic!("expected TouchEvent, got {other:?}"),
+        }
+        match read_native_message(&mut reader).await.unwrap() {
+            NativeMessage::GamepadEvent(ge) => {
+                assert_eq!(ge.slot, 2);
+                assert!(ge.connected);
+                assert_eq!(ge.buttons, GAMEPAD_BUTTONS_VALID_MASK);
+                assert_eq!(ge.left_trigger, 200);
+                assert_eq!(ge.right_trigger, 255);
+                assert_eq!(ge.thumb_lx, -32768);
+                assert_eq!(ge.thumb_ly, 32767);
+                assert_eq!(ge.seq, 42);
+            }
+            other => panic!("expected GamepadEvent, got {other:?}"),
+        }
+        match read_native_message(&mut reader).await.unwrap() {
+            NativeMessage::GamepadEvent(ge) => {
+                assert!(!ge.connected);
+                assert_eq!(ge.buttons, 0);
+                assert_eq!(ge.left_trigger, 0);
+                assert_eq!(ge.thumb_lx, 0);
+                assert_eq!(ge.seq, 43);
+            }
+            other => panic!("expected unplug GamepadEvent, got {other:?}"),
+        }
+        match read_native_message(&mut reader).await.unwrap() {
+            NativeMessage::GamepadStatus(gs) => {
+                assert_eq!(gs.kind, GamepadStatusKind::Rumble);
+                assert_eq!(gs.active_slots_mask, 0x0F);
+                assert_eq!(gs.large_motor, 180);
+                assert_eq!(gs.small_motor, 90);
+                assert_eq!(gs.message.as_deref(), Some("Rumble active"));
+            }
+            other => panic!("expected GamepadStatus, got {other:?}"),
+        }
+
+        // Strict decode & validation rejections
+        assert!(
+            TouchEventPayload {
+                monitor_index: 0,
+                contacts: vec![],
+            }
+            .validated()
+            .is_err()
+        );
+        // Duplicate contact_id in the same frame rejected
+        let c = TouchContact {
+            contact_id: 7,
+            phase: TouchPhase::Move,
+            flags: 0,
+            x: 10,
+            y: 10,
+            contact_width: 4,
+            contact_height: 4,
+            pressure: 512,
+        };
+        assert!(
+            TouchEventPayload {
+                monitor_index: 0,
+                contacts: vec![c, c],
+            }
+            .validated()
+            .is_err()
+        );
+        // > 10 contacts rejected
+        let too_many: Vec<TouchContact> = (0..=MAX_TOUCH_CONTACTS_PER_EVENT as u32)
+            .map(|id| TouchContact {
+                contact_id: id,
+                ..c
+            })
+            .collect();
+        assert!(
+            TouchEventPayload {
+                monitor_index: 0,
+                contacts: too_many,
+            }
+            .validated()
+            .is_err()
+        );
+        // Malformed wire frames rejected
+        assert!(decode_native_payload(TAG_TOUCH_EVENT, &[0, 0, 0, 0, 0]).is_err());
+        assert!(
+            decode_native_payload(
+                TAG_TOUCH_EVENT,
+                &vec![0u8; MAX_TOUCH_EVENT_PAYLOAD_BYTES + 1]
+            )
+            .is_err()
+        );
+        assert!(
+            decode_native_payload(TAG_GAMEPAD_EVENT, &[0u8; GAMEPAD_EVENT_PAYLOAD_BYTES - 1])
+                .is_err()
+        );
+        let mut bad_slot = [0u8; GAMEPAD_EVENT_PAYLOAD_BYTES];
+        bad_slot[0] = MAX_GAMEPAD_SLOTS;
+        assert!(decode_native_payload(TAG_GAMEPAD_EVENT, &bad_slot).is_err());
+        assert!(
+            decode_native_payload(TAG_GAMEPAD_STATUS, &vec![b' '; MAX_GAMEPAD_STATUS_BYTES + 1])
+                .is_err()
+        );
+        // Oversized status message trims safely under 512 B wire cap
+        let huge_status = GamepadStatusPayload {
+            kind: GamepadStatusKind::Error,
+            code: Some(GamepadErrorCode::DriverMissing),
+            message: Some("\u{65E5}".repeat(300)),
+            ..Default::default()
+        }
+        .sanitized();
+        assert!(serde_json::to_vec(&huge_status).unwrap().len() <= MAX_GAMEPAD_STATUS_BYTES);
+    }
+
+    #[test]
+    fn m25_cellular_video_config_preserves_desktop_byte_parity_and_clamps_bounds() {
+        // Desktop default omits all M25 cellular keys for exact v0.1.17+ wire parity
+        let desktop_json = serde_json::to_value(VideoCodecConfigPayload::default()).unwrap();
+        for key in [
+            "minBitrateKbps",
+            "maxFps",
+            "keyframeIntervalSecs",
+            "lowBandwidthProfile",
+        ] {
+            assert!(desktop_json.get(key).is_none(), "desktop JSON must omit {key}");
+        }
+        let desktop_cfg = VideoCodecConfigPayload::default();
+        assert_eq!(desktop_cfg.effective_min_bitrate_kbps(), VIDEO_MIN_BITRATE_KBPS);
+        assert_eq!(
+            desktop_cfg.effective_max_bitrate_kbps(),
+            VIDEO_DEFAULT_AUTO_MAX_BITRATE_KBPS
+        );
+        assert_eq!(
+            desktop_cfg.effective_keyframe_interval_secs(),
+            VIDEO_DEFAULT_KEYFRAME_INTERVAL_SECS
+        );
+
+        // Cellular low-bandwidth profile defaults & clamps cleanly within 256 B wire cap
+        let cellular = VideoCodecConfigPayload {
+            mode: VideoCodecMode::Auto,
+            max_bitrate_kbps: 0,
+            lossless_text_refinement: true,
+            hdr_tone_map: HdrToneMapOperator::Aces,
+            min_bitrate_kbps: 0,
+            max_fps: 30,
+            keyframe_interval_secs: 0,
+            low_bandwidth_profile: true,
+        }
+        .sanitized();
+        assert_eq!(
+            cellular.effective_min_bitrate_kbps(),
+            VIDEO_CELLULAR_MIN_BITRATE_KBPS
+        );
+        assert_eq!(
+            cellular.effective_max_bitrate_kbps(),
+            VIDEO_CELLULAR_DEFAULT_MAX_BITRATE_KBPS
+        );
+        assert_eq!(cellular.effective_keyframe_interval_secs(), 4);
+        assert_eq!(cellular.max_fps, 30);
+
+        // Worst-case full mobile config fits comfortably under MAX_VIDEO_CODEC_CONFIG_BYTES (256 B)
+        let worst = VideoCodecConfigPayload {
+            mode: VideoCodecMode::Hevc,
+            max_bitrate_kbps: 999_999,
+            lossless_text_refinement: false,
+            hdr_tone_map: HdrToneMapOperator::Reinhard,
+            min_bitrate_kbps: 100,      // clamped up to 300
+            max_fps: 5,                 // clamped up to 10
+            keyframe_interval_secs: 99, // clamped down to 10
+            low_bandwidth_profile: true,
+        }
+        .sanitized();
+        assert_eq!(worst.max_bitrate_kbps, VIDEO_MAX_BITRATE_KBPS);
+        assert_eq!(worst.min_bitrate_kbps, VIDEO_CELLULAR_MIN_BITRATE_KBPS);
+        assert_eq!(worst.max_fps, VIDEO_MIN_FPS_CAP);
+        assert_eq!(worst.keyframe_interval_secs, VIDEO_MAX_KEYFRAME_INTERVAL_SECS);
+        let (_, wire) = encode_native_payload(&NativeMessage::VideoCodecConfig(worst))
+            .expect("encode worst cellular VideoCodecConfig");
+        assert!(wire.len() <= MAX_VIDEO_CODEC_CONFIG_BYTES);
+
+        // Explicit min > max clamps min down to effective max
+        let inverted = VideoCodecConfigPayload {
+            max_bitrate_kbps: 800,
+            min_bitrate_kbps: 2_000,
+            low_bandwidth_profile: true,
+            ..Default::default()
+        }
+        .sanitized();
+        assert_eq!(inverted.max_bitrate_kbps, 800);
+        assert_eq!(inverted.min_bitrate_kbps, 800);
+
+        // VideoCodecStatusPayload omits cellular telemetry when zero/false & respects 512 B cap
+        let desktop_status = serde_json::to_value(VideoCodecStatusPayload::default()).unwrap();
+        assert!(desktop_status.get("minBitrateKbps").is_none());
+        assert!(desktop_status.get("effectiveFps").is_none());
+        assert!(desktop_status.get("lowBandwidthProfile").is_none());
+
+        let cellular_status = VideoCodecStatusPayload {
+            active_codec: ActiveVideoCodec::H264,
+            hardware_accelerated: true,
+            encoder_name: Some("NVIDIA H.264".into()),
+            target_bitrate_kbps: 600,
+            min_bitrate_kbps: 300,
+            effective_fps: 15,
+            low_bandwidth_profile: true,
+            ..Default::default()
+        }
+        .sanitized();
+        let (_, status_wire) =
+            encode_native_payload(&NativeMessage::VideoCodecStatus(cellular_status))
+                .expect("encode cellular VideoCodecStatus");
+        assert!(status_wire.len() <= MAX_VIDEO_CODEC_STATUS_BYTES);
+    }
+
+    #[test]
+    fn decode_dirty_tile_to_rgba_handles_lz4_raw_and_edge_clipping() {
+        let fb_w = 16u32;
+        let fb_h = 16u32;
+        let mut src = vec![0u8; (fb_w * fb_h * 4) as usize];
+        for (i, px) in src.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            px[0] = (i % 256) as u8;
+            px[1] = 128;
+            px[2] = 200;
+            px[3] = 255;
+        }
+        let tile = encode_dirty_tile_from_rgba(&src, fb_w, fb_h, 4, 4, 8, 6, 100)
+            .expect("encode lossless tile");
+        let mut cum = 0usize;
+        let (w, h, rgba) = decode_dirty_tile_to_rgba(&tile, fb_w, fb_h, &mut cum)
+            .expect("decode tile")
+            .expect("non-empty tile");
+        assert_eq!((w, h), (8, 6));
+        assert_eq!(rgba.len(), 8 * 6 * 4);
+        let src_off = (4 * fb_w as usize + 4) * 4;
+        assert_eq!(&rgba[0..4], &src[src_off..src_off + 4]);
     }
 }

@@ -10,11 +10,13 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-111111?style=flat-square&logo=windows" alt="Windows 10/11" />
+  <img src="https://img.shields.io/badge/Mobile-iOS%2017%2B%20%7C%20Android%208%2B-111111?style=flat-square" alt="iOS 17+ and Android 8+" />
   <img src="https://img.shields.io/badge/Encryption-TLS%201.3%20Direct-16a34a?style=flat-square" alt="TLS 1.3 Direct" />
   <img src="https://img.shields.io/badge/Setup-Zero%20Dependencies-111111?style=flat-square" alt="Zero Dependencies" />
   <img src="https://img.shields.io/badge/By-Versyx%20Digital-111111?style=flat-square" alt="Versyx Digital" />
   <br />
   <a href="https://github.com/versyxdigital/versyxdesk/actions/workflows/ci.yml"><img src="https://github.com/versyxdigital/versyxdesk/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://github.com/versyxdigital/versyxdesk/actions/workflows/mobile-ci.yml"><img src="https://github.com/versyxdigital/versyxdesk/actions/workflows/mobile-ci.yml/badge.svg" alt="Mobile CI" /></a>
   <a href="https://github.com/versyxdigital/versyxdesk/actions/workflows/github-code-scanning/codeql"><img src="https://github.com/versyxdigital/versyxdesk/actions/workflows/github-code-scanning/codeql/badge.svg" alt="CodeQL" /></a>
 </p>
 
@@ -25,7 +27,7 @@
 </p>
 
 > [!IMPORTANT]
-> **VersyxDesk speaks 12 languages out of the box.** Switch live across the desktop app, Host Card, system tray, and Privacy Curtain — or follow your Windows display language automatically with no restart.
+> **VersyxDesk speaks 12 languages out of the box.** Switch live across the Windows desktop app, Host Card, system tray, Privacy Curtain, and native iOS and Android apps — or follow your device display language automatically with no restart.
 >
 > 🇬🇧 English · 🇫🇷 Français · 🇮🇹 Italiano · 🇩🇪 Deutsch · 🇵🇱 Polski · 🇪🇸 Español · 🇧🇷 Português (Brasil) · 🇷🇺 Русский · 🇺🇦 Українська · 🇯🇵 日本語 · 🇨🇳 简体中文 · 🇰🇷 한국어
 
@@ -55,6 +57,15 @@ When you want help with a task, open the optional **Agent sidebar** to work alon
 - **Record and replay:** Save live video directly to MP4 or MKV, scrub recent activity in the DVR tab, and export animated WebP, GIF, or Markdown logs.
 - **Help someone live or test offline:** Guide a remote user with an optional laser pointer, screen drawing, and support chat — or launch the built-in Windows 11 Sandbox to test every feature offline.
 - **Switch languages on the fly:** Pick any of 12 languages from the top bar, Mission Control, Host Card, or `Ctrl+K` — with bilingual search and full Windows IME support.
+
+### Mobile Clients (iOS, iPadOS & Android)
+- **Pair by scanning a QR code:** Point your phone or tablet at the Host Card QR code to connect directly over TLS 1.3 (QUIC or TCP), with optional Tailscale and SSH jump-host support.
+- **Smooth mobile streaming:** Hardware video decoding, low-latency Opus audio, and cellular-friendly bitrate adaptation keep sessions responsive on phones and tablets.
+- **Touch, mouse, keyboard, and gaming controls:** Switch between a precision trackpad, direct 10-finger Windows touch, a floating mouse pod, a 3-mode keyboard bar, or a customizable on-screen gaming keymap. Plug in Bluetooth or USB keyboards, mice (with pointer lock), game controllers with rumble, or Apple Pencil / S-Pen.
+- **Full desktop admin tools on the go:** Switch monitors, match display resolution with a 15-second keep/revert guard, sync clipboard text and screenshots, transfer files up to 2 GB (including OS Share Sheet uploads), browse remote folders, open a remote PowerShell drawer, toggle Privacy Curtain, or run confirmed remote power actions.
+- **AI Co-Pilot Companion & Biometric Vault:** Pair your phone from the desktop Security Vault modal to watch live agent runs, inspect visual action previews, and tap **Approve**, **Deny**, or **Stop All** remotely. Saved credentials stay locked behind Face ID, Touch ID, or Android Biometrics with zero Google Play Services or cloud relays.
+
+See [mobile/ios/README.md](mobile/ios/README.md), [mobile/android/README.md](mobile/android/README.md), and [docs/MOBILE-RELEASE.md](docs/MOBILE-RELEASE.md) for mobile build and distribution details.
 
 ### Optional AI Co-Pilot & Conversation Threads
 - **One thread per task, per PC:** Keep each task in its own thread with automatic titles, message replies, branching, and saved scroll positions.
@@ -136,6 +147,12 @@ VersyxDesk connects directly between your machines. Your screen, audio, keystrok
 
 Launch **`VersyxDesk.exe`** and click **Launch Sandbox** on Mission Control. You can test the workbench, coordinate grid, Key Deck, DVR replay, and AI threads with no remote PC needed.
 
+### Option 4: Connect from iPhone, iPad, or Android
+
+1. Install VersyxDesk for **iOS 17+ / iPadOS** (via TestFlight / App Store) or **Android 8.0+** (via Google Play or the signed `VersyxDesk-Android-arm64-v8a.apk` / `VersyxDesk-Android-universal.apk` on GitHub Releases).
+2. On your Windows PC, open the Host Card and click **Show QR Code**, then scan it from the mobile app to connect directly over TLS 1.3.
+3. *(Optional)* To monitor and approve desktop AI Co-Pilot runs from mobile, enable **Mobile Companion** inside the desktop **Security Vault** modal and scan the Companion QR code.
+
 ---
 
 ## Using AI Agents & MCP
@@ -186,7 +203,9 @@ Release executables are written to `target\release\`:
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Workspace architecture, threading, storage, and environment variables
 - [docs/AGENT-API.md](docs/AGENT-API.md) — Local MCP server (25 tools, Prompts, Resources/SSE), REST API, WebSockets, and providers
 - [docs/NATIVE-PROTOCOL.md](docs/NATIVE-PROTOCOL.md) — Versyx Native v2 TLS 1.3 protocol, video streaming, and host agent
-- [docs/UI-GUIDE.md](docs/UI-GUIDE.md) — Versyx Digital monochrome design system and GPUI layout guide
+- [docs/UI-GUIDE.md](docs/UI-GUIDE.md) — Versyx Digital monochrome design system, GPUI cookbook, and mobile UX guide
+- [docs/MOBILE-RELEASE.md](docs/MOBILE-RELEASE.md) — iOS TestFlight/App Store, Google Play `.aab`, signed GitHub APKs, and mobile CI guide
+- [mobile/ios/README.md](mobile/ios/README.md) & [mobile/android/README.md](mobile/android/README.md) — Native iOS and Android developer build guides
 
 </details>
 

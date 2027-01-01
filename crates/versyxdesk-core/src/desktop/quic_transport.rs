@@ -77,11 +77,14 @@ pub const QUIC_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
 /// Small nonzero server datagram receive cap (required by `quinn-proto` for server `send_datagram`
 /// to stay enabled, while bounding unsolicited client datagrams to 4 KiB per connection).
 pub const QUIC_SERVER_DATAGRAM_RECV_BUF_BYTES: usize = 4 * 1024;
-/// Client datagram receive cap (~250 Opus 20 ms frames headroom).
-pub const QUIC_CLIENT_DATAGRAM_RECV_BUF_BYTES: usize = 64 * 1024;
-/// Bounded datagram send queue (~24 KiB ≈ 100–200 Opus frames) so congestion sheds stale audio
-/// instead of queuing seconds of delayed playback.
-pub const QUIC_DATAGRAM_SEND_BUF_BYTES: usize = 24 * 1024;
+/// Client datagram receive cap (~16 KiB ≈ 80–120 Opus 20 ms frames) so bursts never bloat jitter.
+pub const QUIC_CLIENT_DATAGRAM_RECV_BUF_BYTES: usize = 16 * 1024;
+/// Tight datagram send queue (4 KiB ≈ 10–25 Opus 20 ms frames ≈ 200–500 ms max) so congestion
+/// sheds stale audio immediately instead of queuing multi-second delayed playback.
+pub const QUIC_DATAGRAM_SEND_BUF_BYTES: usize = 4 * 1024;
+/// Target OS UDP socket receive/send buffer sizes (best-effort; kernel may clamp to rmem_max).
+pub const QUIC_UDP_RECV_BUF_BYTES: usize = 2 * 1024 * 1024;
+pub const QUIC_UDP_SEND_BUF_BYTES: usize = 1024 * 1024;
 pub const QUIC_STREAM_RECV_WINDOW_BYTES: u32 = 4 * 1024 * 1024;
 pub const QUIC_CONN_RECV_WINDOW_BYTES: u32 = 16 * 1024 * 1024;
 
@@ -204,7 +207,9 @@ pub fn client_outbound_lane_for_message(msg: &NativeMessage) -> Option<QuicLaneI
         | NativeMessage::PenEvent(_)
         | NativeMessage::PinchGestureEvent(_)
         | NativeMessage::KeyEvent { .. }
-        | NativeMessage::AnnotationEvent(_) => Some(QuicLaneId::Input),
+        | NativeMessage::AnnotationEvent(_)
+        | NativeMessage::TouchEvent(_)
+        | NativeMessage::GamepadEvent(_) => Some(QuicLaneId::Input),
 
         NativeMessage::ShellControl(_) | NativeMessage::ShellInput(_) => Some(QuicLaneId::Shell),
 
@@ -242,7 +247,8 @@ pub fn client_outbound_lane_for_message(msg: &NativeMessage) -> Option<QuicLaneI
         | NativeMessage::SupportChatEvent(_)
         | NativeMessage::ShellOutput(_)
         | NativeMessage::ShellEvent(_)
-        | NativeMessage::FileBrowserResponse(_) => None,
+        | NativeMessage::FileBrowserResponse(_)
+        | NativeMessage::GamepadStatus(_) => None,
     }
 }
 
@@ -284,7 +290,8 @@ pub fn host_outbound_lane_for_message(msg: &NativeMessage) -> Option<QuicLaneId>
         | NativeMessage::AnnotationStatus(_)
         | NativeMessage::SupportChatEvent(_)
         | NativeMessage::ShellEvent(ShellEventPayload::PolicyChanged { .. })
-        | NativeMessage::FileBrowserResponse(_) => Some(QuicLaneId::Control),
+        | NativeMessage::FileBrowserResponse(_)
+        | NativeMessage::GamepadStatus(_) => Some(QuicLaneId::Control),
 
         NativeMessage::FileTransferEvent(ev)
             if ev.direction == FileTransferDirection::Download
@@ -341,7 +348,9 @@ pub fn host_outbound_lane_for_message(msg: &NativeMessage) -> Option<QuicLaneId>
         | NativeMessage::SupportChatMessage(_)
         | NativeMessage::ShellControl(_)
         | NativeMessage::ShellInput(_)
-        | NativeMessage::FileBrowserRequest(_) => None,
+        | NativeMessage::FileBrowserRequest(_)
+        | NativeMessage::TouchEvent(_)
+        | NativeMessage::GamepadEvent(_) => None,
     }
 }
 
@@ -495,6 +504,9 @@ pub fn build_quic_transport_config_with_mtu_cap(
     cfg.stream_receive_window(VarInt::from_u32(QUIC_STREAM_RECV_WINDOW_BYTES));
     cfg.receive_window(VarInt::from_u32(QUIC_CONN_RECV_WINDOW_BYTES));
     cfg.send_window(u64::from(QUIC_CONN_RECV_WINDOW_BYTES));
+    // BBR congestion control prevents bufferbloat queues on Wi-Fi / 4G / 5G / Tailscale links
+    // while sustaining full 60 FPS video throughput without CUBIC's loss-driven sawtooth stalls.
+    cfg.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
     if let Some(upper_bound) = mtu_upper_bound {
         let mut mtu_cfg = quinn::MtuDiscoveryConfig::default();
         mtu_cfg.upper_bound(upper_bound.max(1200));
@@ -520,6 +532,7 @@ pub fn build_quic_server_config_with_mtu_cap(
     key_der: Vec<u8>,
     mtu_upper_bound: Option<u16>,
 ) -> Result<quinn::ServerConfig, String> {
+    crate::ensure_rustls_crypto_provider();
     let tls_cfg = build_server_tls_config_with_alpn(cert_der, key_der, &[QUIC_ALPN])?;
     let crypto = QuicServerConfig::try_from(tls_cfg)
         .map_err(|e| format!("Failed creating QUIC server crypto config: {e}"))?;
@@ -542,6 +555,7 @@ pub fn build_quic_client_config() -> Result<quinn::ClientConfig, String> {
 pub fn build_quic_client_config_with_mtu_cap(
     mtu_upper_bound: Option<u16>,
 ) -> Result<quinn::ClientConfig, String> {
+    crate::ensure_rustls_crypto_provider();
     let tls_cfg = build_client_tls_config_with_alpn(&[QUIC_ALPN]);
     let crypto = QuicClientConfig::try_from(tls_cfg)
         .map_err(|e| format!("Failed creating QUIC client crypto config: {e}"))?;
@@ -553,16 +567,54 @@ pub fn build_quic_client_config_with_mtu_cap(
     Ok(client_cfg)
 }
 
+/// Binds a non-blocking UDP socket with tuned 2 MiB recv / 1 MiB send kernel buffers (best-effort)
+/// so 60 FPS bursty video IDRs over Wi-Fi / 5G / Tailscale avoid OS socket drop stalls.
+fn bind_tuned_udp_socket(bind_addr: SocketAddr) -> Result<std::net::UdpSocket, String> {
+    let domain = match bind_addr {
+        SocketAddr::V4(_) => socket2::Domain::IPV4,
+        SocketAddr::V6(_) => socket2::Domain::IPV6,
+    };
+    let sock = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))
+        .map_err(|e| format!("Failed creating UDP socket for {bind_addr}: {e}"))?;
+    let _ = sock.set_recv_buffer_size(QUIC_UDP_RECV_BUF_BYTES);
+    let _ = sock.set_send_buffer_size(QUIC_UDP_SEND_BUF_BYTES);
+    sock.set_nonblocking(true)
+        .map_err(|e| format!("Failed setting UDP socket nonblocking for {bind_addr}: {e}"))?;
+    sock.bind(&bind_addr.into())
+        .map_err(|e| format!("Failed binding QUIC UDP socket on {bind_addr}: {e}"))?;
+    Ok(sock.into())
+}
+
 /// Binds a `quinn::Endpoint` server on `bind_addr` (UDP) using the host's persistent ECDSA leaf
-/// certificate and private key.
+/// certificate and private key with tuned kernel UDP buffers.
 pub fn bind_quic_server_endpoint(
     bind_addr: SocketAddr,
     cert_der: Vec<u8>,
     key_der: Vec<u8>,
 ) -> Result<Endpoint, String> {
     let server_cfg = build_quic_server_config(cert_der, key_der)?;
-    Endpoint::server(server_cfg, bind_addr)
-        .map_err(|e| format!("Failed binding QUIC UDP endpoint on {bind_addr}: {e}"))
+    let udp = bind_tuned_udp_socket(bind_addr)?;
+    Endpoint::new(
+        quinn::EndpointConfig::default(),
+        Some(server_cfg),
+        udp,
+        Arc::new(quinn::TokioRuntime),
+    )
+    .map_err(|e| format!("Failed creating QUIC UDP endpoint on {bind_addr}: {e}"))
+}
+
+/// Rebinds a live client `quinn::Endpoint` onto a freshly bound local UDP socket (triggering RFC
+/// 9000 active connection migration across Wi-Fi ↔ 5G interface transitions without waiting for the
+/// 30 s idle timeout).
+pub fn rebind_quic_client_endpoint(endpoint: &Endpoint, peer_ip: IpAddr) -> Result<(), String> {
+    let local_bind = match peer_ip {
+        IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+        IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+    };
+    let udp = bind_tuned_udp_socket(local_bind)?;
+    endpoint
+        .rebind(udp)
+        .map_err(|e| format!("Failed rebinding QUIC client UDP socket ({local_bind}): {e}"))
 }
 
 /// Extracts the exact peer leaf TLS certificate SHA-256 digest from an established QUIC connection
@@ -582,12 +634,13 @@ pub fn extract_quic_peer_cert_sha256(conn: &Connection) -> Result<[u8; 32], Stri
     Ok(cert_sha256_bytes(leaf.as_ref()))
 }
 
-/// Live QUIC path telemetry snapshot surfaced in `SessionTelemetry`.
+/// Live QUIC path telemetry snapshot surfaced in `SessionTelemetry` and host ABR.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct QuicConnectionTelemetry {
     pub rtt_ms: u32,
     pub lost_packets: u64,
     pub cwnd_bytes: u64,
+    pub congestion_events: u64,
 }
 
 pub fn read_quic_connection_telemetry(conn: &Connection) -> QuicConnectionTelemetry {
@@ -597,6 +650,7 @@ pub fn read_quic_connection_telemetry(conn: &Connection) -> QuicConnectionTeleme
         rtt_ms,
         lost_packets: stats.path.lost_packets,
         cwnd_bytes: stats.path.cwnd,
+        congestion_events: stats.path.congestion_events,
     }
 }
 
@@ -705,10 +759,22 @@ pub async fn connect_quic_peer(
             IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
             IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
         };
-        let mut endpoint = match Endpoint::client(local_bind) {
+        let udp = match bind_tuned_udp_socket(local_bind) {
+            Ok(sock) => sock,
+            Err(err) => {
+                last_err = err;
+                continue;
+            }
+        };
+        let mut endpoint = match Endpoint::new(
+            quinn::EndpointConfig::default(),
+            None,
+            udp,
+            Arc::new(quinn::TokioRuntime),
+        ) {
             Ok(ep) => ep,
             Err(err) => {
-                last_err = format!("Failed binding local QUIC UDP socket ({local_bind}): {err}");
+                last_err = format!("Failed creating local QUIC UDP endpoint ({local_bind}): {err}");
                 continue;
             }
         };
@@ -744,8 +810,9 @@ mod tests {
     use super::*;
     use crate::desktop::native_proto::{
         AuthResultPayload, ClientAuthPayload, FileChunkPayload, FileTransferBeginPayload,
-        FileTransferDirection, NativeFrameUpdate, NativePenEvent, NativePinchGestureEvent,
-        PenPhase, PinchPhase, ServerHelloPayload, ShellControlPayload, ShellIoPayload,
+        FileTransferDirection, GamepadEventPayload, GamepadStatusPayload, NativeFrameUpdate,
+        NativePenEvent, NativePinchGestureEvent, PenPhase, PinchPhase, ServerHelloPayload,
+        ShellControlPayload, ShellIoPayload, TouchContact, TouchEventPayload, TouchPhase,
         compute_client_auth_hmac, compute_server_auth_hmac, load_or_generate_host_cert,
         read_native_message_with_limit, verify_client_auth_hmac, verify_server_auth_hmac,
         write_native_message,
@@ -878,6 +945,32 @@ mod tests {
                 }),
             ),
             (
+                QuicLaneId::Input,
+                NativeMessage::TouchEvent(TouchEventPayload {
+                    monitor_index: 0,
+                    contacts: vec![TouchContact {
+                        contact_id: 1,
+                        phase: TouchPhase::Down,
+                        flags: 0x03,
+                        x: 100,
+                        y: 200,
+                        contact_width: 12,
+                        contact_height: 12,
+                        pressure: 512,
+                    }],
+                }),
+            ),
+            (
+                QuicLaneId::Input,
+                NativeMessage::GamepadEvent(GamepadEventPayload {
+                    slot: 0,
+                    connected: true,
+                    buttons: 0x1000,
+                    seq: 1,
+                    ..Default::default()
+                }),
+            ),
+            (
                 QuicLaneId::Shell,
                 NativeMessage::ShellControl(ShellControlPayload::Close { shell_id: 1 }),
             ),
@@ -944,6 +1037,10 @@ mod tests {
 
         let host_msgs = vec![
             (QuicLaneId::Control, NativeMessage::Pong(1)),
+            (
+                QuicLaneId::Control,
+                NativeMessage::GamepadStatus(GamepadStatusPayload::default()),
+            ),
             (
                 QuicLaneId::Control,
                 NativeMessage::ShellEvent(ShellEventPayload::PolicyChanged {

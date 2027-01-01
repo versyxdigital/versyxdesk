@@ -43,6 +43,10 @@ Whenever an implementation plan is finalized and accepted by the user:
 | **22** | `v0.2.0` | [milestone-22-full-ui-string-externalization.md](milestone-22-full-ui-string-externalization.md) — Full UI String Externalization (Client Workbench, Host Card & Core) |
 | **23** | `v0.2.0` | [milestone-23-european-locales.md](milestone-23-european-locales.md) — European Locales: Western, Central & Slavic (`fr`, `it`, `de`, `pl`, `es`, `pt-BR`, `ru`, `uk`) |
 | **24** | `v0.2.0` | [milestone-24-east-asian-cjk-and-12-language-polish.md](milestone-24-east-asian-cjk-and-12-language-polish.md) — East Asian (CJK) Locales & Complete 12-Language Polish (`ja`, `zh-CN`, `ko`) |
+| **25** | `v0.3.0` | [milestone-25-mobile-core-uniffi-qr-companion.md](milestone-25-mobile-core-uniffi-qr-companion.md) — Mobile Core Engine, Cross-Platform Rust FFI, Host QR Pairing & Companion Bridge |
+| **26** | `v0.3.0` | [milestone-26-native-ios-android-foundation.md](milestone-26-native-ios-android-foundation.md) — Native iOS & Android Client Foundation, Hardware Media & Ergonomic Input |
+| **27** | `v0.3.0` | [milestone-27-mobile-gaming-peripherals-parity-copilot.md](milestone-27-mobile-gaming-peripherals-parity-copilot.md) — Gaming Keymap Editor, Physical Peripherals, Power-User Parity & Mobile AI Co-Pilot |
+| **28** | `v0.3.0` | [milestone-28-mobile-ci-signing-distribution.md](milestone-28-mobile-ci-signing-distribution.md) — Mobile Store Packaging, Signing, CI Pipelines & Distribution |
 
 ---
 

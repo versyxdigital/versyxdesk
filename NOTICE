@@ -67,3 +67,17 @@ Key third-party notices required for binary and source redistributions:
    Licensed under Apache-2.0, MIT, BSD-2-Clause, BSD-3-Clause, ISC, BSL-1.0,
    Zlib, 0BSD, CC0-1.0, and Unlicense. See THIRD_PARTY_LICENSES.txt for all
    per-crate attributions and full license texts.
+
+8. Mozilla UniFFI 0.29.5 (Mozilla Public License 2.0 — Mobile SDK Only)
+   The cross-platform mobile FFI crate `versyxdesk-mobile-core` (used by iOS
+   and Android builds; not linked into VersyxDesk.exe, VersyxDesk-Host.exe, or
+   VersyxDesk-Server.exe) links unmodified Mozilla UniFFI crates (`uniffi`,
+   `uniffi_core`, `uniffi_macros`, `uniffi_meta`, `uniffi_internal_macros`,
+   `uniffi_pipeline`, and optional host-side `cli` crates `uniffi_bindgen` and
+   `uniffi_udl`, version 0.29.5) under the Mozilla Public License, Version 2.0
+   (MPL-2.0) as part of an Apache-2.0 Larger Work pursuant to MPL-2.0
+   Section 3.3. Pursuant to MPL-2.0 Section 3.2, the unmodified Source Code
+   Form of Mozilla UniFFI is available at:
+     - https://github.com/mozilla/uniffi-rs
+     - https://crates.io/crates/uniffi/0.29.5
+   The full MPL-2.0 license text is reproduced in THIRD_PARTY_LICENSES.txt.

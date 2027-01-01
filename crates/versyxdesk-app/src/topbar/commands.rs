@@ -63,6 +63,7 @@ pub enum ChromeCommandId {
     OpenHelpMcp,
     OpenHelpGuides,
     OpenSecurityVault,
+    OpenMobileCompanion,
     OpenLanguagePicker,
     LockVaultNow,
     CheckUpdates,
@@ -722,6 +723,7 @@ pub fn evaluate_command(cmd: ChromeCommandId, ctx: &CommandEvalContext<'_>) -> C
         | ChromeCommandId::OpenHelpMcp
         | ChromeCommandId::OpenHelpGuides
         | ChromeCommandId::OpenSecurityVault
+        | ChromeCommandId::OpenMobileCompanion
         | ChromeCommandId::OpenLanguagePicker
         | ChromeCommandId::CheckUpdates => CommandAvailability::enabled(false),
         ChromeCommandId::LockVaultNow => {
@@ -951,6 +953,9 @@ pub fn dispatch_command(
         }
         ChromeCommandId::OpenSecurityVault => {
             wb.open_vault_modal(VaultModalTab::VaultLock, window, cx);
+        }
+        ChromeCommandId::OpenMobileCompanion => {
+            wb.open_vault_modal(VaultModalTab::MobileCompanion, window, cx);
         }
         ChromeCommandId::OpenLanguagePicker => {
             let (anchor_x, opener) = if wb.active_chrome_popover.is_some() {
@@ -1220,6 +1225,8 @@ mod tests {
         let rdp = sample_session(HostProtocol::Rdp);
         let ctx_rdp = eval_ctx(Some(&rdp));
         assert!(evaluate_command(ChromeCommandId::OpenLanguagePicker, &ctx_rdp).enabled);
+        assert!(evaluate_command(ChromeCommandId::OpenMobileCompanion, &ctx_home).enabled);
+        assert!(evaluate_command(ChromeCommandId::OpenMobileCompanion, &ctx_rdp).enabled);
     }
 
     #[test]

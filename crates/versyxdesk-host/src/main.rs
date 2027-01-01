@@ -12,6 +12,7 @@ mod desktop_switch;
 mod discovery;
 mod display;
 mod file_browser;
+mod gamepad;
 mod hdr_gpu;
 mod input;
 mod ipc;
@@ -27,7 +28,10 @@ mod video_encode;
 use crate::audit::{
     AUDIT_HISTORY_FILENAME, AuditLog, SessionAuditEntry, SessionAuditOutcome,
 };
-use crate::capture::{CaptureError, DesktopCapturer, EnumeratedMonitor, enumerate_monitors};
+use crate::capture::{
+    CaptureError, DesktopCapturer, EnumeratedMonitor, enumerate_monitors, polish_max_wire_bytes,
+    small_dirty_max_wire_bytes,
+};
 use crate::clipboard::{HostClipboardChange, HostClipboardSync};
 use crate::desktop_switch::{
     ActiveUserImpersonationGuard, InputDesktopTracker, is_input_desktop_secure,
@@ -61,7 +65,8 @@ use versyxdesk_core::desktop::native_proto::{
     FileBrowserResponsePayload, FileChunkPayload, FileListRequestPayload,
     FileListResponsePayload, FileTransferAckPayload, FileTransferBeginPayload,
     FileTransferCancelPayload, FileTransferDirection, FileTransferEventPayload, FileTransferPhase,
-    HeadlessDisplayStatus, HostTelemetryPayload, HostUpdatePhase, HostUpdateRequestPayload,
+    GamepadStatusPayload, HeadlessDisplayStatus, HostTelemetryPayload, HostUpdatePhase,
+    HostUpdateRequestPayload,
     HostUpdateStatusPayload, IncrementalSha256, KNOCK_APPROVAL_TIMEOUT_SECS,
     MAX_CHUNKED_FILE_BYTES, MAX_CONCURRENT_FILE_TRANSFERS, MAX_FILE_CHUNK_BYTES,
     MAX_PREAUTH_PACKET_BYTES, MAX_REMOTE_FILE_LIST_ENTRIES, MAX_SUPPORT_CHAT_HISTORY,
@@ -92,7 +97,7 @@ use versyxdesk_core::desktop::quic_transport::{
     RecvStream as QuicRecvStream, SendStream as QuicSendStream, VarInt as QuicVarInt,
     bind_quic_server_endpoint, build_quic_server_config_with_mtu_cap,
     host_outbound_lane_for_message, is_allowed_on_client_to_host_lane, is_tailscale_ip,
-    read_lane_header, try_send_audio_datagram, write_lane_header,
+    read_lane_header, read_quic_connection_telemetry, try_send_audio_datagram, write_lane_header,
 };
 use versyxdesk_core::desktop::ui_tree::{UiTreeRequestPayload, UiTreeResponsePayload};
 use versyxdesk_core::store::config::restrict_path_to_owner;
@@ -249,6 +254,11 @@ struct HostAgentConfig {
     /// (`0x3D FileBrowserRequest` + `remote_dir`). Defaults to `false`.
     #[serde(default)]
     allow_file_browser: bool,
+    /// Opt-in policy permitting primary Owner-authenticated human operators to forward virtual
+    /// Xbox 360 gamepad input (`0x3E GamepadEvent` / `0x4C GamepadStatus`) via ViGEmBus.
+    /// Strictly human-only (zero MCP exposure). Defaults to `false`.
+    #[serde(default)]
+    allow_gamepad: bool,
     /// Enables optional QUIC (UDP + TLS 1.3, ALPN `versyxdesk-v2`) streaming on the same port
     /// alongside TCP. Defaults to `true` (falls back gracefully to TCP-only if UDP bind fails).
     #[serde(default = "default_true")]
@@ -304,6 +314,8 @@ struct CliArgs {
     no_remote_shell: bool,
     allow_file_browser: bool,
     no_file_browser: bool,
+    allow_gamepad: bool,
+    no_gamepad: bool,
     allow_quic: bool,
     no_quic: bool,
     run_service: bool,
@@ -361,6 +373,8 @@ where
         no_remote_shell: false,
         allow_file_browser: false,
         no_file_browser: false,
+        allow_gamepad: false,
+        no_gamepad: false,
         allow_quic: false,
         no_quic: false,
         run_service: false,
@@ -491,6 +505,14 @@ where
             "--no-file-browser" => {
                 out.no_file_browser = true;
                 out.allow_file_browser = false;
+            }
+            "--allow-gamepad" => {
+                out.allow_gamepad = true;
+                out.no_gamepad = false;
+            }
+            "--no-gamepad" => {
+                out.no_gamepad = true;
+                out.allow_gamepad = false;
             }
             "--allow-quic" => {
                 out.allow_quic = true;
@@ -653,6 +675,8 @@ OPTIONS:
   --no-remote-shell       Block interactive remote ConPTY shells (default)
   --allow-file-browser    Allow Owner-authenticated operators to browse & manage user folders remotely
   --no-file-browser       Block remote file browser outside VersyxDesk Transfers (default)
+  --allow-gamepad         Allow Owner-authenticated operators to forward virtual Xbox 360 gamepads (ViGEmBus)
+  --no-gamepad            Block virtual gamepad injection (default)
   --allow-quic            Enable optional QUIC (UDP + TLS 1.3) transport on the host port (default)
   --no-quic               Disable QUIC UDP listener (TLS 1.3 over TCP only)
   --require-approval      Require local Host Card Approve/Deny (Knock to Connect) after HMAC auth
@@ -822,6 +846,7 @@ fn load_or_create_host_config(data_dir: &Path, cli: &CliArgs) -> anyhow::Result<
                 allow_attended_support: true,
                 allow_remote_shell: false,
                 allow_file_browser: false,
+                allow_gamepad: false,
                 allow_quic: true,
                 scoped_tokens: Vec::new(),
                 language: versyxdesk_core::i18n::LanguagePreference::System,
@@ -845,6 +870,7 @@ fn load_or_create_host_config(data_dir: &Path, cli: &CliArgs) -> anyhow::Result<
             allow_attended_support: true,
             allow_remote_shell: false,
             allow_file_browser: false,
+            allow_gamepad: false,
             allow_quic: true,
             scoped_tokens: Vec::new(),
             language: versyxdesk_core::i18n::LanguagePreference::System,
@@ -895,10 +921,14 @@ fn load_or_create_host_config(data_dir: &Path, cli: &CliArgs) -> anyhow::Result<
             dirty = true;
             continue;
         }
-        if st.permissions.allow_remote_shell || st.permissions.allow_file_browser {
-            // Defense-in-depth: never honor hand-edited non-Owner shell/browser privileges.
+        if st.permissions.allow_remote_shell
+            || st.permissions.allow_file_browser
+            || st.permissions.allow_gamepad
+        {
+            // Defense-in-depth: never honor hand-edited non-Owner shell/browser/gamepad privileges.
             st.permissions.allow_remote_shell = false;
             st.permissions.allow_file_browser = false;
+            st.permissions.allow_gamepad = false;
             dirty = true;
         }
         if !st.token.is_empty() {
@@ -1045,6 +1075,15 @@ fn load_or_create_host_config(data_dir: &Path, cli: &CliArgs) -> anyhow::Result<
         }
     } else if cli.allow_file_browser && !cfg.allow_file_browser {
         cfg.allow_file_browser = true;
+        dirty = true;
+    }
+    if cli.no_gamepad {
+        if cfg.allow_gamepad {
+            cfg.allow_gamepad = false;
+            dirty = true;
+        }
+    } else if cli.allow_gamepad && !cfg.allow_gamepad {
+        cfg.allow_gamepad = true;
         dirty = true;
     }
     if cli.no_quic {
@@ -1599,6 +1638,7 @@ impl SupportChatState {
 pub struct SharedHostState {
     pub host_name: String,
     connect_ip: RwLock<String>,
+    cached_pairing_addresses: Mutex<Option<(Vec<versyxdesk_core::desktop::discovery::PairingAddressOption>, Instant)>>,
     pub listen_port: u16,
     pub listen_addr: SocketAddr,
     pub cert_fp: String,
@@ -1630,6 +1670,10 @@ pub struct SharedHostState {
     pub shell_registry: Arc<shell::HostShellRegistry>,
     pub shell_policy_tx: broadcast::Sender<ShellEventPayload>,
     pub file_browser_policy_tx: broadcast::Sender<bool>,
+    pub gamepad_manager: Arc<gamepad::GamepadManager>,
+    pub gamepad_worker: GamepadWorkerHandle,
+    pub gamepad_status_tx: broadcast::Sender<(Option<u64>, GamepadStatusPayload)>,
+    gamepad_policy_lock: Mutex<()>,
     m15_policy_lock: Mutex<()>,
     pending_knocks: Mutex<PendingKnockManager>,
 
@@ -1672,7 +1716,7 @@ pub struct SharedHostState {
     audit_trailing_flush_armed: AtomicBool,
 
     // Live host-side permissions (toggled instantaneously from the Host Card GUI)
-    pub allow_input: AtomicBool,
+    pub allow_input: Arc<AtomicBool>,
     pub allow_clipboard: Arc<AtomicBool>,
     pub allow_files: AtomicBool,
     pub allow_files_tx: watch::Sender<bool>,
@@ -1688,6 +1732,7 @@ pub struct SharedHostState {
     pub allow_attended_support: Arc<AtomicBool>,
     pub allow_remote_shell: Arc<AtomicBool>,
     pub allow_file_browser: Arc<AtomicBool>,
+    pub allow_gamepad: Arc<AtomicBool>,
     pub allow_quic: Arc<AtomicBool>,
     pub quic_active: Arc<AtomicBool>,
     pub pause_screen: Arc<AtomicBool>,
@@ -2279,6 +2324,22 @@ impl SharedHostState {
         self.allow_input.store(allow, Ordering::SeqCst);
         if !allow {
             self.input.release_all();
+            let unplugged = self.gamepad_manager.unplug_all();
+            let status = self.gamepad_manager.build_status_payload(
+                false,
+                if unplugged > 0 {
+                    Some(format!(
+                        "Remote input disabled ({unplugged} virtual gamepad(s) disconnected)."
+                    ))
+                } else {
+                    None
+                },
+                None,
+            );
+            let _ = self.gamepad_status_tx.send((None, status));
+        } else if self.allow_gamepad.load(Ordering::Acquire) {
+            let status = self.gamepad_manager.build_status_payload(true, None, None);
+            let _ = self.gamepad_status_tx.send((None, status));
         }
     }
 
@@ -2444,6 +2505,7 @@ impl SharedHostState {
         let allow_attended_support = self.allow_attended_support.load(Ordering::Acquire);
         let allow_remote_shell = self.allow_remote_shell.load(Ordering::Acquire);
         let allow_file_browser = self.allow_file_browser.load(Ordering::Acquire);
+        let allow_gamepad = self.allow_gamepad.load(Ordering::Acquire);
         let allow_quic = self.allow_quic.load(Ordering::Acquire);
         let mut cfg = self
             .config_snapshot
@@ -2458,6 +2520,7 @@ impl SharedHostState {
         cfg.allow_attended_support = allow_attended_support;
         cfg.allow_remote_shell = allow_remote_shell;
         cfg.allow_file_browser = allow_file_browser;
+        cfg.allow_gamepad = allow_gamepad;
         cfg.allow_quic = allow_quic;
         let json = serialize_host_config_for_disk(&cfg)?;
         self.persist_config_json(json.as_bytes())
@@ -2647,6 +2710,68 @@ impl SharedHostState {
         }
     }
 
+    /// Serializes virtual gamepad policy persistence, live ViGEmBus driver re-probe, instant
+    /// unplug-all teardown when disabled, and `0x4C GamepadStatus` broadcast so rapid Host Card
+    /// toggles never apply out of order.
+    pub fn sync_gamepad_policy_from_atomic(&self) -> Result<(), String> {
+        let _guard = self
+            .gamepad_policy_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let allow = self.allow_gamepad.load(Ordering::Acquire);
+        let persist_res = self.persist_policy_from_atomics();
+        let unplugged = if !allow {
+            self.gamepad_manager.unplug_all()
+        } else {
+            let _ = self.gamepad_manager.refresh_driver_available();
+            0
+        };
+        let effective = allow && self.allow_input.load(Ordering::Acquire);
+        let msg = if allow {
+            Some("Virtual gamepad enabled by host owner.".to_string())
+        } else if unplugged > 0 {
+            Some(format!(
+                "Virtual gamepad disabled by host owner ({unplugged} controller(s) disconnected)."
+            ))
+        } else {
+            Some("Virtual gamepad disabled by host owner.".to_string())
+        };
+        let status = self
+            .gamepad_manager
+            .build_status_payload(effective, msg, None);
+        let _ = self.gamepad_status_tx.send((None, status));
+        self.ui_notify.notify_waiters();
+        tracing::info!("Virtual gamepad policy set to {allow} (unplugged={unplugged})");
+        persist_res
+    }
+
+    pub fn set_allow_gamepad(&self, allow: bool) {
+        self.allow_gamepad.store(allow, Ordering::SeqCst);
+        if let Err(err) = self.sync_gamepad_policy_from_atomic() {
+            tracing::warn!("Failed persisting allowGamepad={allow}: {err}");
+        }
+    }
+
+    /// Returns selectable LAN / Tailscale / loopback IPv4 pairing options for Host Card QR
+    /// popovers, cached for 5 seconds so 1 Hz snapshots never re-scan adapters.
+    pub fn pairing_addresses_snapshot(
+        &self,
+    ) -> Vec<versyxdesk_core::desktop::discovery::PairingAddressOption> {
+        let now = Instant::now();
+        if let Ok(cache) = self.cached_pairing_addresses.lock()
+            && let Some((ref list, cached_at)) = *cache
+            && now.saturating_duration_since(cached_at) < Duration::from_secs(5)
+        {
+            return list.clone();
+        }
+        let fresh =
+            versyxdesk_core::desktop::discovery::enumerate_host_pairing_addresses(self.listen_addr);
+        if let Ok(mut cache) = self.cached_pairing_addresses.lock() {
+            *cache = Some((fresh.clone(), now));
+        }
+        fresh
+    }
+
     pub fn set_allow_quic(&self, allow: bool) {
         self.allow_quic.store(allow, Ordering::SeqCst);
         if let Err(err) = self.persist_policy_from_atomics() {
@@ -2803,12 +2928,15 @@ impl SharedHostState {
         let (power_action_policy_tx, _) = broadcast::channel::<PowerActionResultPayload>(16);
         let (shell_policy_tx, _) = broadcast::channel::<ShellEventPayload>(16);
         let (file_browser_policy_tx, _) = broadcast::channel::<bool>(16);
+        let (gamepad_status_tx, _) =
+            broadcast::channel::<(Option<u64>, GamepadStatusPayload)>(32);
         let (disconnect_tx, _) = broadcast::channel::<DisconnectSignal>(32);
         let (shutdown_tx, _) = watch::channel(false);
         let (allow_files_tx, _) = watch::channel(true);
         Self {
             host_name: "TEST-HOST".into(),
             connect_ip: RwLock::new("192.0.2.10".into()),
+            cached_pairing_addresses: Mutex::new(None),
             listen_port: 14685,
             listen_addr: SocketAddr::from(([127, 0, 0, 1], 14685)),
             cert_fp: "AA:BB:CC".into(),
@@ -2840,6 +2968,10 @@ impl SharedHostState {
             shell_registry: Arc::new(shell::HostShellRegistry::new()),
             shell_policy_tx,
             file_browser_policy_tx,
+            gamepad_manager: gamepad::GamepadManager::new(),
+            gamepad_worker: GamepadWorkerHandle::new(),
+            gamepad_status_tx,
+            gamepad_policy_lock: Mutex::new(()),
             m15_policy_lock: Mutex::new(()),
             pending_knocks: Mutex::new(PendingKnockManager::default()),
             access_token: RwLock::new("VXD-DEMO-1111-2222-3333".into()),
@@ -2865,6 +2997,7 @@ impl SharedHostState {
                 allow_attended_support: true,
                 allow_remote_shell: false,
                 allow_file_browser: false,
+                allow_gamepad: false,
                 allow_quic: true,
                 scoped_tokens: Vec::new(),
                 language: versyxdesk_core::i18n::LanguagePreference::System,
@@ -2900,7 +3033,7 @@ impl SharedHostState {
             audit_save_lock: Mutex::new(0),
             audit_persist_in_flight: AtomicBool::new(false),
             audit_trailing_flush_armed: AtomicBool::new(false),
-            allow_input: AtomicBool::new(true),
+            allow_input: Arc::new(AtomicBool::new(true)),
             allow_clipboard: Arc::new(AtomicBool::new(true)),
             allow_files: AtomicBool::new(true),
             allow_files_tx,
@@ -2916,6 +3049,7 @@ impl SharedHostState {
             allow_attended_support: Arc::new(AtomicBool::new(true)),
             allow_remote_shell: Arc::new(AtomicBool::new(false)),
             allow_file_browser: Arc::new(AtomicBool::new(false)),
+            allow_gamepad: Arc::new(AtomicBool::new(false)),
             allow_quic: Arc::new(AtomicBool::new(true)),
             quic_active: Arc::new(AtomicBool::new(false)),
             pause_screen: Arc::new(AtomicBool::new(false)),
@@ -2987,6 +3121,7 @@ impl SharedHostState {
             name: Some(self.host_name.clone()),
             token: Some(token.to_string()),
             fingerprint: normalize_cert_fingerprint_hex(&self.cert_fp),
+            ..Default::default()
         })
     }
 
@@ -3003,11 +3138,12 @@ impl SharedHostState {
         if role == TokenRole::Owner {
             return Err("Primary Owner token cannot be created as a scoped token.".into());
         }
-        // Fail-closed invariant: Remote ConPTY Shell and Remote File Browser are strictly
-        // Owner-only and human-only — never grant them to any scoped/guest/AI token regardless of
-        // IPC payload.
+        // Fail-closed invariant: Remote ConPTY Shell, Remote File Browser, and Virtual Gamepad
+        // are strictly primary Owner-only and human-only — never grant them to any scoped/guest/AI
+        // token regardless of IPC payload.
         permissions.allow_remote_shell = false;
         permissions.allow_file_browser = false;
+        permissions.allow_gamepad = false;
         let now = chrono::Utc::now();
         let clean_label = sanitize_token_label(&label, role.label());
         let expires_at = match ttl_minutes {
@@ -3280,6 +3416,7 @@ impl SharedHostState {
             let mut clamped_perms = st.permissions;
             clamped_perms.allow_remote_shell = false;
             clamped_perms.allow_file_browser = false;
+            clamped_perms.allow_gamepad = false;
             return Ok(MatchedAuthToken {
                 matched_secret: st.token.clone(),
                 owner_epoch,
@@ -3420,6 +3557,13 @@ impl SharedHostState {
         self.curtain_manager.signal_stop();
         self.annotation_manager.clear(None);
         let _ = self.shell_registry.terminate_all("Host shutting down.");
+        self.gamepad_worker.shutdown();
+        if self.gamepad_manager.active_count() > 0 {
+            let gm = self.gamepad_manager.clone();
+            std::thread::spawn(move || {
+                let _ = gm.unplug_all();
+            });
+        }
         let _ = self
             .disconnect_tx
             .send(DisconnectSignal::all(HostDisconnectKind::HostShutdown));
@@ -3429,6 +3573,86 @@ impl SharedHostState {
         self.wake_audio_capture();
         self.wake_telemetry_sampler();
         self.input.release_all();
+    }
+}
+
+/// Dedicated bounded lazy OS worker for `0x3E GamepadEvent` ViGEmBus IOCTLs so cold plug-ins
+/// and 60–120 Hz controller reports NEVER block Tokio async workers or stall the unified client
+/// `reader_task`, while spawning ZERO threads when virtual gamepad forwarding is unused.
+pub struct GamepadWorkerHandle {
+    state: Mutex<GamepadWorkerState>,
+}
+
+struct GamepadWorkerState {
+    tx: Option<std_mpsc::SyncSender<GamepadDispatchCmd>>,
+    closed: bool,
+}
+
+struct GamepadDispatchCmd {
+    client_id: u64,
+    session_alive: Arc<AtomicBool>,
+    allow_gamepad: Arc<AtomicBool>,
+    allow_input: Arc<AtomicBool>,
+    event: versyxdesk_core::desktop::native_proto::GamepadEventPayload,
+    ctrl_tx: mpsc::Sender<NativeMessage>,
+    ui_notify: Arc<Notify>,
+}
+
+impl GamepadWorkerHandle {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(GamepadWorkerState {
+                tx: None,
+                closed: false,
+            }),
+        }
+    }
+
+    fn enqueue(&self, manager: &Arc<gamepad::GamepadManager>, cmd: GamepadDispatchCmd) -> bool {
+        let sender = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.closed {
+                return false;
+            }
+            if let Some(ref existing) = st.tx {
+                existing.clone()
+            } else {
+                let (tx, rx) = std_mpsc::sync_channel::<GamepadDispatchCmd>(128);
+                let gm = manager.clone();
+                let _ = std::thread::Builder::new()
+                    .name("versyxdesk-host-gamepad".into())
+                    .spawn(move || {
+                        while let Ok(item) = rx.recv() {
+                            let is_disconnect = !item.event.connected;
+                            let prev_count = gm.active_count();
+                            if let Some(status) = gm.handle_event(
+                                item.client_id,
+                                &item.session_alive,
+                                &item.allow_gamepad,
+                                &item.allow_input,
+                                item.event,
+                                Instant::now(),
+                            ) {
+                                let _ = item
+                                    .ctrl_tx
+                                    .try_send(NativeMessage::GamepadStatus(status));
+                            }
+                            if is_disconnect || gm.active_count() != prev_count {
+                                item.ui_notify.notify_waiters();
+                            }
+                        }
+                    });
+                st.tx = Some(tx.clone());
+                tx
+            }
+        };
+        sender.try_send(cmd).is_ok()
+    }
+
+    fn shutdown(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.closed = true;
+        st.tx = None;
     }
 }
 
@@ -4152,6 +4376,13 @@ fn main() -> anyhow::Result<()> {
         } else {
             cfg.allow_file_browser
         };
+        let banner_gamepad = if cli.no_gamepad {
+            false
+        } else if cli.allow_gamepad {
+            true
+        } else {
+            cfg.allow_gamepad
+        };
         let banner_quic = if cli.no_quic {
             false
         } else if cli.allow_quic {
@@ -4213,6 +4444,14 @@ fn main() -> anyhow::Result<()> {
                 "Allowed (Owner-only impersonated browse/folder sync — zero MCP exposure)"
             } else {
                 "Disabled (opt-in via Settings or --allow-file-browser)"
+            }
+        );
+        println!(
+            "  Virtual Gamepad: {}",
+            if banner_gamepad {
+                "Allowed (Owner-only Xbox 360 via ViGEmBus — zero MCP exposure)"
+            } else {
+                "Disabled (opt-in via Settings or --allow-gamepad)"
             }
         );
         println!(
@@ -4327,6 +4566,13 @@ fn main() -> anyhow::Result<()> {
     } else {
         cfg.allow_file_browser
     };
+    let initial_allow_gamepad = if cli.no_gamepad {
+        false
+    } else if cli.allow_gamepad {
+        true
+    } else {
+        cfg.allow_gamepad
+    };
     let initial_allow_quic = if cli.no_quic {
         false
     } else if cli.allow_quic {
@@ -4357,6 +4603,7 @@ fn main() -> anyhow::Result<()> {
     let (power_action_policy_tx, _) = broadcast::channel::<PowerActionResultPayload>(16);
     let (shell_policy_tx, _) = broadcast::channel::<ShellEventPayload>(16);
     let (file_browser_policy_tx, _) = broadcast::channel::<bool>(16);
+    let (gamepad_status_tx, _) = broadcast::channel::<(Option<u64>, GamepadStatusPayload)>(32);
     let (disconnect_tx, _) = broadcast::channel::<DisconnectSignal>(32);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (allow_files_tx, _) = watch::channel(true);
@@ -4369,6 +4616,7 @@ fn main() -> anyhow::Result<()> {
     let shared = Arc::new(SharedHostState {
         host_name,
         connect_ip: RwLock::new(connect_ip),
+        cached_pairing_addresses: Mutex::new(None),
         listen_port: local_addr.port(),
         listen_addr: local_addr,
         cert_fp: public_sha256_display,
@@ -4407,6 +4655,10 @@ fn main() -> anyhow::Result<()> {
         shell_registry: Arc::new(shell::HostShellRegistry::new()),
         shell_policy_tx,
         file_browser_policy_tx,
+        gamepad_manager: gamepad::GamepadManager::new(),
+        gamepad_worker: GamepadWorkerHandle::new(),
+        gamepad_status_tx,
+        gamepad_policy_lock: Mutex::new(()),
         m15_policy_lock: Mutex::new(()),
         pending_knocks: Mutex::new(PendingKnockManager::default()),
         access_token: RwLock::new(cfg.token.clone()),
@@ -4446,7 +4698,7 @@ fn main() -> anyhow::Result<()> {
         audit_save_lock: Mutex::new(0),
         audit_persist_in_flight: AtomicBool::new(false),
         audit_trailing_flush_armed: AtomicBool::new(false),
-        allow_input: AtomicBool::new(true),
+        allow_input: Arc::new(AtomicBool::new(true)),
         allow_clipboard: Arc::new(AtomicBool::new(true)),
         allow_files: AtomicBool::new(true),
         allow_files_tx,
@@ -4462,6 +4714,7 @@ fn main() -> anyhow::Result<()> {
         allow_attended_support: Arc::new(AtomicBool::new(initial_allow_attended_support)),
         allow_remote_shell: Arc::new(AtomicBool::new(initial_allow_remote_shell)),
         allow_file_browser: Arc::new(AtomicBool::new(initial_allow_file_browser)),
+        allow_gamepad: Arc::new(AtomicBool::new(initial_allow_gamepad)),
         allow_quic: Arc::new(AtomicBool::new(initial_allow_quic)),
         quic_active: Arc::new(AtomicBool::new(false)),
         pause_screen: Arc::new(AtomicBool::new(false)),
@@ -4491,6 +4744,14 @@ fn main() -> anyhow::Result<()> {
                 }
             },
         ));
+    }
+
+    // Route ViGEmBus XInput rumble/LED feedback callbacks back to the owning client's Control lane.
+    {
+        let gp_tx = shared.gamepad_status_tx.clone();
+        shared.gamepad_manager.set_rumble_sink(Arc::new(move |cid, payload| {
+            let _ = gp_tx.send((Some(cid), payload));
+        }));
     }
 
     // Sweep orphaned `.vxd-part-*.tmp` and `.vxd-resume-*.part` staging files older than 24h
@@ -4685,7 +4946,9 @@ fn main() -> anyhow::Result<()> {
             let cm = shared.curtain_manager.clone();
             let am = shared.annotation_manager.clone();
             let dm = shared.display_manager.clone();
+            let gm = shared.gamepad_manager.clone();
             let _ = tokio::task::spawn_blocking(move || {
+                let _ = gm.unplug_all();
                 let _ = cm.disable();
                 am.shutdown_sync();
                 dm.restore_on_disconnect_or_shutdown(true)
@@ -4717,7 +4980,9 @@ fn main() -> anyhow::Result<()> {
             let cm = shared.curtain_manager.clone();
             let am = shared.annotation_manager.clone();
             let dm = shared.display_manager.clone();
+            let gm = shared.gamepad_manager.clone();
             let _ = tokio::task::spawn_blocking(move || {
+                let _ = gm.unplug_all();
                 let _ = cm.disable();
                 am.shutdown_sync();
                 dm.restore_on_disconnect_or_shutdown(true)
@@ -6091,6 +6356,11 @@ fn rejected_auth_result(message: String) -> AuthResultPayload {
         remote_shell_allowed: false,
         file_browser_supported: false,
         file_browser_allowed: false,
+        touch_input_supported: false,
+        gamepad_supported: false,
+        gamepad_allowed: false,
+        gamepad_driver_available: false,
+        mobile_abr_supported: false,
     }
 }
 
@@ -6527,10 +6797,15 @@ impl HostInboundSource {
                 lane_err_closed,
                 ..
             } => loop {
-                // Always drain already-buffered Control messages (such as graceful client close /
-                // final requests) before surfacing any auxiliary lane error.
+                // Always drain already-buffered Control or Input messages before surfacing
+                // auxiliary lane errors or yielding to lower-priority Shell / Bulk streams.
                 if !*ctrl_closed
                     && let Ok(msg) = ctrl_rx.try_recv()
+                {
+                    return Ok(Some(msg));
+                }
+                if !*input_closed
+                    && let Ok(msg) = input_rx.try_recv()
                 {
                     return Ok(Some(msg));
                 }
@@ -7284,9 +7559,12 @@ async fn handle_client_transport(
     let host_precision_gesture_supported = cfg!(target_os = "windows");
     let host_remote_shell_supported = cfg!(target_os = "windows");
     let host_file_browser_supported = cfg!(target_os = "windows");
+    let host_touch_input_supported = cfg!(target_os = "windows");
+    let host_gamepad_supported = cfg!(target_os = "windows");
     let curtain_snap = shared.curtain_manager.snapshot();
     let host_video_h264_supported = host_video_caps.h264_supported();
     let host_video_hevc_supported = host_video_caps.hevc_supported();
+    let host_mobile_abr_supported = host_video_h264_supported || host_video_hevc_supported;
     let host_multi_monitor_video_supported =
         host_multi_monitor_supported && (host_video_h264_supported || host_video_hevc_supported);
     let host_video_encoder_name = host_video_caps.preferred_encoder_name();
@@ -7296,10 +7574,16 @@ async fn handle_client_transport(
         client_scope.token_id == OWNER_TOKEN_ID && client_scope.token_role == TokenRole::Owner;
     let scope_allow_remote_shell = is_primary_owner && scope_perms.allow_remote_shell;
     let scope_allow_file_browser = is_primary_owner && scope_perms.allow_file_browser;
+    let scope_allow_gamepad = is_primary_owner && scope_perms.allow_gamepad;
     let client_remote_shell_capable =
         client_auth.remote_shell_capable && host_remote_shell_supported;
     let client_file_browser_capable =
         client_auth.file_browser_capable && host_file_browser_supported;
+    let client_touch_input_capable = client_auth.touch_input_capable
+        && host_touch_input_supported
+        && client_scope.token_role != TokenRole::AiAgent;
+    let client_gamepad_capable =
+        client_auth.gamepad_capable && host_gamepad_supported && scope_allow_gamepad;
     // Disarm the QUIC pre-auth stream/datagram guard STRICTLY BEFORE writing `AuthResult(ok:true)`
     // so legitimate post-auth client streams opened on the very next RTT can never race it.
     preauth_quic_guard.abort_and_wait().await;
@@ -7400,6 +7684,14 @@ async fn handle_client_transport(
                 && scope_allow_file_browser
                 && shared.allow_files.load(Ordering::Acquire)
                 && shared.allow_file_browser.load(Ordering::Acquire),
+            touch_input_supported: client_touch_input_capable,
+            gamepad_supported: client_gamepad_capable,
+            gamepad_allowed: client_gamepad_capable
+                && shared.allow_gamepad.load(Ordering::Acquire)
+                && shared.allow_input.load(Ordering::Acquire),
+            gamepad_driver_available: client_gamepad_capable
+                && shared.gamepad_manager.driver_available(),
+            mobile_abr_supported: host_mobile_abr_supported,
         }))
         .await?;
 
@@ -7452,6 +7744,8 @@ async fn handle_client_transport(
         && scope_perms.allow_files
         && scope_allow_file_browser)
         .then(|| shared.file_browser_policy_tx.subscribe());
+    let client_gamepad_status_rx =
+        client_gamepad_capable.then(|| shared.gamepad_status_tx.subscribe());
 
     let audio_listener_guard = Arc::new(AudioListenerGuard::new(
         shared.audio_listeners.clone(),
@@ -7566,6 +7860,7 @@ async fn handle_client_transport(
     let keyframe_flag = Arc::new(AtomicBool::new(true));
     let (video_config_tx, video_config_rx) = watch::channel::<Option<VideoCodecConfigPayload>>(None);
     let writer_flush_metric = Arc::new(AtomicU64::new(0));
+    let quic_abr_metrics = Arc::new(HostQuicAbrMetrics::default());
     let active_secondary_video_monitors = Arc::new(AtomicU32::new(0));
     let secondary_video_cfg = SecondaryVideoConfig {
         host_video_caps: host_video_caps.clone(),
@@ -7573,6 +7868,7 @@ async fn handle_client_transport(
         client_video_hevc_capable,
         multi_monitor_video_enabled: client_multi_monitor_video_capable,
         writer_flush_metric: writer_flush_metric.clone(),
+        quic_abr_metrics: quic_abr_metrics.clone(),
         conn_epoch: session_started_at,
         active_secondary_video_monitors: active_secondary_video_monitors.clone(),
     };
@@ -7589,6 +7885,7 @@ async fn handle_client_transport(
     let writer_shutdown = shutdown_tx.clone();
     let writer_shutdown_rx = shutdown_rx.clone();
     let writer_flush_slot = writer_flush_metric.clone();
+    let writer_quic_abr = quic_abr_metrics.clone();
     let writer_epoch = session_started_at;
     let writer_quic_conn = quic_conn.clone();
     let writer_task = tokio::spawn(async move {
@@ -7640,8 +7937,11 @@ async fn handle_client_transport(
                             }
                         },
                     };
-                    let is_video_pkt = matches!(msg, NativeMessage::VideoFrame(_));
-                    let t_write = is_video_pkt.then(Instant::now);
+                    let is_media_pkt = matches!(
+                        msg,
+                        NativeMessage::VideoFrame(_) | NativeMessage::FrameUpdate(_)
+                    );
+                    let t_write = is_media_pkt.then(Instant::now);
                     if let Err(err) = write_native_message(&mut tcp_writer, &msg).await {
                         tracing::debug!("Write error to {peer}: {err}");
                         break;
@@ -7675,6 +7975,7 @@ async fn handle_client_transport(
                 {
                     let media_conn = conn.clone();
                     let media_flush_slot = writer_flush_slot.clone();
+                    let media_quic_abr = writer_quic_abr.clone();
                     let media_shutdown = writer_shutdown.clone();
                     let media_err_tx = sub_lane_err_tx.clone();
                     let mut stop_rx = sub_stop_rx.clone();
@@ -7716,8 +8017,11 @@ async fn handle_client_transport(
                                     }
                                 }
                             }
-                            let is_video_pkt = matches!(msg, NativeMessage::VideoFrame(_));
-                            let t_write = is_video_pkt.then(Instant::now);
+                            let is_media_pkt = matches!(
+                                msg,
+                                NativeMessage::VideoFrame(_) | NativeMessage::FrameUpdate(_)
+                            );
+                            let t_write = is_media_pkt.then(Instant::now);
                             if let Some(ref mut s) = media_stream
                                 && let Err(err) = write_native_message(s, &msg).await
                             {
@@ -7728,6 +8032,7 @@ async fn handle_client_transport(
                             if let Some(t0) = t_write {
                                 let ms = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
                                 store_writer_flush_ms(&media_flush_slot, writer_epoch, ms);
+                                media_quic_abr.record(&media_conn);
                             }
                         }
                         if let Some(mut s) = media_stream {
@@ -7986,6 +8291,7 @@ async fn handle_client_transport(
     let cap_keyframe = keyframe_flag.clone();
     let cap_writer_flush_metric = writer_flush_metric.clone();
     let cap_active_secondary_video = active_secondary_video_monitors.clone();
+    let cap_quic_abr_metrics = quic_abr_metrics.clone();
     let target_fps = shared.fps.clamp(5, 120);
     let capture_task = tokio::task::spawn_blocking(move || {
         run_capture_thread(
@@ -8007,6 +8313,7 @@ async fn handle_client_transport(
             client_video_hevc_capable,
             video_config_rx,
             cap_writer_flush_metric,
+            cap_quic_abr_metrics,
             session_started_at,
             cap_active_secondary_video,
         );
@@ -8140,6 +8447,18 @@ async fn handle_client_transport(
         ))
     });
 
+    // Task C4i: Per-client subscriber to `0x4C GamepadStatus` policy & rumble broadcasts.
+    // Strictly excluded for non-Owner tokens, AI Agents, and legacy `<= v0.2.0` clients.
+    let gamepad_status_event_task = client_gamepad_status_rx.map(|gp_rx| {
+        tokio::spawn(run_client_gamepad_status_event_task(
+            client_id,
+            ctrl_tx.clone(),
+            shutdown_rx.clone(),
+            gp_rx,
+            shared.clone(),
+        ))
+    });
+
     // Task C5: Autonomous secondary-capture topology reconciler (wakes when `run_capture_thread`
     // detects monitor hot-unplug/replug or primary fallback without placing the inbound TCP reader
     // inside `tokio::select!`). Serialized with `reader_task` via `reconcile_lock`.
@@ -8210,6 +8529,8 @@ async fn handle_client_transport(
     };
 
     // Task D: Dedicated cancel-safe inbound reader (never cancelled mid-packet!)
+    let session_alive = Arc::new(AtomicBool::new(true));
+    let reader_session_alive = session_alive.clone();
     let reader_shared = shared.clone();
     let reader_mon_idx = active_monitor_idx.clone();
     let reader_mon_info = active_monitor_info.clone();
@@ -8242,6 +8563,37 @@ async fn handle_client_transport(
     let client_shell_open_sem = Arc::new(Semaphore::new(2));
     let client_shell_ctrl_sem = Arc::new(Semaphore::new(2));
     let client_file_browser_sem = Arc::new(Semaphore::new(2));
+    enum ClientClipboardJob {
+        Text(String),
+        Image(versyxdesk_core::desktop::native_proto::NativeClipboardImage),
+    }
+    let (client_clip_tx, mut client_clip_rx) = mpsc::channel::<ClientClipboardJob>(4);
+    {
+        let cb = reader_shared.clipboard.clone();
+        let allow_clip = reader_shared.allow_clipboard.clone();
+        tokio::spawn(async move {
+            while let Some(job) = client_clip_rx.recv().await {
+                let cb_inner = cb.clone();
+                let allow_inner = allow_clip.clone();
+                let _ = tokio::task::spawn_blocking(move || match job {
+                    ClientClipboardJob::Text(text) => {
+                        cb_inner.set_from_remote(&text, || {
+                            allow_inner.load(Ordering::Acquire) && !is_input_desktop_secure()
+                        });
+                    }
+                    ClientClipboardJob::Image(img) => {
+                        if let Err(err) = cb_inner.set_image_from_remote(&img, || {
+                            allow_inner.load(Ordering::Acquire) && !is_input_desktop_secure()
+                        }) {
+                            tracing::debug!("Ignored inbound clipboard image: {err}");
+                        }
+                    }
+                })
+                .await;
+            }
+        });
+    }
+    let client_legacy_upload_sem = Arc::new(Semaphore::new(2));
     let reader_client_name = safe_client_name.clone();
     // Assemble unified inbound source (single TCP TLS stream OR 4 validated QUIC lanes).
     let mut inbound_source = match reader {
@@ -8736,6 +9088,54 @@ async fn handle_client_transport(
                         }
                     }
                 }
+                Ok(Some(NativeMessage::TouchEvent(touch_ev))) => {
+                    if client_touch_input_capable
+                        && scope_perms.allow_input
+                        && reader_shared.allow_input.load(Ordering::Relaxed)
+                    {
+                        let all_lifting = !touch_ev.contacts.is_empty()
+                            && touch_ev.contacts.iter().all(|c| {
+                                matches!(
+                                    c.phase,
+                                    versyxdesk_core::desktop::native_proto::TouchPhase::Up
+                                        | versyxdesk_core::desktop::native_proto::TouchPhase::Cancel
+                                )
+                            });
+                        let target_mon = reader_known_monitors
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .find(|m| m.index == touch_ev.monitor_index)
+                            .cloned()
+                            .or_else(|| {
+                                let cur = reader_mon_info.lock().unwrap().clone();
+                                if cur.index == touch_ev.monitor_index || all_lifting {
+                                    Some(cur)
+                                } else {
+                                    None
+                                }
+                            });
+                        if let Some(mon) = target_mon {
+                            reader_shared.input.send_touch(mon, touch_ev);
+                        }
+                    }
+                }
+                Ok(Some(NativeMessage::GamepadEvent(gp_ev))) => {
+                    if client_gamepad_capable {
+                        let _ = reader_shared.gamepad_worker.enqueue(
+                            &reader_shared.gamepad_manager,
+                            GamepadDispatchCmd {
+                                client_id,
+                                session_alive: reader_session_alive.clone(),
+                                allow_gamepad: reader_shared.allow_gamepad.clone(),
+                                allow_input: reader_shared.allow_input.clone(),
+                                event: gp_ev,
+                                ctrl_tx: reader_ctrl_tx.clone(),
+                                ui_notify: reader_shared.ui_notify.clone(),
+                            },
+                        );
+                    }
+                }
                 Ok(Some(NativeMessage::KeyEvent { keysym, pressed })) => {
                     if scope_perms.allow_input && reader_shared.allow_input.load(Ordering::Relaxed)
                     {
@@ -8746,14 +9146,7 @@ async fn handle_client_transport(
                     if scope_perms.allow_clipboard
                         && reader_shared.allow_clipboard.load(Ordering::Acquire)
                     {
-                        let cb = reader_shared.clipboard.clone();
-                        let allow_clip = reader_shared.allow_clipboard.clone();
-                        let _ = tokio::task::spawn_blocking(move || {
-                            cb.set_from_remote(&text, || {
-                                allow_clip.load(Ordering::Acquire) && !is_input_desktop_secure()
-                            });
-                        })
-                        .await;
+                        let _ = client_clip_tx.try_send(ClientClipboardJob::Text(text));
                     }
                 }
                 Ok(Some(NativeMessage::ClipboardImageSet(img))) => {
@@ -8761,16 +9154,7 @@ async fn handle_client_transport(
                         && scope_perms.allow_clipboard
                         && reader_shared.allow_clipboard.load(Ordering::Acquire)
                     {
-                        let cb = reader_shared.clipboard.clone();
-                        let allow_clip = reader_shared.allow_clipboard.clone();
-                        let _ = tokio::task::spawn_blocking(move || {
-                            if let Err(err) = cb.set_image_from_remote(&img, || {
-                                allow_clip.load(Ordering::Acquire) && !is_input_desktop_secure()
-                            }) {
-                                tracing::debug!("Ignored inbound clipboard image: {err}");
-                            }
-                        })
-                        .await;
+                        let _ = client_clip_tx.try_send(ClientClipboardJob::Image(img));
                     }
                 }
                 Ok(Some(NativeMessage::SelectMonitor(monitor_index))) => {
@@ -8902,27 +9286,43 @@ async fn handle_client_transport(
                             .await;
                         continue;
                     }
+                    let Ok(permit) = client_legacy_upload_sem.clone().try_acquire_owned() else {
+                        let _ = reader_ctrl_tx
+                            .send(NativeMessage::FileTransferAck(FileTransferAckPayload {
+                                filename,
+                                ok: false,
+                                saved_path: None,
+                                error: Some("Too many concurrent legacy uploads in flight.".into()),
+                            }))
+                            .await;
+                        continue;
+                    };
                     let upload_bytes = data.len() as u64;
                     let save_shared = reader_shared.clone();
-                    let ack = tokio::task::spawn_blocking(move || {
-                        let dir = save_shared.current_transfers_dir();
-                        save_incoming_file(&dir, &filename, &data)
-                    })
-                    .await
-                    .unwrap_or_else(|e| FileTransferAckPayload {
-                        filename: "upload".into(),
-                        ok: false,
-                        saved_path: None,
-                        error: Some(format!("File save task failed: {e}")),
+                    let ack_ctrl_tx = reader_ctrl_tx.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        let audit_shared = save_shared.clone();
+                        let ack = tokio::task::spawn_blocking(move || {
+                            let dir = save_shared.current_transfers_dir();
+                            save_incoming_file(&dir, &filename, &data)
+                        })
+                        .await
+                        .unwrap_or_else(|e| FileTransferAckPayload {
+                            filename: "upload".into(),
+                            ok: false,
+                            saved_path: None,
+                            error: Some(format!("File save task failed: {e}")),
+                        });
+                        if ack.ok {
+                            audit_shared.record_audit_file_received(
+                                audit_session_id,
+                                &ack.filename,
+                                upload_bytes,
+                            );
+                        }
+                        let _ = ack_ctrl_tx.send(NativeMessage::FileTransferAck(ack)).await;
                     });
-                    if ack.ok {
-                        reader_shared.record_audit_file_received(
-                            audit_session_id,
-                            &ack.filename,
-                            upload_bytes,
-                        );
-                    }
-                    let _ = reader_ctrl_tx.send(NativeMessage::FileTransferAck(ack)).await;
                 }
                 Ok(Some(NativeMessage::Ping(seq))) => {
                     let _ = reader_ctrl_tx.try_send(NativeMessage::Pong(seq));
@@ -9431,6 +9831,21 @@ async fn handle_client_transport(
         }
     }
     shared.input.release_all();
+    // Mark session closed with SeqCst STRICTLY BEFORE `unplug_client` acquires `GamepadManager`'s
+    // mutex so any buffered `GamepadDispatchCmd` in `GamepadWorkerHandle` is guaranteed to observe
+    // `session_alive == false` and can NEVER re-plug a zombie virtual controller after disconnect.
+    session_alive.store(false, Ordering::SeqCst);
+    let unplugged_gamepads = tokio::task::spawn_blocking({
+        let gm = shared.gamepad_manager.clone();
+        move || gm.unplug_client(client_id)
+    })
+    .await
+    .unwrap_or(0);
+    if unplugged_gamepads > 0 {
+        tracing::info!(
+            "Disconnected {unplugged_gamepads} virtual gamepad(s) for closing client {client_id}"
+        );
+    }
     if let Some(t) = topology_reconcile_task {
         t.abort();
         let _ = t.await;
@@ -9479,6 +9894,9 @@ async fn handle_client_transport(
         t.abort();
     }
     if let Some(t) = file_browser_policy_event_task {
+        t.abort();
+    }
+    if let Some(t) = gamepad_status_event_task {
         t.abort();
     }
     if let Ok(mut chat) = shared.support_chat.lock() {
@@ -12818,6 +13236,55 @@ async fn run_client_file_browser_policy_event_task(
     }
 }
 
+async fn run_client_gamepad_status_event_task(
+    client_id: u64,
+    ctrl_tx: mpsc::Sender<NativeMessage>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    mut status_rx: broadcast::Receiver<(Option<u64>, GamepadStatusPayload)>,
+    shared: Arc<SharedHostState>,
+) {
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            res = status_rx.recv() => {
+                match res {
+                    Ok((target_cid, payload)) => {
+                        if target_cid.is_some_and(|cid| cid != client_id) {
+                            continue;
+                        }
+                        if ctrl_tx
+                            .send(NativeMessage::GamepadStatus(payload))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        let allowed = shared.allow_gamepad.load(Ordering::Acquire)
+                            && shared.allow_input.load(Ordering::Acquire);
+                        let payload = shared
+                            .gamepad_manager
+                            .build_status_payload(allowed, None, None);
+                        if ctrl_tx
+                            .send(NativeMessage::GamepadStatus(payload))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    }
+}
+
 fn send_ctrl_fast_or_spawn(
     ctrl_tx: &mpsc::Sender<NativeMessage>,
     shutdown_rx: &watch::Receiver<bool>,
@@ -13500,6 +13967,75 @@ fn load_fresh_writer_flush_ms(slot: &AtomicU64, conn_epoch: Instant) -> u32 {
     unpack_fresh_writer_flush_ms(slot.load(Ordering::Relaxed), elapsed_ms)
 }
 
+/// Lock-free QUIC path congestion counters updated by the Media lane writer and sampled by the
+/// primary & secondary capture threads to feed real transport signals into ABR.
+#[derive(Default)]
+struct HostQuicAbrMetrics {
+    active: AtomicBool,
+    rtt_ms: AtomicU32,
+    lost_packets: AtomicU64,
+    cwnd_bytes: AtomicU64,
+    congestion_events: AtomicU64,
+}
+
+impl HostQuicAbrMetrics {
+    fn record(&self, conn: &QuicConnection) {
+        let tel = read_quic_connection_telemetry(conn);
+        self.rtt_ms.store(tel.rtt_ms, Ordering::Relaxed);
+        self.lost_packets.store(tel.lost_packets, Ordering::Relaxed);
+        self.cwnd_bytes.store(tel.cwnd_bytes, Ordering::Relaxed);
+        self.congestion_events
+            .store(tel.congestion_events, Ordering::Relaxed);
+        self.active.store(true, Ordering::Release);
+    }
+}
+
+#[derive(Default)]
+struct QuicPathAbrSampler {
+    min_rtt_ms: u32,
+    last_lost_packets: u64,
+    last_congestion_events: u64,
+    initialized: bool,
+}
+
+impl QuicPathAbrSampler {
+    fn sample(&mut self, metrics: &HostQuicAbrMetrics) -> Option<video_encode::QuicPathAbrObservation> {
+        if !metrics.active.load(Ordering::Acquire) {
+            return None;
+        }
+        let rtt_ms = metrics.rtt_ms.load(Ordering::Relaxed).max(1);
+        let lost = metrics.lost_packets.load(Ordering::Relaxed);
+        let cong = metrics.congestion_events.load(Ordering::Relaxed);
+        let cwnd_bytes = metrics.cwnd_bytes.load(Ordering::Relaxed);
+        if !self.initialized {
+            self.initialized = true;
+            self.min_rtt_ms = rtt_ms;
+            self.last_lost_packets = lost;
+            self.last_congestion_events = cong;
+        } else if rtt_ms < self.min_rtt_ms {
+            self.min_rtt_ms = rtt_ms;
+        }
+        let lost_delta = lost.saturating_sub(self.last_lost_packets);
+        let cong_delta = cong.saturating_sub(self.last_congestion_events);
+        self.last_lost_packets = lost;
+        self.last_congestion_events = cong;
+        // BDP rate in kbps = (cwnd_bytes * 8 bits) / (rtt_ms ms) = cwnd_bytes * 8 / rtt_ms
+        let bdp_ceiling_kbps = if cwnd_bytes > 0 {
+            let kbps = cwnd_bytes.saturating_mul(8) / u64::from(rtt_ms);
+            u32::try_from(kbps).ok().filter(|&v| v > 0)
+        } else {
+            None
+        };
+        Some(video_encode::QuicPathAbrObservation {
+            rtt_ms,
+            min_rtt_ms: self.min_rtt_ms,
+            lost_packets_delta: lost_delta,
+            congestion_events_delta: cong_delta,
+            bdp_ceiling_kbps,
+        })
+    }
+}
+
 #[derive(Clone)]
 struct SecondaryVideoConfig {
     host_video_caps: versyxdesk_core::desktop::video_codec::HostVideoCapabilities,
@@ -13507,6 +14043,7 @@ struct SecondaryVideoConfig {
     client_video_hevc_capable: bool,
     multi_monitor_video_enabled: bool,
     writer_flush_metric: Arc<AtomicU64>,
+    quic_abr_metrics: Arc<HostQuicAbrMetrics>,
     conn_epoch: Instant,
     active_secondary_video_monitors: Arc<AtomicU32>,
 }
@@ -13613,7 +14150,8 @@ fn run_secondary_capture_thread(
         fps.clamp(5, 60)
     };
     let frame_interval = Duration::from_micros(1_000_000 / target_fps as u64);
-    let frame_timeout_ms = (1000 / target_fps).clamp(8, 50);
+    let pace_timer = versyxdesk_core::desktop::video_codec::HighResTimer::new();
+    let mut quic_abr_sampler = QuicPathAbrSampler::default();
     let mon_idx = initial_mon.info.index;
 
     let mut desktop_tracker = InputDesktopTracker::new();
@@ -13764,10 +14302,25 @@ fn run_secondary_capture_thread(
         let now = Instant::now();
         if now < next_frame_deadline && !keyframe_flag.load(Ordering::Relaxed) {
             let wait = (next_frame_deadline - now).min(Duration::from_millis(25));
-            std::thread::sleep(wait);
+            pace_timer.sleep(wait);
             continue;
         }
-        next_frame_deadline = Instant::now() + frame_interval;
+        let eff_fps = video_session
+            .as_mut()
+            .map_or(target_fps, |vs| vs.effective_target_fps())
+            .max(1);
+        let cur_frame_interval = if eff_fps == target_fps {
+            frame_interval
+        } else {
+            Duration::from_micros(1_000_000 / eff_fps as u64)
+        };
+        let frame_timeout_ms = (1000 / eff_fps).clamp(8, 50);
+        // Monotonic frame pacing avoids cumulative drift; reset only if >1 frame behind.
+        if next_frame_deadline + cur_frame_interval < now {
+            next_frame_deadline = now + cur_frame_interval;
+        } else {
+            next_frame_deadline += cur_frame_interval;
+        }
 
         if !dxgi_disabled_for_format
             && !desktop_tracker.is_secure_desktop()
@@ -13826,6 +14379,7 @@ fn run_secondary_capture_thread(
                 && has_emitted_full_frame
                 && !force_kf)
                 .then_some(next_seq);
+            let small_dirty_budget = small_dirty_max_wire_bytes(vs.target_bitrate_kbps());
 
             #[cfg(target_os = "windows")]
             let cap_res = {
@@ -13837,6 +14391,7 @@ fn run_secondary_capture_thread(
                     false,
                     lossless_dirty_seq,
                     track_hybrid_baseline,
+                    small_dirty_budget,
                     try_zc,
                     |frame, w, h, is_kf| match frame {
                         crate::capture::VideoCaptureFrame::GpuTexture(gpu_tex) => {
@@ -13897,6 +14452,7 @@ fn run_secondary_capture_thread(
                 false,
                 lossless_dirty_seq,
                 track_hybrid_baseline,
+                small_dirty_budget,
                 |bgra, row_pitch, w, h, is_kf| {
                     if let Some((codec, units)) =
                         vs.encode_frame_with_fallback(bgra, row_pitch, w, h, is_kf)
@@ -13967,7 +14523,8 @@ fn run_secondary_capture_thread(
                             );
                             let latency_ms = wait_ms.max(flush_ms);
                             let congested = u32::from(wait_ms >= 80);
-                            vs.tick_abr(Instant::now(), latency_ms, congested);
+                            let quic_obs = quic_abr_sampler.sample(&video_cfg.quic_abr_metrics);
+                            vs.tick_abr_with_quic(Instant::now(), latency_ms, congested, quic_obs);
                         }
                         if channel_closed {
                             break;
@@ -13981,12 +14538,18 @@ fn run_secondary_capture_thread(
                         paused_notice_sent = false;
                         let tile_seq = frame_seq.wrapping_add(1);
                         tile_payload.seq = tile_seq;
-                        let payload = if vs.lossless_tracker.should_emit_polish(
+                        let payload = if vs.lossless_tracker.should_emit_polish_with_debounce(
                             Instant::now(),
                             vs.lossless_text_refinement_enabled(),
+                            vs.lossless_refinement_debounce(),
                         ) {
                             vs.lossless_tracker.on_polish_sent();
-                            match capturer.encode_last_frame_lossless_lz4(tile_seq) {
+                            match polish_max_wire_bytes(
+                                vs.target_bitrate_kbps(),
+                                vs.is_low_bandwidth_profile(),
+                            )
+                            .and_then(|cap| capturer.encode_last_frame_lossless_lz4(tile_seq, cap))
+                            {
                                 Some(polish) => {
                                     has_emitted_full_frame = true;
                                     polish
@@ -14013,13 +14576,19 @@ fn run_secondary_capture_thread(
                         }
                         has_emitted_full_frame = true;
                     } else if !emitted_video
-                        && vs.lossless_tracker.should_emit_polish(
+                        && vs.lossless_tracker.should_emit_polish_with_debounce(
                             Instant::now(),
                             vs.lossless_text_refinement_enabled(),
+                            vs.lossless_refinement_debounce(),
                         )
                     {
                         vs.lossless_tracker.on_polish_sent();
-                        if let Some(polish) = capturer.encode_last_frame_lossless_lz4(next_seq) {
+                        if let Some(cap) = polish_max_wire_bytes(
+                            vs.target_bitrate_kbps(),
+                            vs.is_low_bandwidth_profile(),
+                        ) && let Some(polish) =
+                            capturer.encode_last_frame_lossless_lz4(next_seq, cap)
+                        {
                             frame_seq = next_seq;
                             if frame_tx.blocking_send(NativeMessage::FrameUpdate(polish)).is_err() {
                                 break;
@@ -14268,13 +14837,15 @@ fn run_capture_thread(
     client_video_hevc_capable: bool,
     mut video_config_rx: watch::Receiver<Option<VideoCodecConfigPayload>>,
     writer_flush_metric: Arc<AtomicU64>,
+    quic_abr_metrics: Arc<HostQuicAbrMetrics>,
     conn_epoch: Instant,
     active_secondary_video_monitors: Arc<AtomicU32>,
 ) {
     let mut primary_switch_gen: u64 = 0;
     let target_fps = fps.clamp(5, 120);
     let frame_interval = Duration::from_micros(1_000_000 / target_fps as u64);
-    let frame_timeout_ms = (1000 / target_fps).clamp(8, 50);
+    let pace_timer = versyxdesk_core::desktop::video_codec::HighResTimer::new();
+    let mut quic_abr_sampler = QuicPathAbrSampler::default();
     let mut video_session = video_encode::HostVideoSession::new(
         host_video_caps,
         client_video_h264_capable,
@@ -14476,14 +15047,27 @@ fn run_capture_thread(
             keyframe_flag.store(true, Ordering::SeqCst);
         }
 
-        // Real FPS pacer so 144Hz/240Hz displays never spin past target FPS
+        // Real sub-ms FPS pacer so 144Hz/240Hz displays never spin past target FPS and 60 FPS
+        // pacing never quantizes to Windows' 15.6 ms system clock tick.
         let now = Instant::now();
         if now < next_frame_deadline && !keyframe_flag.load(Ordering::Relaxed) {
             let wait = (next_frame_deadline - now).min(Duration::from_millis(25));
-            std::thread::sleep(wait);
+            pace_timer.sleep(wait);
             continue;
         }
-        next_frame_deadline = Instant::now() + frame_interval;
+        let eff_fps = video_session.effective_target_fps().max(1);
+        let cur_frame_interval = if eff_fps == target_fps {
+            frame_interval
+        } else {
+            Duration::from_micros(1_000_000 / eff_fps as u64)
+        };
+        let frame_timeout_ms = (1000 / eff_fps).clamp(8, 50);
+        // Monotonic frame pacing avoids cumulative drift; reset only if >1 frame behind.
+        if next_frame_deadline + cur_frame_interval < now {
+            next_frame_deadline = now + cur_frame_interval;
+        } else {
+            next_frame_deadline += cur_frame_interval;
+        }
 
         // Periodically try upgrading GDI fallback back to DXGI once back on Default desktop
         if !dxgi_disabled_for_format
@@ -14554,6 +15138,7 @@ fn run_capture_thread(
                 && has_emitted_full_frame
                 && !force_kf)
                 .then_some(next_seq);
+            let small_dirty_budget = small_dirty_max_wire_bytes(video_session.target_bitrate_kbps());
             #[cfg(target_os = "windows")]
             let cap_res = {
                 let d3d11_dev = capturer.d3d11_device();
@@ -14564,6 +15149,7 @@ fn run_capture_thread(
                     cursor_shape_capable,
                     lossless_dirty_seq,
                     track_hybrid_baseline,
+                    small_dirty_budget,
                     try_zc,
                     |frame, w, h, is_kf| match frame {
                         crate::capture::VideoCaptureFrame::GpuTexture(gpu_tex) => {
@@ -14628,6 +15214,7 @@ fn run_capture_thread(
                 cursor_shape_capable,
                 lossless_dirty_seq,
                 track_hybrid_baseline,
+                small_dirty_budget,
                 |bgra, row_pitch, w, h, is_kf| {
                     if let Some((codec, units)) =
                         video_session.encode_frame_with_fallback(bgra, row_pitch, w, h, is_kf)
@@ -14727,7 +15314,13 @@ fn run_capture_thread(
                             let flush_ms = load_fresh_writer_flush_ms(&writer_flush_metric, conn_epoch);
                             let latency_ms = wait_ms.max(flush_ms);
                             let congested_drop_signal = u32::from(wait_ms >= 80);
-                            video_session.tick_abr(Instant::now(), latency_ms, congested_drop_signal);
+                            let quic_obs = quic_abr_sampler.sample(&quic_abr_metrics);
+                            video_session.tick_abr_with_quic(
+                                Instant::now(),
+                                latency_ms,
+                                congested_drop_signal,
+                                quic_obs,
+                            );
                         }
                         if channel_closed {
                             break;
@@ -14745,15 +15338,24 @@ fn run_capture_thread(
                         paused_notice_sent = false;
                         let tile_seq = frame_seq.wrapping_add(1);
                         tile_payload.seq = tile_seq;
-                        // Emit pending post-motion full-screen polish immediately once the 750ms
-                        // debounce expires even while tiny UI ticks (spinners / telemetry bars)
-                        // keep arriving on the lossless fast path — prevents indefinite 4:2:0 lag.
-                        let payload = if video_session.lossless_tracker.should_emit_polish(
-                            Instant::now(),
-                            video_session.lossless_text_refinement_enabled(),
-                        ) {
+                        // Emit pending post-motion full-screen polish immediately once the debounce
+                        // expires even while tiny UI ticks keep arriving on the lossless fast path,
+                        // bounded by the live ABR link budget (skipped on mobile data / < 2 Mbps).
+                        let payload = if video_session
+                            .lossless_tracker
+                            .should_emit_polish_with_debounce(
+                                Instant::now(),
+                                video_session.lossless_text_refinement_enabled(),
+                                video_session.lossless_refinement_debounce(),
+                            )
+                        {
                             video_session.lossless_tracker.on_polish_sent();
-                            match capturer.encode_last_frame_lossless_lz4(tile_seq) {
+                            match polish_max_wire_bytes(
+                                video_session.target_bitrate_kbps(),
+                                video_session.is_low_bandwidth_profile(),
+                            )
+                            .and_then(|cap| capturer.encode_last_frame_lossless_lz4(tile_seq, cap))
+                            {
                                 Some(polish) => {
                                     has_emitted_full_frame = true;
                                     polish
@@ -14784,13 +15386,21 @@ fn run_capture_thread(
                         }
                         has_emitted_full_frame = true;
                     } else if !emitted_primary_video
-                        && video_session.lossless_tracker.should_emit_polish(
-                            Instant::now(),
-                            video_session.lossless_text_refinement_enabled(),
-                        )
+                        && video_session
+                            .lossless_tracker
+                            .should_emit_polish_with_debounce(
+                                Instant::now(),
+                                video_session.lossless_text_refinement_enabled(),
+                                video_session.lossless_refinement_debounce(),
+                            )
                     {
                         video_session.lossless_tracker.on_polish_sent();
-                        if let Some(polish) = capturer.encode_last_frame_lossless_lz4(next_seq) {
+                        if let Some(cap) = polish_max_wire_bytes(
+                            video_session.target_bitrate_kbps(),
+                            video_session.is_low_bandwidth_profile(),
+                        ) && let Some(polish) =
+                            capturer.encode_last_frame_lossless_lz4(next_seq, cap)
+                        {
                             frame_seq = next_seq;
                             if frame_tx
                                 .blocking_send(NativeMessage::FrameUpdate(polish))
@@ -18823,6 +19433,7 @@ mod tests {
                     zero_copy_gpu: true,
                     active_video_monitors: 2,
                     message: None,
+                    ..Default::default()
                 }),
             )
             .await
@@ -20434,6 +21045,7 @@ mod tests {
             allow_attended_support: true,
             allow_remote_shell: false,
             allow_file_browser: false,
+            allow_gamepad: false,
             allow_quic: true,
             scoped_tokens: vec![
                 ScopedAccessToken {
@@ -22052,6 +22664,337 @@ mod tests {
         if let Ok(Ok(Some(ep))) = tokio::time::timeout(Duration::from_secs(3), quic_task).await {
             ep.close(QuicVarInt::from_u32(0), b"test done");
         }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn m25_gamepad_policy_defaults_cli_flags_and_non_owner_token_clamping() {
+        use crate::{
+            SharedHostState, load_or_create_host_config, rejected_auth_result,
+        };
+        use versyxdesk_core::desktop::native_proto::{TokenPermissions, TokenRole};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "versyxdesk-m25-policy-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // 1. Default host.json has allow_gamepad = false (strictly opt-in).
+        let cli_def = parse_cli_args_from(std::iter::empty::<String>());
+        let cfg_def = load_or_create_host_config(&tmp, &cli_def).unwrap();
+        assert!(!cfg_def.allow_gamepad);
+
+        // 2. --allow-gamepad persists true; --no-gamepad turns it back off.
+        let cli_on = parse_cli_args_from(["--allow-gamepad"]);
+        let cfg_on = load_or_create_host_config(&tmp, &cli_on).unwrap();
+        assert!(cfg_on.allow_gamepad);
+
+        let cli_off = parse_cli_args_from(["--no-gamepad"]);
+        let cfg_off = load_or_create_host_config(&tmp, &cli_off).unwrap();
+        assert!(!cfg_off.allow_gamepad);
+
+        // 3. Defense-in-depth: create_scoped_token unconditionally clamps allow_gamepad = false
+        //    on non-Owner roles even if the caller tries to set it true.
+        let shared = SharedHostState::new_test_fixture();
+        let mut greedy_perms = TokenPermissions::owner();
+        assert!(greedy_perms.allow_gamepad);
+        let (ai_tok, _) = shared
+            .create_scoped_token("Agent".into(), TokenRole::AiAgent, greedy_perms, None, None)
+            .unwrap();
+        assert!(!ai_tok.permissions.allow_gamepad);
+        let (guest_tok, _) = shared
+            .create_scoped_token(
+                "Guest".into(),
+                TokenRole::SupportGuest,
+                greedy_perms,
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(!guest_tok.permissions.allow_gamepad);
+        greedy_perms.allow_gamepad = true;
+        let (custom_tok, _) = shared
+            .create_scoped_token("Custom".into(), TokenRole::Custom, greedy_perms, None, None)
+            .unwrap();
+        assert!(!custom_tok.permissions.allow_gamepad);
+
+        // 4. Rejected AuthResult leaks zero M25 post-auth metadata.
+        let rej = rejected_auth_result("Denied".into());
+        assert!(!rej.ok);
+        assert!(!rej.touch_input_supported);
+        assert!(!rej.gamepad_supported);
+        assert!(!rej.gamepad_allowed);
+        assert!(!rej.gamepad_driver_available);
+        assert!(!rej.mobile_abr_supported);
+
+        // 5. GamepadWorkerHandle::shutdown permanently closes the worker (never respawns on late enqueue).
+        let worker = crate::GamepadWorkerHandle::new();
+        worker.shutdown();
+        let (ctrl_tx, _ctrl_rx) = tokio::sync::mpsc::channel(4);
+        assert!(!worker.enqueue(
+            &shared.gamepad_manager,
+            crate::GamepadDispatchCmd {
+                client_id: 1,
+                session_alive: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                allow_gamepad: shared.allow_gamepad.clone(),
+                allow_input: shared.allow_input.clone(),
+                event: versyxdesk_core::desktop::native_proto::GamepadEventPayload {
+                    slot: 0,
+                    connected: true,
+                    ..Default::default()
+                },
+                ctrl_tx,
+                ui_notify: shared.ui_notify.clone(),
+            },
+        ));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn m25_tls13_loopback_enforces_owner_only_gamepad_human_only_touch_and_zero_preauth_leak()
+    {
+        use crate::{SharedHostState, handle_client};
+        use rand::RngCore;
+        use std::sync::Arc;
+        use std::time::Duration;
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio_rustls::TlsAcceptor;
+        use versyxdesk_core::desktop::native_proto::{
+            ClientAuthPayload, GamepadErrorCode, GamepadEventPayload, NATIVE_PROTOCOL_VERSION,
+            NativeMessage, TokenPermissions, TokenRole, build_client_tls_config,
+            build_server_tls_config, cert_sha256_bytes, compute_client_auth_hmac,
+            load_or_generate_host_cert, read_native_message, write_native_message,
+        };
+
+        let tmp = std::env::temp_dir().join(format!(
+            "versyxdesk-m25-loopback-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let (cert_der, key_der, _cert_fp_display) = load_or_generate_host_cert(&tmp).unwrap();
+        let cert_sha = cert_sha256_bytes(&cert_der);
+        let tls_cfg = build_server_tls_config(cert_der, key_der).unwrap();
+        let acceptor = TlsAcceptor::from(tls_cfg);
+
+        let mut shared_raw = SharedHostState::new_test_fixture();
+        shared_raw.cert_sha256 = cert_sha;
+        let shared = Arc::new(shared_raw);
+        let owner_token = shared.current_token();
+        let (ai_tok, _) = shared
+            .create_scoped_token(
+                "AI".into(),
+                TokenRole::AiAgent,
+                TokenPermissions::for_role(TokenRole::AiAgent),
+                None,
+                None,
+            )
+            .unwrap();
+        let mut guest_perms = TokenPermissions::for_role(TokenRole::SupportGuest);
+        guest_perms.require_approval = false;
+        let (guest_tok, _) = shared
+            .create_scoped_token(
+                "Guest".into(),
+                TokenRole::SupportGuest,
+                guest_perms,
+                None,
+                None,
+            )
+            .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let client_tls = build_client_tls_config();
+        let connector = tokio_rustls::TlsConnector::from(client_tls);
+
+        #[allow(clippy::too_many_arguments)]
+        async fn run_handshake(
+            secret: String,
+            name: &'static str,
+            addr: std::net::SocketAddr,
+            cert_sha: [u8; 32],
+            listener_ref: &TcpListener,
+            acceptor_ref: &TlsAcceptor,
+            shared_ref: &Arc<SharedHostState>,
+            connector_ref: &tokio_rustls::TlsConnector,
+        ) -> (
+            tokio_rustls::client::TlsStream<TcpStream>,
+            versyxdesk_core::desktop::native_proto::AuthResultPayload,
+        ) {
+            let acceptor_c = acceptor_ref.clone();
+            let shared_c = shared_ref.clone();
+            let connector_c = connector_ref.clone();
+            let server_fut = async move {
+                let (sock, peer) = listener_ref.accept().await.unwrap();
+                let permit = shared_c.preauth_sem.clone().try_acquire_owned().unwrap();
+                tokio::spawn(async move {
+                    let _ = handle_client(sock, peer, acceptor_c, shared_c, permit).await;
+                });
+            };
+            let client_fut = async move {
+                let tcp = TcpStream::connect(addr).await.unwrap();
+                let server_name =
+                    rustls::pki_types::ServerName::try_from("localhost".to_string()).unwrap();
+                let mut tls = connector_c.connect(server_name, tcp).await.unwrap();
+                let hello = match read_native_message(&mut tls).await.unwrap() {
+                    NativeMessage::ServerHello(h) => h,
+                    other => panic!("expected ServerHello, got {other:?}"),
+                };
+                assert_eq!(hello.version, NATIVE_PROTOCOL_VERSION);
+
+                let mut client_nonce = [0u8; 32];
+                rand::rng().fill_bytes(&mut client_nonce);
+                let hmac =
+                    compute_client_auth_hmac(&secret, &cert_sha, &hello.nonce, &client_nonce);
+                write_native_message(
+                    &mut tls,
+                    &NativeMessage::ClientAuth(ClientAuthPayload {
+                        client_name: name.into(),
+                        client_nonce,
+                        hmac_sha256: hmac,
+                        touch_input_capable: true,
+                        gamepad_capable: true,
+                        mobile_abr_capable: true,
+                        video_h264_capable: true,
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .unwrap();
+
+                let res = match read_native_message(&mut tls).await.unwrap() {
+                    NativeMessage::AuthResult(r) => r,
+                    other => panic!("expected AuthResult, got {other:?}"),
+                };
+                (tls, res)
+            };
+            let ((), out) = tokio::join!(server_fut, client_fut);
+            out
+        }
+
+        // 1. Wrong token -> rejected AuthResult leaks ZERO M25 fields.
+        let (_tls_bad, bad_res) = run_handshake(
+            "VXD-WRONG-TOKEN-0000".into(),
+            "Bad",
+            addr,
+            cert_sha,
+            &listener,
+            &acceptor,
+            &shared,
+            &connector,
+        )
+        .await;
+        assert!(!bad_res.ok);
+        assert!(!bad_res.touch_input_supported);
+        assert!(!bad_res.gamepad_supported);
+        assert!(!bad_res.gamepad_allowed);
+        assert!(!bad_res.gamepad_driver_available);
+        assert!(!bad_res.mobile_abr_supported);
+
+        // 2. AI Agent scoped token -> touch_input_supported & gamepad_* MUST all be false!
+        let (tls_ai, ai_res) = run_handshake(
+            ai_tok.token.clone(),
+            "AI-Client",
+            addr,
+            cert_sha,
+            &listener,
+            &acceptor,
+            &shared,
+            &connector,
+        )
+        .await;
+        assert!(ai_res.ok);
+        assert!(
+            !ai_res.touch_input_supported,
+            "AiAgent must never receive touch_input_supported"
+        );
+        assert!(
+            !ai_res.gamepad_supported,
+            "AiAgent must never receive gamepad_supported"
+        );
+        assert!(!ai_res.gamepad_allowed);
+        assert!(!ai_res.gamepad_driver_available);
+        drop(tls_ai);
+
+        // 3. SupportGuest scoped token -> human touch allowed, but gamepad_* strictly Owner-only!
+        let (tls_guest, guest_res) = run_handshake(
+            guest_tok.token.clone(),
+            "Guest-Client",
+            addr,
+            cert_sha,
+            &listener,
+            &acceptor,
+            &shared,
+            &connector,
+        )
+        .await;
+        assert!(guest_res.ok);
+        assert_eq!(guest_res.touch_input_supported, cfg!(target_os = "windows"));
+        assert!(
+            !guest_res.gamepad_supported,
+            "SupportGuest must never receive gamepad_supported"
+        );
+        assert!(!guest_res.gamepad_allowed);
+        assert!(!guest_res.gamepad_driver_available);
+        drop(tls_guest);
+
+        // 4. Primary Owner -> receives touch_input_supported, gamepad_supported, mobile_abr_supported;
+        //    sending 0x3E GamepadEvent while allow_gamepad=false receives 0x4C GamepadStatus(PolicyDisabled).
+        let (mut tls_owner, owner_res) = run_handshake(
+            owner_token,
+            "Owner-Mobile",
+            addr,
+            cert_sha,
+            &listener,
+            &acceptor,
+            &shared,
+            &connector,
+        )
+        .await;
+        assert!(owner_res.ok);
+        assert_eq!(owner_res.touch_input_supported, cfg!(target_os = "windows"));
+        assert_eq!(owner_res.gamepad_supported, cfg!(target_os = "windows"));
+        assert!(!owner_res.gamepad_allowed);
+        assert_eq!(
+            owner_res.mobile_abr_supported,
+            owner_res.video_h264_supported || owner_res.video_hevc_supported
+        );
+
+        if cfg!(target_os = "windows") {
+            write_native_message(
+                &mut tls_owner,
+                &NativeMessage::GamepadEvent(GamepadEventPayload {
+                    slot: 0,
+                    connected: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+            let got_gp_status = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if let NativeMessage::GamepadStatus(st) =
+                        read_native_message(&mut tls_owner).await.unwrap()
+                    {
+                        break st;
+                    }
+                }
+            })
+            .await
+            .expect("expected 0x4C GamepadStatus reply for Owner");
+            assert!(!got_gp_status.allowed);
+            assert_eq!(got_gp_status.code, Some(GamepadErrorCode::PolicyDisabled));
+        }
+
+        drop(tls_owner);
+        shared.request_shutdown();
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

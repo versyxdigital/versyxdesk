@@ -1422,6 +1422,9 @@ preservation under BSD, ISC, MIT, Unicode-3.0, BSL-1.0, or Zlib licenses:
 * precomputed-hash 0.1.1 [MIT]
   Repository: https://github.com/emilio/precomputed-hash
   Copyright (c) 2017 Emilio Cobos Álvarez
+* qrcodegen 1.8.0 [MIT]
+  Repository: https://github.com/nayuki/QR-Code-generator
+  Authors: Project Nayuki
 * radium 0.7.0 [MIT]
   Repository: https://github.com/bitvecto-rs/radium
   Copyright (c) 2019 kneecaw (Nika Layzell)
@@ -1663,7 +1666,7 @@ preservation under BSD, ISC, MIT, Unicode-3.0, BSL-1.0, or Zlib licenses:
   Authors: David Tolnay <dtolnay@gmail.com>
 
 ================================================================================
-6. COMPLETE COMPILED RUST DEPENDENCY INVENTORY (618 CRATES)
+6. COMPLETE COMPILED RUST DEPENDENCY INVENTORY (619 CRATES)
 ================================================================================
 
 Target: x86_64-pc-windows-msvc (VersyxDesk.exe, VersyxDesk-Host.exe, VersyxDesk-Server.exe)
@@ -2043,6 +2046,7 @@ profiling 1.0.18 | MIT OR Apache-2.0 | https://github.com/aclysma/profiling
 profiling-procmacros 1.0.18 | MIT OR Apache-2.0 | https://github.com/aclysma/profiling
 pxfm 0.1.30 | BSD-3-Clause OR Apache-2.0 | https://github.com/awxkee/pxfm
 qoi 0.4.1 | MIT/Apache-2.0 | https://github.com/aldanor/qoi-rust
+qrcodegen 1.8.0 | MIT | https://github.com/nayuki/QR-Code-generator
 quick-error 2.0.1 | MIT/Apache-2.0 | http://github.com/tailhook/quick-error
 quinn 0.11.12 | MIT OR Apache-2.0 | https://github.com/quinn-rs/quinn
 quinn-proto 0.11.19 | MIT OR Apache-2.0 | https://github.com/quinn-rs/quinn

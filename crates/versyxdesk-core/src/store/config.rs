@@ -13,13 +13,15 @@ use crate::store::vault::{
     unwrap_dek_with_passphrase, wrap_dek_with_dpapi_hello, wrap_dek_with_passphrase,
 };
 use crate::types::{
-    AgentDefaultsConfig, AnthropicProviderConfig, AppConfig, AutonomyMode, GeminiProviderConfig,
-    HarnessMode, HarnessPreset, HostConfig, HostGuardrails, HostProtocol, HostPublicConfig,
-    KeyDeckEntry, LocalHarnessProviderConfig, MonitorPreset, NativeTransportMode,
-    OllamaProviderConfig, OpenAICompatAuthStyle, OpenAICompatProviderConfig, OpenAIOAuthTokens,
-    OpenAISubMode, OpenAISubProviderConfig, Playbook, ProviderId, ProvidersConfig,
-    RdpMonitorLayoutPreset, RdpSecurity, ResizeMethod, SanitizedAnthropicConfig, SanitizedConfig,
-    SanitizedGeminiConfig, SanitizedOpenAICompatConfig, SanitizedOpenAISubConfig,
+    AgentDefaultsConfig, AnthropicProviderConfig, AppConfig, AutonomyMode,
+    COMPANION_DEFAULT_PORT, CompanionBridgeConfig, CompanionDevicePublicInfo,
+    CompanionDeviceToken, GeminiProviderConfig, HarnessMode, HarnessPreset, HostConfig,
+    HostGuardrails, HostProtocol, HostPublicConfig, KeyDeckEntry, LocalHarnessProviderConfig,
+    MAX_COMPANION_DEVICE_LABEL_CHARS, MAX_COMPANION_DEVICES, MonitorPreset, NativeTransportMode,
+    OllamaProviderConfig, OpenAICompatProviderConfig, OpenAIOAuthTokens, OpenAISubMode,
+    OpenAISubProviderConfig, Playbook, ProviderId, ProvidersConfig, RdpMonitorLayoutPreset,
+    RdpSecurity, ResizeMethod, SanitizedAnthropicConfig, SanitizedCompanionBridgeConfig,
+    SanitizedConfig, SanitizedGeminiConfig, SanitizedOpenAICompatConfig, SanitizedOpenAISubConfig,
     SanitizedProvidersConfig, SavedRegion, SshTunnelConfig, SshTunnelPublicConfig, UiPreferences,
     UpdatePreferences,
 };
@@ -715,6 +717,7 @@ fn default_config() -> AppConfig {
         vault: VaultConfig::default(),
         playbooks: Vec::new(),
         key_deck: None,
+        companion_bridge: CompanionBridgeConfig::default(),
     }
 }
 
@@ -1107,6 +1110,7 @@ fn strip_secrets_for_locked_ram(cfg: &mut AppConfig) {
         if let Some(ref mut ssh) = h.ssh_tunnel {
             ssh.password = None;
             ssh.key_passphrase = None;
+            ssh.private_key_pem = None;
         }
     }
     cfg.providers.anthropic.api_key.clear();
@@ -1117,6 +1121,9 @@ fn strip_secrets_for_locked_ram(cfg: &mut AppConfig) {
         oauth.access_token.clear();
         oauth.refresh_token = None;
         oauth.id_token = None;
+    }
+    for dev in &mut cfg.companion_bridge.devices {
+        dev.token.clear();
     }
 }
 
@@ -1212,6 +1219,14 @@ fn unseal_config_from_disk(cfg: &mut AppConfig, dek: Option<&[u8; 32]>) -> Unsea
                     ssh.key_passphrase = None;
                 }
             }
+            let ssh_pem_key = format!("host:{}:ssh_private_key_pem", h.id);
+            let ssh_pem_label = format!("Host \"{}\" SSH private key", h.name);
+            if let Some(ref mut pem) = ssh.private_key_pem {
+                unseal_single_secret(pem, &ssh_pem_key, &ssh_pem_label, mode, dek, &mut report);
+                if pem.is_empty() && report.preserved_unreadable.contains_key(&ssh_pem_key) {
+                    ssh.private_key_pem = None;
+                }
+            }
         }
     }
     unseal_single_secret(
@@ -1290,6 +1305,11 @@ fn unseal_config_from_disk(cfg: &mut AppConfig, dek: Option<&[u8; 32]>) -> Unsea
             }
         }
     }
+    for dev in &mut cfg.companion_bridge.devices {
+        let key = format!("companion:device:{}:token", dev.id);
+        let label = format!("Mobile Companion device \"{}\"", dev.label);
+        unseal_single_secret(&mut dev.token, &key, &label, mode, dek, &mut report);
+    }
     report
 }
 
@@ -1335,6 +1355,12 @@ fn seal_config_for_disk(
         .filter(|h| h.ssh_tunnel.is_some())
         .map(|h| h.id.as_str())
         .collect();
+    let active_companion_ids: std::collections::HashSet<&str> = disk
+        .companion_bridge
+        .devices
+        .iter()
+        .map(|d| d.id.as_str())
+        .collect();
     preserved.retain(|k, _| {
         if let Some(rest) = k.strip_prefix("host:")
             && let Some((hid, field)) = rest.split_once(':')
@@ -1342,12 +1368,20 @@ fn seal_config_for_disk(
             if !active_host_ids.contains(hid) {
                 return false;
             }
-            if matches!(field, "ssh_password" | "ssh_key_passphrase")
-                && !hosts_with_ssh.contains(hid)
+            if matches!(
+                field,
+                "ssh_password" | "ssh_key_passphrase" | "ssh_private_key_pem"
+            ) && !hosts_with_ssh.contains(hid)
             {
                 return false;
             }
             return true;
+        }
+        if let Some(rest) = k.strip_prefix("companion:device:")
+            && let Some((did, field)) = rest.split_once(':')
+            && field == "token"
+        {
+            return active_companion_ids.contains(did);
         }
         true
     });
@@ -1380,6 +1414,16 @@ fn seal_config_for_disk(
                 None
             } else {
                 Some(ssh_kp_sealed)
+            };
+
+            let ssh_pem_key = format!("host:{}:ssh_private_key_pem", h.id);
+            let ssh_pem_plain = ssh.private_key_pem.as_deref().unwrap_or("");
+            let ssh_pem_sealed =
+                seal_single_secret(ssh_pem_plain, &ssh_pem_key, mode, dek, preserved)?;
+            ssh.private_key_pem = if ssh_pem_sealed.is_empty() {
+                None
+            } else {
+                Some(ssh_pem_sealed)
             };
         }
     }
@@ -1440,7 +1484,132 @@ fn seal_config_for_disk(
             oauth.id_token = Some(it_sealed);
         }
     }
+    for dev in &mut disk.companion_bridge.devices {
+        let key = format!("companion:device:{}:token", dev.id);
+        dev.token = seal_single_secret(&dev.token, &key, mode, dek, preserved)?;
+    }
     Ok(disk)
+}
+
+/// Validates a Companion Bridge bind IP literal (`127.0.0.1`, `0.0.0.0`, `::1`, `::`, or any
+/// specific IPv4/IPv6 interface address). Rejects hostnames, ports, control, and BiDi chars.
+pub fn sanitize_companion_bind_addr(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return Err("Companion Bridge bind address must be a valid IPv4 or IPv6 address.".into());
+    }
+    if trimmed.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{061C}'
+                    | '\u{200E}'
+                    | '\u{200F}'
+                    | '\u{2028}'
+                    | '\u{2029}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+            )
+    }) {
+        return Err("Companion Bridge bind address contains invalid characters.".into());
+    }
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    let ip: std::net::IpAddr = unbracketed.parse().map_err(|_| {
+        format!("Invalid Companion Bridge bind IP \"{trimmed}\" (expected an IPv4 or IPv6 address).")
+    })?;
+    Ok(ip.to_string())
+}
+
+/// Sanitizes a human-readable Mobile Companion device label (strips control/BiDi chars, trims,
+/// caps at `MAX_COMPANION_DEVICE_LABEL_CHARS`, falls back to `"Mobile Device"`).
+pub fn sanitize_companion_device_label(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|&c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{061C}'
+                        | '\u{200E}'
+                        | '\u{200F}'
+                        | '\u{2028}'
+                        | '\u{2029}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                )
+        })
+        .take(MAX_COMPANION_DEVICE_LABEL_CHARS)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "Mobile Device".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Validates a persisted Companion device ID (`cdev-...`, 1..=64 safe ASCII chars).
+pub fn is_valid_companion_device_id(id: &str) -> bool {
+    is_valid_host_id(id)
+}
+
+/// Generates a fresh 100-bit CSPRNG Companion Bridge device secret (`VXDC-XXXX-XXXX-XXXX-XXXX-XXXX`).
+pub fn generate_companion_device_token() -> Zeroizing<String> {
+    const ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let mut raw = [0u8; 20];
+    rand::rng().fill_bytes(&mut raw);
+    let mut out = String::with_capacity(29);
+    out.push_str("VXDC");
+    for (idx, b) in raw.iter().enumerate() {
+        if idx % 4 == 0 {
+            out.push('-');
+        }
+        out.push(ALPHABET[(b & 0x1F) as usize] as char);
+    }
+    Zeroizing::new(out)
+}
+
+/// Masks a Companion Bridge device secret for safe UI / API display (`VXDC-••••-XXXX`).
+pub fn mask_companion_token_preview(token: &str) -> String {
+    let chars: Vec<char> = token.chars().collect();
+    if chars.len() <= 4 || token.starts_with("vxd-") {
+        return "VXDC-••••".into();
+    }
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("VXDC-••••-{tail}")
+}
+
+fn sanitize_loaded_companion_bridge(raw: CompanionBridgeConfig) -> CompanionBridgeConfig {
+    let bind = sanitize_companion_bind_addr(&raw.bind).unwrap_or_else(|_| "127.0.0.1".to_string());
+    let port = if raw.port >= 1024 {
+        raw.port
+    } else {
+        COMPANION_DEFAULT_PORT
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut devices = Vec::new();
+    for mut dev in raw.devices {
+        if !is_valid_companion_device_id(&dev.id) || !seen.insert(dev.id.clone()) {
+            continue;
+        }
+        dev.label = sanitize_companion_device_label(&dev.label);
+        if dev.created_at.trim().is_empty() {
+            dev.created_at = Utc::now().to_rfc3339();
+        }
+        devices.push(dev);
+        if devices.len() >= MAX_COMPANION_DEVICES {
+            break;
+        }
+    }
+    CompanionBridgeConfig {
+        enabled: raw.enabled,
+        bind,
+        port,
+        devices,
+    }
 }
 
 pub struct ConfigStore {
@@ -1553,7 +1722,9 @@ impl ConfigStore {
         strip_secrets_for_locked_ram(&mut cfg);
         drop(vstate);
         drop(cfg);
+        #[cfg(feature = "desktop-engine")]
         if std::ptr::eq(self, &*CONFIG_STORE) {
+            crate::server::companion::COMPANION_BRIDGE.on_vault_locked();
             crate::desktop::watchers::REGION_WATCHER_MANAGER.clear_all();
             crate::fleet::FLEET_DISPATCHER.cancel_all();
             crate::agent::runner::AGENT_RUNNER.stop_all_runs();
@@ -1825,6 +1996,18 @@ impl ConfigStore {
                         }
                         h.tags = crate::types::sanitize_host_tags(h.tags.take());
                         sanitize_host_transport_and_rdp_fields(&mut h);
+                        if let Some(ref mut ssh) = h.ssh_tunnel
+                            && ssh.private_key_pem.as_deref().is_some_and(|p| {
+                                p.is_empty()
+                                    || is_dpapi_sealed(p)
+                                    || is_pass_sealed(p)
+                                    || p.len()
+                                        > crate::desktop::ssh_tunnel::MAX_SSH_PRIVATE_KEY_BYTES
+                                            as usize
+                            })
+                        {
+                            ssh.private_key_pem = None;
+                        }
                         vstate
                             .preserved_unreadable
                             .remove(&format!("host:{}:password", h.id));
@@ -1834,6 +2017,9 @@ impl ConfigStore {
                         vstate
                             .preserved_unreadable
                             .remove(&format!("host:{}:ssh_key_passphrase", h.id));
+                        vstate
+                            .preserved_unreadable
+                            .remove(&format!("host:{}:ssh_private_key_pem", h.id));
                         next_hosts.push(h);
                     }
                 }
@@ -1862,6 +2048,18 @@ impl ConfigStore {
                     }
                     incoming.tags = crate::types::sanitize_host_tags(incoming.tags.take());
                     sanitize_host_transport_and_rdp_fields(&mut incoming);
+                    if let Some(ref mut ssh) = incoming.ssh_tunnel
+                        && ssh.private_key_pem.as_deref().is_some_and(|p| {
+                            p.is_empty()
+                                || is_dpapi_sealed(p)
+                                || is_pass_sealed(p)
+                                || p.len()
+                                    > crate::desktop::ssh_tunnel::MAX_SSH_PRIVATE_KEY_BYTES
+                                        as usize
+                        })
+                    {
+                        ssh.private_key_pem = None;
+                    }
                     if incoming.password.is_some() {
                         vstate
                             .preserved_unreadable
@@ -1877,6 +2075,11 @@ impl ConfigStore {
                             vstate
                                 .preserved_unreadable
                                 .remove(&format!("host:{}:ssh_key_passphrase", incoming.id));
+                        }
+                        if ssh.private_key_pem.is_some() {
+                            vstate
+                                .preserved_unreadable
+                                .remove(&format!("host:{}:ssh_private_key_pem", incoming.id));
                         }
                     }
                     if let Some(existing) = cfg.hosts.iter_mut().find(|h| h.id == incoming.id) {
@@ -1898,6 +2101,9 @@ impl ConfigStore {
                             }
                             if in_ssh.key_passphrase.is_none() {
                                 in_ssh.key_passphrase = ex_ssh.key_passphrase.clone();
+                            }
+                            if in_ssh.private_key_pem.is_none() {
+                                in_ssh.private_key_pem = ex_ssh.private_key_pem.clone();
                             }
                         }
                         if !payload.include_host_secrets
@@ -1926,32 +2132,36 @@ impl ConfigStore {
                 providers.local_harness.mode = HarnessMode::Mcp;
             }
             // Defense-in-depth: validate/normalize imported Gemini & OpenAI-Compat URLs/models/apiVersion
-            match crate::agent::providers::gemini::normalize_gemini_base_url(
-                &providers.gemini.base_url,
-            ) {
-                Ok(u) => providers.gemini.base_url = u,
-                Err(_) => {
-                    providers.gemini.base_url =
-                        crate::agent::providers::gemini::DEFAULT_GEMINI_BASE_URL.into();
-                    providers.gemini.api_key.clear();
-                }
-            }
-            match crate::agent::providers::gemini::validate_gemini_model_id(&providers.gemini.model)
+            #[cfg(feature = "desktop-engine")]
             {
-                Ok(m) => providers.gemini.model = m,
-                Err(_) => {
-                    providers.gemini.model =
-                        crate::agent::providers::gemini::DEFAULT_GEMINI_MODEL.into();
-                }
-            }
-            if !providers.openai_compat.base_url.trim().is_empty() {
-                match crate::agent::providers::openai_compat::validate_openai_compat_base_url(
-                    &providers.openai_compat.base_url,
+                match crate::agent::providers::gemini::normalize_gemini_base_url(
+                    &providers.gemini.base_url,
                 ) {
-                    Ok(u) => providers.openai_compat.base_url = u,
+                    Ok(u) => providers.gemini.base_url = u,
                     Err(_) => {
-                        providers.openai_compat.base_url.clear();
-                        providers.openai_compat.api_key.clear();
+                        providers.gemini.base_url =
+                            crate::agent::providers::gemini::DEFAULT_GEMINI_BASE_URL.into();
+                        providers.gemini.api_key.clear();
+                    }
+                }
+                match crate::agent::providers::gemini::validate_gemini_model_id(
+                    &providers.gemini.model,
+                ) {
+                    Ok(m) => providers.gemini.model = m,
+                    Err(_) => {
+                        providers.gemini.model =
+                            crate::agent::providers::gemini::DEFAULT_GEMINI_MODEL.into();
+                    }
+                }
+                if !providers.openai_compat.base_url.trim().is_empty() {
+                    match crate::agent::providers::openai_compat::validate_openai_compat_base_url(
+                        &providers.openai_compat.base_url,
+                    ) {
+                        Ok(u) => providers.openai_compat.base_url = u,
+                        Err(_) => {
+                            providers.openai_compat.base_url.clear();
+                            providers.openai_compat.api_key.clear();
+                        }
                     }
                 }
             }
@@ -2178,6 +2388,7 @@ impl ConfigStore {
             .language
             .normalize_for_runtime(crate::i18n::is_pseudo_locale_allowed());
         parsed.playbooks = sanitize_loaded_playbooks(parsed.playbooks, &parsed.hosts);
+        parsed.companion_bridge = sanitize_loaded_companion_bridge(parsed.companion_bridge);
         parsed
     }
 
@@ -2284,6 +2495,11 @@ impl ConfigStore {
                 }
             }
             defaults.key_deck = Some(sanitize_loaded_key_deck(hydrated));
+        }
+        if let Some(cb_v) = val.get("companionBridge")
+            && let Ok(cb) = serde_json::from_value::<CompanionBridgeConfig>(cb_v.clone())
+        {
+            defaults.companion_bridge = sanitize_loaded_companion_bridge(cb);
         }
         defaults
     }
@@ -2432,6 +2648,10 @@ impl ConfigStore {
                     .key_passphrase
                     .as_deref()
                     .is_some_and(|s| !s.is_empty()),
+                has_private_key_pem: ssh
+                    .private_key_pem
+                    .as_deref()
+                    .is_some_and(|s| !s.is_empty()),
             }),
             transport_mode: host.transport_mode,
             rdp_monitor_layout: host.rdp_monitor_layout,
@@ -2515,7 +2735,11 @@ impl ConfigStore {
                 };
                 (mac, bcast)
             };
+            let mut clear_preserved_ssh_keys: Vec<String> = Vec::new();
             let next_ssh_tunnel = if effective_proto == HostProtocol::Sandbox {
+                clear_preserved_ssh_keys.push(format!("host:{}:ssh_password", existing.id));
+                clear_preserved_ssh_keys.push(format!("host:{}:ssh_key_passphrase", existing.id));
+                clear_preserved_ssh_keys.push(format!("host:{}:ssh_private_key_pem", existing.id));
                 None
             } else {
                 match input.ssh_tunnel {
@@ -2527,6 +2751,27 @@ impl ConfigStore {
                             .map(|p| p.jump_host.trim())
                             .filter(|s| !s.is_empty())
                             .is_some_and(|orig| !orig.eq_ignore_ascii_case(&jump_host));
+                        if jump_host_changed {
+                            clear_preserved_ssh_keys
+                                .push(format!("host:{}:ssh_password", existing.id));
+                            clear_preserved_ssh_keys
+                                .push(format!("host:{}:ssh_key_passphrase", existing.id));
+                            clear_preserved_ssh_keys
+                                .push(format!("host:{}:ssh_private_key_pem", existing.id));
+                        } else {
+                            if incoming.password.as_deref() == Some("") {
+                                clear_preserved_ssh_keys
+                                    .push(format!("host:{}:ssh_password", existing.id));
+                            }
+                            if incoming.key_passphrase.as_deref() == Some("") {
+                                clear_preserved_ssh_keys
+                                    .push(format!("host:{}:ssh_key_passphrase", existing.id));
+                            }
+                            if incoming.private_key_pem.as_deref() == Some("") {
+                                clear_preserved_ssh_keys
+                                    .push(format!("host:{}:ssh_private_key_pem", existing.id));
+                            }
+                        }
                         let next_ssh_pw = match incoming.password.as_deref() {
                             None | Some("__UNCHANGED__") if jump_host_changed => None,
                             None | Some("__UNCHANGED__") => prev.and_then(|p| p.password.clone()),
@@ -2539,6 +2784,30 @@ impl ConfigStore {
                                 prev.and_then(|p| p.key_passphrase.clone())
                             }
                             Some("") => None,
+                            Some(s) => Some(s.to_string()),
+                        };
+                        let max_pem =
+                            crate::desktop::ssh_tunnel::MAX_SSH_PRIVATE_KEY_BYTES as usize;
+                        let next_ssh_pem = match incoming.private_key_pem.as_deref() {
+                            None | Some("__UNCHANGED__") if jump_host_changed => None,
+                            None | Some("__UNCHANGED__") => prev
+                                .and_then(|p| p.private_key_pem.clone())
+                                .filter(|p| p.len() <= max_pem),
+                            Some("") => None,
+                            Some(s) if s.len() > max_pem => {
+                                tracing::warn!(
+                                    "Ignoring oversized SSH privateKeyPem ({} bytes > {} byte limit) on host \"{}\"",
+                                    s.len(),
+                                    max_pem,
+                                    existing.id
+                                );
+                                if jump_host_changed {
+                                    None
+                                } else {
+                                    prev.and_then(|p| p.private_key_pem.clone())
+                                        .filter(|p| p.len() <= max_pem)
+                                }
+                            }
                             Some(s) => Some(s.to_string()),
                         };
                         let next_pin = match incoming.pinned_host_key_sha256.as_deref() {
@@ -2574,6 +2843,7 @@ impl ConfigStore {
                                 username,
                                 auth_method: incoming.auth_method,
                                 private_key_path: key_path,
+                                private_key_pem: next_ssh_pem,
                                 key_passphrase: next_ssh_kp,
                                 password: next_ssh_pw,
                                 pinned_host_key_sha256: next_pin,
@@ -2652,6 +2922,14 @@ impl ConfigStore {
                 updated_at: now,
             };
             cfg.hosts[idx] = updated.clone();
+            if !clear_preserved_ssh_keys.is_empty() {
+                let mut vstate = self.vault_state.write().expect("vault rwlock");
+                if !vstate.locked {
+                    for key in &clear_preserved_ssh_keys {
+                        vstate.preserved_unreadable.remove(key);
+                    }
+                }
+            }
             self.save_locked(&cfg);
             drop(cfg);
             self.bump_hosts_revision();
@@ -2731,6 +3009,20 @@ impl ConfigStore {
                     None | Some("__UNCHANGED__") | Some("") => None,
                     Some(s) => Some(s.to_string()),
                 };
+                let max_pem = crate::desktop::ssh_tunnel::MAX_SSH_PRIVATE_KEY_BYTES as usize;
+                let next_pem = match incoming.private_key_pem.as_deref() {
+                    None | Some("__UNCHANGED__") | Some("") => None,
+                    Some(s) if s.len() > max_pem => {
+                        tracing::warn!(
+                            "Ignoring oversized SSH privateKeyPem ({} bytes > {} byte limit) on new host \"{}\"",
+                            s.len(),
+                            max_pem,
+                            new_id
+                        );
+                        None
+                    }
+                    Some(s) => Some(s.to_string()),
+                };
                 let next_pin = incoming.pinned_host_key_sha256.and_then(|raw| {
                     let t = raw.trim();
                     if t.is_empty() {
@@ -2756,6 +3048,7 @@ impl ConfigStore {
                         .private_key_path
                         .map(|s| s.trim().to_string())
                         .filter(|s| !s.is_empty()),
+                    private_key_pem: next_pem,
                     key_passphrase: next_kp,
                     password: next_pw,
                     pinned_host_key_sha256: next_pin,
@@ -3274,11 +3567,13 @@ impl ConfigStore {
         out
     }
 
+    #[cfg(feature = "desktop-engine")]
     pub fn update_provider_config(
         &self,
         provider: ProviderId,
         patch: serde_json::Value,
     ) -> Result<(), String> {
+        use crate::types::OpenAICompatAuthStyle;
         if self.is_vault_locked() {
             return Err("Unlock the Security Vault before modifying AI provider settings.".into());
         }
@@ -3799,6 +4094,227 @@ impl ConfigStore {
         Ok(clean)
     }
 
+    pub fn get_companion_bridge_config(&self) -> CompanionBridgeConfig {
+        self.inner
+            .read()
+            .expect("config rwlock")
+            .companion_bridge
+            .clone()
+    }
+
+    pub fn get_sanitized_companion_bridge_config(&self) -> SanitizedCompanionBridgeConfig {
+        let cb = self.get_companion_bridge_config();
+        Self::sanitize_companion_bridge_config(&cb)
+    }
+
+    fn sanitize_companion_bridge_config(
+        cb: &CompanionBridgeConfig,
+    ) -> SanitizedCompanionBridgeConfig {
+        let devices: Vec<CompanionDevicePublicInfo> = cb
+            .devices
+            .iter()
+            .map(|d| CompanionDevicePublicInfo {
+                id: d.id.clone(),
+                label: d.label.clone(),
+                token_preview: mask_companion_token_preview(&d.token),
+                created_at: d.created_at.clone(),
+                last_used_at: d.last_used_at.clone(),
+                last_peer_ip: d.last_peer_ip.clone(),
+                connected: false,
+            })
+            .collect();
+        SanitizedCompanionBridgeConfig {
+            enabled: cb.enabled,
+            bind: cb.bind.clone(),
+            port: cb.port,
+            device_count: devices.len(),
+            devices,
+        }
+    }
+
+    /// Updates Mobile Companion Bridge network/enablement settings (human-only, Vault-gated).
+    pub fn set_companion_bridge_settings(
+        &self,
+        enabled: bool,
+        bind: &str,
+        port: u16,
+    ) -> Result<SanitizedCompanionBridgeConfig, String> {
+        if self.is_vault_locked() {
+            return Err(
+                "Unlock the Security Vault before modifying Mobile Companion Bridge settings."
+                    .into(),
+            );
+        }
+        let clean_bind = sanitize_companion_bind_addr(bind)?;
+        if port < 1024 {
+            return Err("Companion Bridge port must be between 1024 and 65535.".into());
+        }
+        let mut cfg = self.inner.write().expect("config rwlock");
+        if self.is_vault_locked() {
+            return Err(
+                "Unlock the Security Vault before modifying Mobile Companion Bridge settings."
+                    .into(),
+            );
+        }
+        cfg.companion_bridge.enabled = enabled;
+        cfg.companion_bridge.bind = clean_bind;
+        cfg.companion_bridge.port = port;
+        let out = Self::sanitize_companion_bridge_config(&cfg.companion_bridge);
+        self.save_locked(&cfg);
+        Ok(out)
+    }
+
+    /// Mints and seals a new individually revocable Mobile Companion device token (max 16).
+    /// Returns the sanitized public metadata plus the one-time plaintext token wrapped in `Zeroizing`.
+    pub fn add_companion_device(
+        &self,
+        label: &str,
+    ) -> Result<(CompanionDevicePublicInfo, Zeroizing<String>), String> {
+        if self.is_vault_locked() {
+            return Err("Unlock the Security Vault before pairing a mobile device.".into());
+        }
+        let clean_label = sanitize_companion_device_label(label);
+        let token = generate_companion_device_token();
+        let now = Utc::now().to_rfc3339();
+
+        let mut cfg = self.inner.write().expect("config rwlock");
+        if self.is_vault_locked() {
+            return Err("Unlock the Security Vault before pairing a mobile device.".into());
+        }
+        if cfg.companion_bridge.devices.len() >= MAX_COMPANION_DEVICES {
+            return Err(format!(
+                "Maximum paired mobile devices ({MAX_COMPANION_DEVICES}) reached. Revoke an unused device first."
+            ));
+        }
+        // 32-bit hex device ID with explicit collision check against active devices.
+        let mut id = format!("cdev-{}{}", random_hex4(), random_hex4());
+        while cfg.companion_bridge.devices.iter().any(|d| d.id == id) {
+            id = format!("cdev-{}{}", random_hex4(), random_hex4());
+        }
+        let entry = CompanionDeviceToken {
+            id: id.clone(),
+            label: clean_label.clone(),
+            token: token.as_str().to_string(),
+            created_at: now.clone(),
+            last_used_at: None,
+            last_peer_ip: None,
+        };
+        let public = CompanionDevicePublicInfo {
+            id,
+            label: clean_label,
+            token_preview: mask_companion_token_preview(token.as_str()),
+            created_at: now,
+            last_used_at: None,
+            last_peer_ip: None,
+            connected: false,
+        };
+        cfg.companion_bridge.devices.push(entry);
+        self.save_locked(&cfg);
+        Ok((public, token))
+    }
+
+    /// Revokes and deletes a single paired Mobile Companion device token.
+    pub fn revoke_companion_device(&self, device_id: &str) -> Result<bool, String> {
+        if self.is_vault_locked() {
+            return Err("Unlock the Security Vault before revoking a mobile device.".into());
+        }
+        if !is_valid_companion_device_id(device_id) {
+            return Ok(false);
+        }
+        let mut cfg = self.inner.write().expect("config rwlock");
+        if self.is_vault_locked() {
+            return Err("Unlock the Security Vault before revoking a mobile device.".into());
+        }
+        let before = cfg.companion_bridge.devices.len();
+        cfg.companion_bridge.devices.retain(|d| d.id != device_id);
+        let removed = cfg.companion_bridge.devices.len() != before;
+        if removed {
+            self.save_locked(&cfg);
+        }
+        Ok(removed)
+    }
+
+    /// Revokes and removes all paired Mobile Companion device tokens.
+    pub fn revoke_all_companion_devices(&self) -> Result<usize, String> {
+        if self.is_vault_locked() {
+            return Err("Unlock the Security Vault before revoking mobile devices.".into());
+        }
+        let mut cfg = self.inner.write().expect("config rwlock");
+        if self.is_vault_locked() {
+            return Err("Unlock the Security Vault before revoking mobile devices.".into());
+        }
+        let count = cfg.companion_bridge.devices.len();
+        if count > 0 {
+            cfg.companion_bridge.devices.clear();
+            self.save_locked(&cfg);
+        }
+        Ok(count)
+    }
+
+    /// Records the latest successful authentication timestamp and peer IP on a paired device.
+    pub fn touch_companion_device_usage(&self, device_id: &str, peer_ip: Option<&str>) {
+        if self.is_vault_locked() || !is_valid_companion_device_id(device_id) {
+            return;
+        }
+        let mut cfg = self.inner.write().expect("config rwlock");
+        if self.is_vault_locked() {
+            return;
+        }
+        if let Some(dev) = cfg
+            .companion_bridge
+            .devices
+            .iter_mut()
+            .find(|d| d.id == device_id)
+        {
+            dev.last_used_at = Some(Utc::now().to_rfc3339());
+            if let Some(ip) = peer_ip {
+                let clean: String = ip
+                    .chars()
+                    .filter(|c| c.is_ascii_hexdigit() || matches!(c, '.' | ':'))
+                    .take(64)
+                    .collect();
+                if !clean.is_empty() {
+                    dev.last_peer_ip = Some(clean);
+                }
+            }
+            self.save_locked(&cfg);
+        }
+    }
+
+    /// Returns `(device_id, device_label, plaintext_token)` for all active paired mobile devices.
+    /// Fails closed (returns empty `Vec`) whenever the Security Vault is locked.
+    pub fn list_active_companion_device_tokens(&self) -> Vec<(String, String, Zeroizing<String>)> {
+        if self.is_vault_locked() {
+            return Vec::new();
+        }
+        let cfg = self.inner.read().expect("config rwlock");
+        if self.is_vault_locked() {
+            return Vec::new();
+        }
+        cfg.companion_bridge
+            .devices
+            .iter()
+            .filter(|d| !d.token.is_empty() && !crate::store::vault::is_any_sealed(&d.token))
+            .map(|d| (d.id.clone(), d.label.clone(), Zeroizing::new(d.token.clone())))
+            .collect()
+    }
+
+    /// Returns `true` iff the vault is unlocked and `device_id` is still paired and active.
+    pub fn is_companion_device_active(&self, device_id: &str) -> bool {
+        if self.is_vault_locked() {
+            return false;
+        }
+        let cfg = self.inner.read().expect("config rwlock");
+        if self.is_vault_locked() {
+            return false;
+        }
+        cfg.companion_bridge.devices.iter().any(|d| {
+            d.id == device_id
+                && !d.token.is_empty()
+                && !crate::store::vault::is_any_sealed(&d.token)
+        })
+    }
+
     pub fn get_sanitized_config(&self) -> SanitizedConfig {
         let c = self.get_config();
         let mask = |s: &str| -> String {
@@ -3870,9 +4386,321 @@ impl ConfigStore {
             updates: c.updates,
             ui: c.ui,
             key_deck: c.key_deck.unwrap_or_else(default_global_key_deck),
+            companion_bridge: Self::sanitize_companion_bridge_config(&c.companion_bridge),
         }
     }
 }
 
 pub static CONFIG_STORE: LazyLock<ConfigStore> =
     LazyLock::new(|| ConfigStore::new_at(resolve_data_dir()));
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::vault::{DPAPI_PREFIX, PASS_PREFIX};
+    use crate::types::SshAuthMethod;
+
+    #[test]
+    fn ssh_private_key_pem_is_vault_sealed_masked_preserved_and_wiped_on_lock() {
+        let dir = std::env::temp_dir().join(format!(
+            "versyxdesk-ssh-pem-vault-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let store = ConfigStore::new_at(dir.clone());
+
+        let fake_pem = "-----BEGIN OPENSSH PRIVATE KEY-----\nDEMO-SECRET-PEM-BODY\n-----END OPENSSH PRIVATE KEY-----";
+        let saved = store.upsert_host(UpsertHostInput {
+            id: Some("host-ssh-pem".into()),
+            name: "Mobile Bastion Target".into(),
+            protocol: Some(HostProtocol::Native),
+            hostname: "192.0.2.50".into(),
+            port: Some(4685),
+            ssh_tunnel: Some(SshTunnelConfig {
+                enabled: true,
+                jump_host: "198.51.100.10".into(),
+                jump_port: 22,
+                username: "ops".into(),
+                auth_method: SshAuthMethod::PrivateKey,
+                private_key_path: None,
+                private_key_pem: Some(fake_pem.into()),
+                key_passphrase: Some("demo-passphrase".into()),
+                password: None,
+                pinned_host_key_sha256: None,
+                use_known_hosts: false,
+            }),
+            ..Default::default()
+        });
+
+        let raw_disk = fs::read_to_string(dir.join("config.json")).unwrap();
+        if dpapi_supported() {
+            assert!(!raw_disk.contains("DEMO-SECRET-PEM-BODY"));
+            assert!(raw_disk.contains(DPAPI_PREFIX));
+        }
+        let pub_host = ConfigStore::to_public_host(&saved);
+        let pub_ssh = pub_host.ssh_tunnel.as_ref().unwrap();
+        assert!(pub_ssh.has_private_key_pem);
+        assert!(pub_ssh.has_key_passphrase);
+        let pub_json = serde_json::to_string(&pub_host).unwrap();
+        assert!(!pub_json.contains("DEMO-SECRET-PEM-BODY"));
+
+        // Preserved across __UNCHANGED__ edit on same jump host
+        let edited = store.upsert_host(UpsertHostInput {
+            id: Some("host-ssh-pem".into()),
+            name: "Mobile Bastion Target Renamed".into(),
+            protocol: Some(HostProtocol::Native),
+            hostname: "192.0.2.50".into(),
+            port: Some(4685),
+            ssh_tunnel: Some(SshTunnelConfig {
+                enabled: true,
+                jump_host: "198.51.100.10".into(),
+                jump_port: 22,
+                username: "ops".into(),
+                auth_method: SshAuthMethod::PrivateKey,
+                private_key_path: None,
+                private_key_pem: Some("__UNCHANGED__".into()),
+                key_passphrase: Some("__UNCHANGED__".into()),
+                password: None,
+                pinned_host_key_sha256: None,
+                use_known_hosts: false,
+            }),
+            ..Default::default()
+        });
+        assert_eq!(
+            edited
+                .ssh_tunnel
+                .as_ref()
+                .unwrap()
+                .private_key_pem
+                .as_deref(),
+            Some(fake_pem)
+        );
+
+        // Master passphrase sealing + lock strips PEM from RAM and restores on unlock
+        store
+            .configure_vault_passphrase("StrongPassphrase!2026", false, Some(15), false)
+            .unwrap();
+        let pass_disk = fs::read_to_string(dir.join("config.json")).unwrap();
+        assert!(!pass_disk.contains("DEMO-SECRET-PEM-BODY"));
+        assert!(pass_disk.contains(PASS_PREFIX));
+
+        store.lock_vault().unwrap();
+        let locked_host = store.get_host("host-ssh-pem").unwrap();
+        assert!(locked_host.ssh_tunnel.unwrap().private_key_pem.is_none());
+
+        store.unlock_vault_with_passphrase("StrongPassphrase!2026").unwrap();
+        let unlocked_host = store.get_host("host-ssh-pem").unwrap();
+        assert_eq!(
+            unlocked_host
+                .ssh_tunnel
+                .as_ref()
+                .unwrap()
+                .private_key_pem
+                .as_deref(),
+            Some(fake_pem)
+        );
+
+        // Changing jump host drops previous PEM secret when __UNCHANGED__ is passed
+        let moved = store.upsert_host(UpsertHostInput {
+            id: Some("host-ssh-pem".into()),
+            name: "Moved Bastion".into(),
+            protocol: Some(HostProtocol::Native),
+            hostname: "192.0.2.50".into(),
+            port: Some(4685),
+            ssh_tunnel: Some(SshTunnelConfig {
+                enabled: true,
+                jump_host: "203.0.113.20".into(),
+                jump_port: 22,
+                username: "ops".into(),
+                auth_method: SshAuthMethod::PrivateKey,
+                private_key_path: None,
+                private_key_pem: Some("__UNCHANGED__".into()),
+                key_passphrase: Some("__UNCHANGED__".into()),
+                password: None,
+                pinned_host_key_sha256: None,
+                use_known_hosts: false,
+            }),
+            ..Default::default()
+        });
+        assert!(moved.ssh_tunnel.unwrap().private_key_pem.is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upsert_host_guards_oversized_ssh_pem_and_clears_stale_preserved_unreadable_ssh_keys() {
+        let dir = std::env::temp_dir().join(format!(
+            "versyxdesk-ssh-pem-guard-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let store = ConfigStore::new_at(dir.clone());
+
+        // 1. New host with oversized PEM (> 1 MiB) does not store the PEM and still persists cleanly.
+        let oversized = "X".repeat(crate::desktop::ssh_tunnel::MAX_SSH_PRIVATE_KEY_BYTES as usize + 1);
+        let created = store.upsert_host(UpsertHostInput {
+            id: Some("host-oversized-pem".into()),
+            name: "Oversized New Host".into(),
+            protocol: Some(HostProtocol::Native),
+            hostname: "192.0.2.60".into(),
+            port: Some(4685),
+            ssh_tunnel: Some(SshTunnelConfig {
+                enabled: true,
+                jump_host: "198.51.100.20".into(),
+                jump_port: 22,
+                username: "ops".into(),
+                auth_method: SshAuthMethod::PrivateKey,
+                private_key_path: None,
+                private_key_pem: Some(oversized.clone()),
+                key_passphrase: None,
+                password: None,
+                pinned_host_key_sha256: None,
+                use_known_hosts: false,
+            }),
+            ..Default::default()
+        });
+        assert!(created.ssh_tunnel.as_ref().unwrap().private_key_pem.is_none());
+        let saved_disk = fs::read_to_string(dir.join("config.json")).expect("config.json saved");
+        assert!(saved_disk.contains("host-oversized-pem"));
+
+        // 2. Existing host with valid PEM rejects oversized update while keeping valid PEM intact.
+        let valid_pem = "-----BEGIN OPENSSH PRIVATE KEY-----\nDEMO-VALID-PEM\n-----END OPENSSH PRIVATE KEY-----";
+        let with_valid = store.upsert_host(UpsertHostInput {
+            id: Some("host-oversized-pem".into()),
+            name: "Valid PEM Host".into(),
+            protocol: Some(HostProtocol::Native),
+            hostname: "192.0.2.60".into(),
+            port: Some(4685),
+            ssh_tunnel: Some(SshTunnelConfig {
+                enabled: true,
+                jump_host: "198.51.100.20".into(),
+                jump_port: 22,
+                username: "ops".into(),
+                auth_method: SshAuthMethod::PrivateKey,
+                private_key_path: None,
+                private_key_pem: Some(valid_pem.into()),
+                key_passphrase: None,
+                password: None,
+                pinned_host_key_sha256: None,
+                use_known_hosts: false,
+            }),
+            ..Default::default()
+        });
+        assert_eq!(
+            with_valid
+                .ssh_tunnel
+                .as_ref()
+                .unwrap()
+                .private_key_pem
+                .as_deref(),
+            Some(valid_pem)
+        );
+
+        let after_bad_update = store.upsert_host(UpsertHostInput {
+            id: Some("host-oversized-pem".into()),
+            name: "Still Valid PEM Host".into(),
+            protocol: Some(HostProtocol::Native),
+            hostname: "192.0.2.60".into(),
+            port: Some(4685),
+            ssh_tunnel: Some(SshTunnelConfig {
+                enabled: true,
+                jump_host: "198.51.100.20".into(),
+                jump_port: 22,
+                username: "ops".into(),
+                auth_method: SshAuthMethod::PrivateKey,
+                private_key_path: None,
+                private_key_pem: Some(oversized),
+                key_passphrase: None,
+                password: None,
+                pinned_host_key_sha256: None,
+                use_known_hosts: false,
+            }),
+            ..Default::default()
+        });
+        assert_eq!(
+            after_bad_update
+                .ssh_tunnel
+                .as_ref()
+                .unwrap()
+                .private_key_pem
+                .as_deref(),
+            Some(valid_pem)
+        );
+        let saved_disk2 = fs::read_to_string(dir.join("config.json")).expect("config.json updated");
+        assert!(saved_disk2.contains("Still Valid PEM Host"));
+
+        // 3. Explicit clear (`Some("")`) removes stale preserved_unreadable SSH secret key from disk.
+        {
+            let mut vstate = store.vault_state.write().unwrap();
+            vstate.preserved_unreadable.insert(
+                "host:host-oversized-pem:ssh_password".into(),
+                "vxd-dpapi-v1:STALE-PW-BLOB".into(),
+            );
+            vstate.preserved_unreadable.insert(
+                "host:host-oversized-pem:ssh_key_passphrase".into(),
+                "vxd-dpapi-v1:STALE-KP-BLOB".into(),
+            );
+            vstate.preserved_unreadable.insert(
+                "host:host-oversized-pem:ssh_private_key_pem".into(),
+                "vxd-dpapi-v1:STALE-PEM-BLOB".into(),
+            );
+        }
+        store.upsert_host(UpsertHostInput {
+            id: Some("host-oversized-pem".into()),
+            name: "Clear Explicit Password".into(),
+            protocol: Some(HostProtocol::Native),
+            hostname: "192.0.2.60".into(),
+            port: Some(4685),
+            ssh_tunnel: Some(SshTunnelConfig {
+                enabled: true,
+                jump_host: "198.51.100.20".into(),
+                jump_port: 22,
+                username: "ops".into(),
+                auth_method: SshAuthMethod::PrivateKey,
+                private_key_path: None,
+                private_key_pem: Some(String::new()),
+                key_passphrase: Some("__UNCHANGED__".into()),
+                password: Some(String::new()),
+                pinned_host_key_sha256: None,
+                use_known_hosts: false,
+            }),
+            ..Default::default()
+        });
+        let disk_after_clear = fs::read_to_string(dir.join("config.json")).unwrap();
+        assert!(!disk_after_clear.contains("STALE-PW-BLOB"));
+        assert!(!disk_after_clear.contains("STALE-PEM-BLOB"));
+        assert!(
+            disk_after_clear.contains("STALE-KP-BLOB"),
+            "untouched __UNCHANGED__ unreadable blob should remain preserved on same jump host"
+        );
+
+        // 4. Changing jump host removes all remaining stale preserved_unreadable ssh_* blobs.
+        store.upsert_host(UpsertHostInput {
+            id: Some("host-oversized-pem".into()),
+            name: "Moved Jump Host".into(),
+            protocol: Some(HostProtocol::Native),
+            hostname: "192.0.2.60".into(),
+            port: Some(4685),
+            ssh_tunnel: Some(SshTunnelConfig {
+                enabled: true,
+                jump_host: "203.0.113.99".into(),
+                jump_port: 22,
+                username: "ops".into(),
+                auth_method: SshAuthMethod::PrivateKey,
+                private_key_path: None,
+                private_key_pem: Some("__UNCHANGED__".into()),
+                key_passphrase: Some("__UNCHANGED__".into()),
+                password: Some("__UNCHANGED__".into()),
+                pinned_host_key_sha256: None,
+                use_known_hosts: false,
+            }),
+            ..Default::default()
+        });
+        let disk_after_move = fs::read_to_string(dir.join("config.json")).unwrap();
+        assert!(!disk_after_move.contains("STALE-KP-BLOB"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

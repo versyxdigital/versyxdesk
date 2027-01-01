@@ -1,0 +1,308 @@
+name: Mobile CI
+
+on:
+  push:
+    branches:
+      - develop
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mobile-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  mobile-rust-soak:
+    name: Mobile Rust SDK & Loopback Soak
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: mobile-rust-soak
+
+      - name: Check & lint cross-platform versyxdesk-core (--no-default-features)
+        shell: pwsh
+        run: |
+          cargo check --locked -p versyxdesk-core --no-default-features
+          cargo clippy --locked -p versyxdesk-core --no-default-features -- -D warnings
+
+      - name: Lint versyxdesk-mobile-core (default & cli targets)
+        shell: pwsh
+        run: |
+          cargo clippy --locked -p versyxdesk-mobile-core --all-targets -- -D warnings
+          cargo clippy --locked -p versyxdesk-mobile-core --features cli --all-targets -- -D warnings
+
+      - name: Run versyxdesk-mobile-core unit & integration tests
+        shell: pwsh
+        run: cargo test --locked -p versyxdesk-mobile-core --lib --test mobile_core_tests
+
+      - name: Run mobile-core loopback soak & resilience suite
+        shell: pwsh
+        run: cargo test --locked -p versyxdesk-mobile-core --test soak_tests
+
+      - name: Audit desktop & mobile dependency licenses
+        shell: pwsh
+        run: pwsh -File scripts/audit-licenses.ps1 -Check
+
+  ios-ci:
+    name: iOS (SwiftPM, XCFramework & Simulator XCTest)
+    runs-on: xcode-27
+    timeout-minutes: 40
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run pure-Swift VersyxDeskLogic unit tests
+        run: swift test --package-path mobile/ios
+
+      - name: Install Rust stable toolchain with iOS targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: mobile-ios-ci
+
+      - name: Install XcodeGen
+        run: |
+          xcodebuild -version
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+
+      - name: Generate Swift UniFFI bindings
+        run: bash scripts/generate-mobile-bindings.sh --profile debug --swift-only
+
+      - name: Build static VersyxDeskMobileCore.xcframework
+        run: bash scripts/build-ios-xcframework.sh --profile debug
+
+      - name: Generate Xcode project
+        working-directory: mobile/ios
+        run: xcodegen generate
+
+      - name: Select and boot installed iOS Simulator
+        id: sim
+        run: |
+          set -euo pipefail
+          SIM_UDID="$(python3 - <<'PY'
+          import json, re, subprocess, sys
+
+          data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"]))
+          candidates = []
+          for runtime, devices in data.get("devices", {}).items():
+              m = re.search(r"SimRuntime\.iOS-(\d+)-(\d+)", runtime)
+              if not m:
+                  continue
+              ver = (int(m.group(1)), int(m.group(2)))
+              for dev in devices:
+                  if not dev.get("isAvailable", False):
+                      continue
+                  name = dev.get("name", "")
+                  if "iPhone" not in name:
+                      continue
+                  # Prefer standard iPhone models (non-SE, non-Pro Max) as tie-breaker, newest OS first.
+                  pref = 2 if re.match(r"^iPhone \d+$", name) else (1 if "Pro" in name else 0)
+                  candidates.append((ver, pref, name, dev["udid"]))
+          if not candidates:
+              sys.stderr.write("No available iOS iPhone Simulator found.\n")
+              sys.exit(1)
+          candidates.sort(reverse=True)
+          chosen = candidates[0]
+          sys.stderr.write(f"Selected simulator: {chosen[2]} (iOS {chosen[0][0]}.{chosen[0][1]}, {chosen[3]})\n")
+          print(chosen[3])
+          PY
+          )"
+          echo "udid=$SIM_UDID" >> "$GITHUB_OUTPUT"
+          xcrun simctl boot "$SIM_UDID" || true
+          xcrun simctl bootstatus "$SIM_UDID" -b
+
+      - name: Run iOS Simulator unit tests (ad-hoc signed for Keychain entitlements)
+        env:
+          SIM_UDID: ${{ steps.sim.outputs.udid }}
+        run: |
+          xcodebuild test \
+            -project mobile/ios/VersyxDesk.xcodeproj \
+            -scheme VersyxDesk \
+            -sdk iphonesimulator \
+            -destination "platform=iOS Simulator,id=$SIM_UDID" \
+            -parallel-testing-enabled NO \
+            CODE_SIGN_IDENTITY="-" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=YES \
+            DEVELOPMENT_TEAM=""
+
+      - name: Verify arm64 iOS device-slice compilation (incl. ShareExtension)
+        run: |
+          xcodebuild build \
+            -project mobile/ios/VersyxDesk.xcodeproj \
+            -scheme VersyxDesk \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Verify cross-platform license audit on macOS
+        run: pwsh -File scripts/audit-licenses.ps1 -Check
+
+  android-ci:
+    name: Android (cargo-ndk, Gradle Tests, APK & Play AAB)
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS: -C link-arg=-Wl,-z,max-page-size=16384
+      CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS: -C link-arg=-Wl,-z,max-page-size=16384
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Set up Android SDK, NDK 27 & CMake
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [[ ! -d "$SDK_ROOT" ]]; then
+            echo "Android SDK root not found at '$SDK_ROOT'" >&2
+            exit 1
+          fi
+          if [[ -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]]; then
+            SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          else
+            SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -maxdepth 3 -type f -name sdkmanager | sort -V | tail -n 1)"
+          fi
+          if [[ -z "${SDKMANAGER:-}" || ! -x "$SDKMANAGER" ]]; then
+            echo "Could not locate executable sdkmanager under '$SDK_ROOT/cmdline-tools'" >&2
+            exit 1
+          fi
+          echo "Using sdkmanager: $SDKMANAGER (SDK_ROOT=$SDK_ROOT)"
+          { yes || true; } | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;27.2.12479018" \
+            "cmake;3.22.1"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          printf '%s\n%s\n%s\n' \
+            "$(dirname "$SDKMANAGER")" \
+            "$SDK_ROOT/platform-tools" \
+            "$SDK_ROOT/build-tools/35.0.0" >> "$GITHUB_PATH"
+
+      - name: Install Rust stable toolchain with Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: mobile-android-ci
+
+      - name: Verify cross-platform license audit on Linux
+        run: pwsh -File scripts/audit-licenses.ps1 -Check
+
+      - name: Install cargo-binstall
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-binstall
+
+      - name: Install cargo-ndk
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: cargo binstall -y --locked cargo-ndk
+
+      - name: Set up Gradle 8.11.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.11.1
+
+      - name: Generate Kotlin UniFFI bindings
+        run: bash scripts/generate-mobile-bindings.sh --profile debug --kotlin-only
+
+      - name: Cross-compile versyxdesk-mobile-core for Android ABIs (16 KB ELF aligned)
+        run: |
+          cargo ndk --platform 26 -t arm64-v8a -t x86_64 \
+            -o mobile/android/app/src/main/jniLibs \
+            build --locked -p versyxdesk-mobile-core
+
+      - name: Run JVM & Robolectric Compose unit tests
+        run: gradle -p mobile/android :app:testDebugUnitTest --stacktrace
+
+      - name: Assemble debug APKs (splits + universal) and androidTest APK
+        run: gradle -p mobile/android :app:assembleDebug :app:assembleDebugAndroidTest --stacktrace
+
+      - name: Build Play Store Release App Bundle (.aab) with R8
+        run: gradle -p mobile/android :app:bundleRelease -PversyxBundle=true --stacktrace
+
+      - name: Verify 16 KB ELF page-size alignment across APKs and AAB
+        run: |
+          bash scripts/verify-android-16kb-alignment.sh \
+            mobile/android/app/build/outputs/apk/debug/*.apk \
+            mobile/android/app/build/outputs/bundle/release/app-release.aab
+
+      - name: Stage APKs for Android Emulator instrumented job
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-instrumented-apks
+          path: |
+            mobile/android/app/build/outputs/apk/debug/app-x86_64-debug.apk
+            mobile/android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+          retention-days: 1
+          if-no-files-found: error
+
+  android-instrumented:
+    name: Android Instrumented Tests (API 34 Emulator)
+    runs-on: ubuntu-latest
+    needs: [android-ci]
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Enable KVM permissions if present
+        run: |
+          if [ -e /dev/kvm ]; then
+            sudo chmod 666 /dev/kvm || true
+          fi
+
+      - name: Download prebuilt x86_64 debug & androidTest APKs
+        uses: actions/download-artifact@v4
+        with:
+          name: android-instrumented-apks
+          path: instrumented-apks
+
+      - name: Run instrumented test suite on Android API 34 Emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: default
+          arch: x86_64
+          profile: pixel_6
+          disable-animations: true
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          script: bash scripts/run-android-instrumented.sh

@@ -1,3 +1,4 @@
+pub mod companion;
 pub mod hosts;
 pub mod playbooks;
 pub mod providers;

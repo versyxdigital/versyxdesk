@@ -80,7 +80,7 @@ This repository is structured for high-signal agentic development:
   - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Crate responsibilities, threading, storage, and testing
   - [docs/NATIVE-PROTOCOL.md](docs/NATIVE-PROTOCOL.md) — Versyx Native v2 wire format, TLS/HMAC auth, DXGI capture, and host agent
   - [docs/UI-GUIDE.md](docs/UI-GUIDE.md) — Versyx Digital monochrome design system and GPUI patterns
-  - [docs/AGENT-API.md](docs/AGENT-API.md) — 16 MCP tools, REST endpoints, WebSockets, and AI provider integrations
+  - [docs/AGENT-API.md](docs/AGENT-API.md) — 25 MCP tools, REST endpoints, WebSockets, Mobile Companion Bridge, and AI provider integrations
   - [docs/history/plans/README.md](docs/history/plans/README.md) — Archive of finalized (accepted) roadmap milestone and feature implementation plans
 
 ### Expectations for Agent-Assisted PRs

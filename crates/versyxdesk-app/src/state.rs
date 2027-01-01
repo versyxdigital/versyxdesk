@@ -37,8 +37,10 @@ use versyxdesk_core::desktop::coop::{
 use versyxdesk_core::desktop::direct_native::RemoteShellUpdate;
 use versyxdesk_core::desktop::direct_rdp::keysym_to_rdp_scancode;
 use versyxdesk_core::desktop::discovery::{
-    DiscoveredHost, discover_nearby_hosts, parse_pairing_uri,
+    DiscoveredHost, PairingAddressKind, PairingAddressOption, discover_nearby_hosts,
+    enumerate_host_pairing_addresses, parse_pairing_uri,
 };
+use versyxdesk_core::desktop::qr::{QrMatrix, encode_qr_matrix};
 use versyxdesk_core::desktop::dvr_export::{
     DvrExportError, build_dvr_export_filename, export_dvr_replay_localized, is_ffmpeg_available,
     paired_markdown_path, render_dvr_markdown_audit_localized, write_export_bytes_atomic,
@@ -89,6 +91,7 @@ use versyxdesk_core::playbooks::{
 use versyxdesk_core::recorder::{
     PlaybookRecorder, RecordedControlSnap, RecordedStepKind, keysym_to_recordable_key_name,
 };
+use versyxdesk_core::server::companion::{COMPANION_BRIDGE, CompanionBridgeRuntimeStatus};
 use versyxdesk_core::store::backup::{
     BackupExportOptions, BackupImportMode, BackupPreviewSummary, decrypt_and_preview_backup,
     export_backup_bytes, read_backup_file_safe, write_backup_file_safe,
@@ -112,7 +115,8 @@ use versyxdesk_core::types::{
     PlaybookParam, ProtectedZone, ProviderId, RdpDriveActivityEntry, RdpMonitorLayoutPreset,
     RdpSecurity, RecordedAction, RegionWatcherAlert, RegionWatcherInfo, RegionWatcherStatus,
     RegionWatcherTrigger,
-    RemoteWindowInfo, ResizeMethod, SanitizedConfig, SavedRegion, ScreenRegion,
+    RemoteWindowInfo, ResizeMethod, SanitizedCompanionBridgeConfig, SanitizedConfig, SavedRegion,
+    ScreenRegion,
     SessionCoopSnapshot, SessionInfo, SessionRecordingFormat, SessionRecordingOptions,
     SessionStreamEvent, SshAuthMethod, SshTunnelConfig, ThreadMessageRole,
     TimelineFrame, TransferredFileInfo, TypeMethod, UiInspectOptions, UiInspectScope,
@@ -289,6 +293,7 @@ pub enum HelpLicenseSection {
 pub enum VaultModalTab {
     VaultLock,
     BackupRestore,
+    MobileCompanion,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2277,6 +2282,23 @@ pub struct VersyxDeskWorkbench {
     pub backup_import_busy: bool,
     pub backup_import_error: Option<String>,
     backup_action_gen: u64,
+    // Mobile AI Co-Pilot Companion Bridge state
+    pub companion_status: CompanionBridgeRuntimeStatus,
+    pub companion_config: SanitizedCompanionBridgeConfig,
+    pub companion_draft_bind: String,
+    pub companion_port_input: Entity<InputState>,
+    pub companion_device_label_input: Entity<InputState>,
+    pub companion_pairing_addresses: Vec<PairingAddressOption>,
+    pub companion_selected_qr_ip: Option<String>,
+    pub companion_qr_matrix: Option<Arc<QrMatrix>>,
+    pub companion_qr_uri: Option<zeroize::Zeroizing<String>>,
+    pub companion_qr_device_label: Option<String>,
+    pub companion_busy: bool,
+    pub companion_error: Option<String>,
+    pub companion_rotate_armed: bool,
+    pub companion_revoke_armed_id: Option<String>,
+    pub companion_revoke_all_armed: bool,
+    companion_action_gen: u64,
     pub help_mcp_client: McpClientKind,
     pub help_license_section: HelpLicenseSection,
     pub last_licenses_export: Option<std::path::PathBuf>,
@@ -2331,6 +2353,7 @@ pub struct VersyxDeskWorkbench {
     pub host_modal_ssh_use_known_hosts: bool,
     pub host_modal_ssh_has_saved_password: bool,
     pub host_modal_ssh_has_saved_key_passphrase: bool,
+    pub host_modal_ssh_has_saved_private_key_pem: bool,
     host_modal_ssh_orig_jump_host: Option<String>,
     pub host_modal_ssh_probing: bool,
     pub host_modal_ssh_probe_status: Option<(bool, String)>,
@@ -2607,6 +2630,7 @@ pub struct VersyxDeskWorkbench {
     last_seen_approvals_rev: u64,
     last_seen_fleet_rev: u64,
     last_seen_watchers_rev: u64,
+    last_seen_companion_rev: u64,
     last_seen_coop_rev: u64,
     active_host_cache_id: Option<String>,
     last_rendered_countdown_secs: Option<u64>,
@@ -3159,6 +3183,22 @@ impl VersyxDeskWorkbench {
             window,
             cx,
         );
+        let initial_companion_config = CONFIG_STORE.get_sanitized_companion_bridge_config();
+        let initial_companion_status = COMPANION_BRIDGE.status();
+        let companion_port_input = single_input(
+            &i18n::t(lang, MsgKey::ModalCompanionPortPlaceholder),
+            &initial_companion_config.port.to_string(),
+            false,
+            window,
+            cx,
+        );
+        let companion_device_label_input = single_input(
+            &i18n::t(lang, MsgKey::ModalCompanionDevicePlaceholder),
+            "",
+            false,
+            window,
+            cx,
+        );
         let initial_vault_status = CONFIG_STORE.get_vault_status();
         let initial_playbooks = if initial_vault_status.locked {
             Vec::new()
@@ -3536,6 +3576,22 @@ impl VersyxDeskWorkbench {
             backup_import_busy: false,
             backup_import_error: None,
             backup_action_gen: 0,
+            companion_draft_bind: initial_companion_config.bind.clone(),
+            companion_config: initial_companion_config,
+            companion_status: initial_companion_status,
+            companion_port_input,
+            companion_device_label_input,
+            companion_pairing_addresses: Vec::new(),
+            companion_selected_qr_ip: None,
+            companion_qr_matrix: None,
+            companion_qr_uri: None,
+            companion_qr_device_label: None,
+            companion_busy: false,
+            companion_error: None,
+            companion_rotate_armed: false,
+            companion_revoke_armed_id: None,
+            companion_revoke_all_armed: false,
+            companion_action_gen: 0,
             help_mcp_client: McpClientKind::ClaudeCode,
             help_license_section: HelpLicenseSection::Notice,
             last_licenses_export: None,
@@ -3581,6 +3637,7 @@ impl VersyxDeskWorkbench {
             host_modal_ssh_use_known_hosts: true,
             host_modal_ssh_has_saved_password: false,
             host_modal_ssh_has_saved_key_passphrase: false,
+            host_modal_ssh_has_saved_private_key_pem: false,
             host_modal_ssh_orig_jump_host: None,
             host_modal_ssh_probing: false,
             host_modal_ssh_probe_status: None,
@@ -3819,6 +3876,7 @@ impl VersyxDeskWorkbench {
             last_seen_approvals_rev: SESSION_MANAGER.approvals_revision(),
             last_seen_fleet_rev: FLEET_DISPATCHER.revision(),
             last_seen_watchers_rev: REGION_WATCHER_MANAGER.revision(),
+            last_seen_companion_rev: COMPANION_BRIDGE.revision(),
             last_seen_coop_rev: 0,
             active_host_cache_id: None,
             last_rendered_countdown_secs: None,
@@ -4639,6 +4697,37 @@ impl VersyxDeskWorkbench {
                     && this.vault_status.locked
                 {
                     this.trigger_vault_unlock_passphrase(window, cx);
+                }
+            },
+        )
+        .detach();
+
+        // IME-safe Enter handlers for Mobile Companion Bridge inputs
+        cx.subscribe_in(
+            &wb.companion_port_input,
+            window,
+            |this, ent, evt: &InputEvent, window, cx| {
+                if matches!(evt, InputEvent::PressEnter { .. })
+                    && !ent.read(cx).is_composing()
+                    && this.vault_modal_open
+                    && this.vault_modal_tab == VaultModalTab::MobileCompanion
+                {
+                    this.companion_apply_network(window, cx);
+                }
+            },
+        )
+        .detach();
+
+        cx.subscribe_in(
+            &wb.companion_device_label_input,
+            window,
+            |this, ent, evt: &InputEvent, window, cx| {
+                if matches!(evt, InputEvent::PressEnter { .. })
+                    && !ent.read(cx).is_composing()
+                    && this.vault_modal_open
+                    && this.vault_modal_tab == VaultModalTab::MobileCompanion
+                {
+                    this.companion_generate_qr(window, cx);
                 }
             },
         )
@@ -6517,6 +6606,18 @@ impl VersyxDeskWorkbench {
         set_ph(
             &self.backup_import_passphrase_input,
             i18n::t(lang, MsgKey::StatePhBackupImportPass).into_owned(),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.companion_port_input,
+            i18n::t(lang, MsgKey::ModalCompanionPortPlaceholder).into_owned(),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.companion_device_label_input,
+            i18n::t(lang, MsgKey::ModalCompanionDevicePlaceholder).into_owned(),
             window,
             cx,
         );
@@ -8657,6 +8758,17 @@ impl VersyxDeskWorkbench {
                 changed = true;
             }
         }
+        let cur_companion_rev = COMPANION_BRIDGE.revision();
+        if cur_companion_rev != self.last_seen_companion_rev {
+            self.last_seen_companion_rev = cur_companion_rev;
+            let next_status = COMPANION_BRIDGE.status();
+            let next_cfg = CONFIG_STORE.get_sanitized_companion_bridge_config();
+            if next_status != self.companion_status || next_cfg != self.companion_config {
+                self.companion_status = next_status;
+                self.companion_config = next_cfg;
+                changed = true;
+            }
+        }
         if self.threads_loaded {
             let cur_threads_rev = THREAD_STORE.revision();
             if cur_threads_rev != self.last_seen_threads_rev {
@@ -9419,6 +9531,9 @@ impl VersyxDeskWorkbench {
         self.all_session_leases = SESSION_MANAGER.list_coop_lease_holders();
         let _ = self.reconcile_takeover_states();
         self.sanitized_config = CONFIG_STORE.get_sanitized_config();
+        self.companion_config = self.sanitized_config.companion_bridge.clone();
+        self.companion_status = COMPANION_BRIDGE.status();
+        self.last_seen_companion_rev = COMPANION_BRIDGE.revision();
         self.prune_mission_control_state();
         self.agent_ui_automation = self.sanitized_config.agent.ui_automation_for_agent;
         self.last_seen_agent_rev = AGENT_RUNNER.revision();
@@ -13486,6 +13601,7 @@ impl VersyxDeskWorkbench {
         self.host_modal_ssh_use_known_hosts = true;
         self.host_modal_ssh_has_saved_password = false;
         self.host_modal_ssh_has_saved_key_passphrase = false;
+        self.host_modal_ssh_has_saved_private_key_pem = false;
         self.host_modal_ssh_orig_jump_host = None;
         self.host_modal_ssh_probe_status = None;
         self.cancel_ssh_host_key_probe();
@@ -13825,6 +13941,7 @@ impl VersyxDeskWorkbench {
         self.host_modal_ssh_use_known_hosts = true;
         self.host_modal_ssh_has_saved_password = false;
         self.host_modal_ssh_has_saved_key_passphrase = false;
+        self.host_modal_ssh_has_saved_private_key_pem = false;
         self.host_modal_ssh_orig_jump_host = None;
         self.host_modal_ssh_probe_status = None;
         self.cancel_ssh_host_key_probe();
@@ -14009,6 +14126,8 @@ impl VersyxDeskWorkbench {
                 ssh.password.as_deref().is_some_and(|s| !s.is_empty());
             self.host_modal_ssh_has_saved_key_passphrase =
                 ssh.key_passphrase.as_deref().is_some_and(|s| !s.is_empty());
+            self.host_modal_ssh_has_saved_private_key_pem =
+                ssh.private_key_pem.as_deref().is_some_and(|s| !s.is_empty());
             self.host_modal_ssh_orig_jump_host = Some(ssh.jump_host.clone());
             set(&self.host_modal_inputs.ssh_jump_host, ssh.jump_host, window, cx);
             set(
@@ -14067,6 +14186,7 @@ impl VersyxDeskWorkbench {
             self.host_modal_ssh_use_known_hosts = true;
             self.host_modal_ssh_has_saved_password = false;
             self.host_modal_ssh_has_saved_key_passphrase = false;
+            self.host_modal_ssh_has_saved_private_key_pem = false;
             self.host_modal_ssh_orig_jump_host = None;
             set(&self.host_modal_inputs.ssh_jump_host, String::new(), window, cx);
             set(&self.host_modal_inputs.ssh_jump_port, "22".to_string(), window, cx);
@@ -14299,6 +14419,13 @@ impl VersyxDeskWorkbench {
                         }
                     }
                 };
+                let jump_host_changed_on_edit = self
+                    .host_modal_ssh_orig_jump_host
+                    .as_deref()
+                    .is_some_and(|orig| !orig.trim().eq_ignore_ascii_case(&jump_host));
+                let has_usable_saved_ssh_pem = self.host_modal_edit_id.is_some()
+                    && self.host_modal_ssh_has_saved_private_key_pem
+                    && !jump_host_changed_on_edit;
                 if enabled {
                     let lang = self.resolved_language;
                     if jump_host.is_empty()
@@ -14329,6 +14456,7 @@ impl VersyxDeskWorkbench {
                     }
                     if self.host_modal_ssh_auth_method == SshAuthMethod::PrivateKey
                         && key_path.is_empty()
+                        && !has_usable_saved_ssh_pem
                     {
                         self.host_modal_error = Some(
                             i18n::t(lang, MsgKey::StateErrSshPrivateKeyRequired).into_owned(),
@@ -14353,10 +14481,6 @@ impl VersyxDeskWorkbench {
                         }
                     }
                 };
-                let jump_host_changed_on_edit = self
-                    .host_modal_ssh_orig_jump_host
-                    .as_deref()
-                    .is_some_and(|orig| !orig.trim().eq_ignore_ascii_case(&jump_host));
                 let ssh_kp_raw = get(&self.host_modal_inputs.ssh_key_passphrase, cx);
                 let key_passphrase = if ssh_kp_raw.is_empty() && self.host_modal_edit_id.is_some() {
                     if jump_host_changed_on_edit {
@@ -14400,6 +14524,15 @@ impl VersyxDeskWorkbench {
                 } else {
                     Some(ssh_pw_raw)
                 };
+                let private_key_pem = if self.host_modal_edit_id.is_some() {
+                    if jump_host_changed_on_edit {
+                        Some(String::new())
+                    } else {
+                        Some("__UNCHANGED__".to_string())
+                    }
+                } else {
+                    None
+                };
                 Some(SshTunnelConfig {
                     enabled,
                     jump_host,
@@ -14407,6 +14540,7 @@ impl VersyxDeskWorkbench {
                     username,
                     auth_method: self.host_modal_ssh_auth_method,
                     private_key_path: (!key_path.is_empty()).then_some(key_path),
+                    private_key_pem,
                     key_passphrase,
                     password: ssh_password,
                     pinned_host_key_sha256,
@@ -24610,8 +24744,21 @@ impl VersyxDeskWorkbench {
             .update(cx, |inp, cx| inp.set_value("", window, cx));
         self.vault_modal_tab = tab;
         self.vault_modal_open = true;
+        self.companion_action_gen = self.companion_action_gen.wrapping_add(1);
+        self.companion_busy = false;
+        self.companion_status = COMPANION_BRIDGE.status();
+        self.last_seen_companion_rev = COMPANION_BRIDGE.revision();
+        self.companion_config = CONFIG_STORE.get_sanitized_companion_bridge_config();
+        self.companion_draft_bind = self.companion_config.bind.clone();
+        let companion_port_str = self.companion_config.port.to_string();
+        self.companion_port_input
+            .update(cx, |inp, cx| inp.set_value(companion_port_str, window, cx));
+        self.companion_device_label_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
+        self.companion_clear_transient_state();
         self.sync_keyboard_grab_arming(window);
         self.probe_windows_hello_async(cx);
+        self.refresh_companion_tab_data_async(cx);
         cx.notify();
     }
 
@@ -24623,6 +24770,9 @@ impl VersyxDeskWorkbench {
             self.backup_import_error = None;
             self.backup_import_preview = None;
             self.backup_import_path = None;
+            self.companion_action_gen = self.companion_action_gen.wrapping_add(1);
+            self.companion_busy = false;
+            self.companion_clear_transient_state();
             self.vault_new_passphrase_input
                 .update(cx, |inp, cx| inp.set_value("", window, cx));
             self.vault_confirm_passphrase_input
@@ -24632,6 +24782,8 @@ impl VersyxDeskWorkbench {
             self.backup_export_confirm_input
                 .update(cx, |inp, cx| inp.set_value("", window, cx));
             self.backup_import_passphrase_input
+                .update(cx, |inp, cx| inp.set_value("", window, cx));
+            self.companion_device_label_input
                 .update(cx, |inp, cx| inp.set_value("", window, cx));
             self.restore_viewport_focus_if_unblocked(window, cx);
             cx.notify();
@@ -24666,6 +24818,8 @@ impl VersyxDeskWorkbench {
         self.backup_export_confirm_input
             .update(cx, |inp, cx| inp.set_value("", window, cx));
         self.backup_import_passphrase_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
+        self.companion_device_label_input
             .update(cx, |inp, cx| inp.set_value("", window, cx));
         self.command_palette_input
             .update(cx, |inp, cx| inp.set_value("", window, cx));
@@ -24726,6 +24880,9 @@ impl VersyxDeskWorkbench {
         self.host_reachability.clear();
         self.help_drawer_open = false;
         self.vault_modal_open = false;
+        self.companion_busy = false;
+        self.companion_clear_transient_state();
+        self.companion_action_gen = self.companion_action_gen.wrapping_add(1);
         self.host_modal_open = false;
         self.update_modal_open = false;
         self.dvr_zoom_open = false;
@@ -24879,6 +25036,20 @@ impl VersyxDeskWorkbench {
         let unlocked_ui = CONFIG_STORE.get_ui_preferences();
         self.apply_language_state(unlocked_ui.language, window, cx);
         self.refresh_all_snapshots(cx);
+        if self.companion_config.enabled && self.companion_config.port != self.server_port {
+            let rt = self.tokio_rt.clone();
+            let weak = cx.entity().downgrade();
+            cx.spawn(async move |_, cx| {
+                let status = rt.spawn(async { COMPANION_BRIDGE.sync_with_config().await }).await;
+                if let Ok(status) = status {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.companion_status = status;
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
         if self.probe_host_reachability && self.active_session.is_none() {
             self.refresh_host_reachability_async(false, cx);
         }
@@ -25500,6 +25671,538 @@ impl VersyxDeskWorkbench {
                     }
                     cx.notify();
                 });
+            });
+        })
+        .detach();
+    }
+
+    // ==================== Mobile AI Co-Pilot Companion Bridge ====================
+
+    pub(crate) fn companion_clear_transient_state(&mut self) {
+        self.companion_qr_matrix = None;
+        self.companion_qr_uri = None;
+        self.companion_qr_device_label = None;
+        self.companion_error = None;
+        self.companion_rotate_armed = false;
+        self.companion_revoke_armed_id = None;
+        self.companion_revoke_all_armed = false;
+    }
+
+    /// Loads available host LAN/Tailscale pairing addresses and ensures the Companion TLS 1.3
+    /// certificate fingerprint is loaded off the UI thread.
+    pub fn refresh_companion_tab_data_async(&mut self, cx: &mut Context<Self>) {
+        let rt = self.tokio_rt.clone();
+        let weak = cx.entity().downgrade();
+        let probe_port = self.companion_config.port;
+        cx.spawn(async move |_, cx| {
+            let (addrs, fp_res) = rt
+                .spawn_blocking(move || {
+                    let probe_addr =
+                        std::net::SocketAddr::from(([0, 0, 0, 0], probe_port));
+                    let addrs = enumerate_host_pairing_addresses(probe_addr);
+                    let fp = COMPANION_BRIDGE.ensure_cert_fingerprint();
+                    (addrs, fp)
+                })
+                .await
+                .unwrap_or_else(|e| (Vec::new(), Err(e.to_string())));
+
+            let _ = weak.update(cx, |this, cx| {
+                this.companion_pairing_addresses = addrs;
+                if this.companion_selected_qr_ip.as_deref().is_none_or(|sel| {
+                    !this
+                        .companion_pairing_addresses
+                        .iter()
+                        .any(|a| a.ip == sel)
+                }) {
+                    this.companion_selected_qr_ip = this
+                        .companion_pairing_addresses
+                        .iter()
+                        .find(|a| a.kind == PairingAddressKind::Tailscale)
+                        .or_else(|| {
+                            this.companion_pairing_addresses
+                                .iter()
+                                .find(|a| a.kind == PairingAddressKind::Lan)
+                        })
+                        .or_else(|| this.companion_pairing_addresses.first())
+                        .map(|a| a.ip.clone());
+                }
+                this.companion_status = COMPANION_BRIDGE.status();
+                this.companion_config = CONFIG_STORE.get_sanitized_companion_bridge_config();
+                if let Err(err) = fp_res
+                    && this.companion_error.is_none()
+                {
+                    this.companion_error = Some(err);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn companion_toggle_enabled(&mut self, cx: &mut Context<Self>) {
+        if self.companion_busy || self.vault_status.locked {
+            return;
+        }
+        let lang = self.resolved_language;
+        let next_enabled = !self.companion_config.enabled;
+        if next_enabled && self.companion_config.port == self.server_port {
+            let msg = i18n::t(lang, MsgKey::ToastCompanionInvalidPort).into_owned();
+            self.companion_error = Some(msg.clone());
+            self.show_toast(msg, "warning", cx);
+            cx.notify();
+            return;
+        }
+        self.companion_busy = true;
+        self.companion_error = None;
+        self.companion_rotate_armed = false;
+        self.companion_revoke_armed_id = None;
+        self.companion_revoke_all_armed = false;
+        self.companion_action_gen = self.companion_action_gen.wrapping_add(1);
+        let my_gen = self.companion_action_gen;
+        let rt = self.tokio_rt.clone();
+        let weak = cx.entity().downgrade();
+        cx.notify();
+
+        let saved_bind = if self.companion_draft_bind.is_empty() {
+            self.companion_config.bind.clone()
+        } else {
+            self.companion_draft_bind.clone()
+        };
+        let saved_port = self.companion_config.port;
+        cx.spawn(async move |_, cx| {
+            let outcome = rt
+                .spawn(async move {
+                    let save_res = tokio::task::spawn_blocking(move || {
+                        CONFIG_STORE.set_companion_bridge_settings(
+                            next_enabled,
+                            &saved_bind,
+                            saved_port,
+                        )
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?;
+                    save_res?;
+                    let status = COMPANION_BRIDGE.sync_with_config().await;
+                    let cfg = CONFIG_STORE.get_sanitized_companion_bridge_config();
+                    Ok::<_, String>((status, cfg))
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+
+            let _ = weak.update(cx, |this, cx| {
+                if this.companion_action_gen != my_gen {
+                    return;
+                }
+                this.companion_busy = false;
+                match outcome {
+                    Ok((status, cfg)) => {
+                        this.companion_error = status.last_error.clone();
+                        this.companion_status = status;
+                        this.companion_draft_bind = cfg.bind.clone();
+                        this.companion_config = cfg;
+                        if !this.companion_config.enabled {
+                            this.companion_qr_matrix = None;
+                            this.companion_qr_uri = None;
+                            this.companion_qr_device_label = None;
+                        }
+                    }
+                    Err(err) => {
+                        this.companion_error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn companion_select_bind(
+        &mut self,
+        bind: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.companion_busy || self.vault_status.locked {
+            return;
+        }
+        if self.companion_config.bind == bind && self.companion_draft_bind == bind {
+            return;
+        }
+        self.companion_draft_bind = bind;
+        self.companion_error = None;
+        self.companion_rotate_armed = false;
+        self.companion_revoke_armed_id = None;
+        self.companion_revoke_all_armed = false;
+        self.companion_apply_network(window, cx);
+    }
+
+    pub fn companion_apply_network(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.companion_busy || self.vault_status.locked {
+            return;
+        }
+        let lang = self.resolved_language;
+        let port_raw = self.companion_port_input.read(cx).value().trim().to_string();
+        let parsed_port = port_raw.parse::<u16>().ok();
+        let Some(port) = parsed_port.filter(|&p| p >= 1024 && p != self.server_port) else {
+            let msg = i18n::t(lang, MsgKey::ToastCompanionInvalidPort).into_owned();
+            self.companion_error = Some(msg.clone());
+            self.show_toast(msg, "warning", cx);
+            cx.notify();
+            return;
+        };
+
+        let bind = self.companion_draft_bind.clone();
+        self.companion_busy = true;
+        self.companion_error = None;
+        self.companion_rotate_armed = false;
+        self.companion_revoke_armed_id = None;
+        self.companion_revoke_all_armed = false;
+        self.companion_qr_matrix = None;
+        self.companion_qr_uri = None;
+        self.companion_qr_device_label = None;
+        self.companion_action_gen = self.companion_action_gen.wrapping_add(1);
+        let my_gen = self.companion_action_gen;
+        let rt = self.tokio_rt.clone();
+        let weak = cx.entity().downgrade();
+        let win_handle = window.window_handle();
+        cx.notify();
+
+        let saved_enabled = self.companion_config.enabled;
+        cx.spawn(async move |_, cx| {
+            let outcome = rt
+                .spawn(async move {
+                    let save_res = tokio::task::spawn_blocking(move || {
+                        CONFIG_STORE.set_companion_bridge_settings(saved_enabled, &bind, port)
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?;
+                    save_res?;
+                    let status = COMPANION_BRIDGE.sync_with_config().await;
+                    let cfg = CONFIG_STORE.get_sanitized_companion_bridge_config();
+                    Ok::<_, String>((status, cfg))
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+
+            let _ = cx.update_window(win_handle, |_, window, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    if this.companion_action_gen != my_gen {
+                        return;
+                    }
+                    this.companion_busy = false;
+                    if !this.vault_modal_open || this.vault_status.locked {
+                        return;
+                    }
+                    match outcome {
+                        Ok((status, cfg)) => {
+                            this.companion_error = status.last_error.clone();
+                            this.companion_status = status;
+                            this.companion_draft_bind = cfg.bind.clone();
+                            let port_str = cfg.port.to_string();
+                            this.companion_config = cfg;
+                            this.companion_port_input
+                                .update(cx, |inp, cx| inp.set_value(port_str, window, cx));
+                        }
+                        Err(err) => {
+                            this.companion_error = Some(err);
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
+    pub fn companion_copy_fingerprint(&mut self, cx: &mut Context<Self>) {
+        if let Some(fp) = self.companion_status.cert_sha256_colon.clone() {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(fp));
+            let msg = i18n::t(self.resolved_language, MsgKey::CommonCopied).into_owned();
+            self.show_toast(msg, "success", cx);
+        }
+    }
+
+    pub fn companion_rotate_certificate(&mut self, cx: &mut Context<Self>) {
+        if self.companion_busy || self.vault_status.locked {
+            return;
+        }
+        if !self.companion_rotate_armed {
+            self.companion_rotate_armed = true;
+            self.companion_revoke_armed_id = None;
+            self.companion_revoke_all_armed = false;
+            cx.notify();
+            return;
+        }
+        self.companion_rotate_armed = false;
+        self.companion_busy = true;
+        self.companion_error = None;
+        self.companion_qr_matrix = None;
+        self.companion_qr_uri = None;
+        self.companion_qr_device_label = None;
+        self.companion_action_gen = self.companion_action_gen.wrapping_add(1);
+        let my_gen = self.companion_action_gen;
+        let rt = self.tokio_rt.clone();
+        let weak = cx.entity().downgrade();
+        cx.notify();
+
+        cx.spawn(async move |_, cx| {
+            let outcome = rt
+                .spawn(async move { COMPANION_BRIDGE.rotate_certificate().await })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+
+            let _ = weak.update(cx, |this, cx| {
+                if this.companion_action_gen != my_gen {
+                    return;
+                }
+                this.companion_busy = false;
+                match outcome {
+                    Ok(status) => {
+                        this.companion_error = status.last_error.clone();
+                        this.companion_status = status;
+                        let msg = i18n::t(
+                            this.resolved_language,
+                            MsgKey::ToastCompanionCertRotated,
+                        )
+                        .into_owned();
+                        this.show_toast(msg, "success", cx);
+                    }
+                    Err(err) => {
+                        this.companion_error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn companion_select_qr_address(&mut self, ip: String, cx: &mut Context<Self>) {
+        self.companion_selected_qr_ip = Some(ip);
+        cx.notify();
+    }
+
+    pub fn companion_generate_qr(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.companion_busy || self.vault_status.locked {
+            return;
+        }
+        let raw_label = self
+            .companion_device_label_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let label = if raw_label.is_empty() {
+            "Mobile Device".to_string()
+        } else {
+            raw_label
+        };
+
+        let saved_bind = self.companion_config.bind.clone();
+        let pairing_host = if saved_bind == "127.0.0.1" || saved_bind == "::1" {
+            saved_bind.clone()
+        } else if saved_bind == "0.0.0.0" || saved_bind == "::" {
+            self.companion_selected_qr_ip
+                .clone()
+                .or_else(|| {
+                    self.companion_pairing_addresses
+                        .iter()
+                        .find(|a| a.kind == PairingAddressKind::Tailscale)
+                        .or_else(|| {
+                            self.companion_pairing_addresses
+                                .iter()
+                                .find(|a| a.kind == PairingAddressKind::Lan)
+                        })
+                        .map(|a| a.ip.clone())
+                })
+                .unwrap_or_else(|| "127.0.0.1".to_string())
+        } else {
+            saved_bind.clone()
+        };
+
+        self.companion_busy = true;
+        self.companion_error = None;
+        self.companion_rotate_armed = false;
+        self.companion_revoke_armed_id = None;
+        self.companion_revoke_all_armed = false;
+        self.companion_action_gen = self.companion_action_gen.wrapping_add(1);
+        let my_gen = self.companion_action_gen;
+        let rt = self.tokio_rt.clone();
+        let weak = cx.entity().downgrade();
+        let win_handle = window.window_handle();
+        cx.notify();
+
+        cx.spawn(async move |_, cx| {
+            let outcome = rt
+                .spawn_blocking(move || {
+                    let (info, uri) = COMPANION_BRIDGE.pair_new_device(&label, &pairing_host)?;
+                    let matrix = encode_qr_matrix(uri.as_str())?;
+                    let status = COMPANION_BRIDGE.status();
+                    let cfg = CONFIG_STORE.get_sanitized_companion_bridge_config();
+                    Ok::<_, String>((info, uri, Arc::new(matrix), status, cfg))
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+
+            let _ = cx.update_window(win_handle, |_, window, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    if this.companion_action_gen != my_gen {
+                        return;
+                    }
+                    this.companion_busy = false;
+                    if !this.vault_modal_open || this.vault_status.locked {
+                        return;
+                    }
+                    match outcome {
+                        Ok((info, uri, matrix, status, cfg)) => {
+                            this.companion_qr_device_label = Some(info.label);
+                            this.companion_qr_uri = Some(uri);
+                            this.companion_qr_matrix = Some(matrix);
+                            this.companion_status = status;
+                            this.companion_config = cfg;
+                            this.companion_device_label_input
+                                .update(cx, |inp, cx| inp.set_value("", window, cx));
+                        }
+                        Err(err) => {
+                            this.companion_error = Some(err);
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
+    pub fn companion_copy_qr_uri(&mut self, cx: &mut Context<Self>) {
+        if let Some(ref uri) = self.companion_qr_uri {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(uri.as_str().to_string()));
+            let msg = i18n::t(self.resolved_language, MsgKey::ToastCompanionCopied).into_owned();
+            self.show_toast(msg, "success", cx);
+        }
+    }
+
+    pub fn companion_clear_qr(&mut self, cx: &mut Context<Self>) {
+        self.companion_qr_matrix = None;
+        self.companion_qr_uri = None;
+        self.companion_qr_device_label = None;
+        cx.notify();
+    }
+
+    pub fn companion_revoke_device(&mut self, device_id: String, cx: &mut Context<Self>) {
+        if self.companion_busy || self.vault_status.locked {
+            return;
+        }
+        if self.companion_revoke_armed_id.as_deref() != Some(device_id.as_str()) {
+            self.companion_revoke_armed_id = Some(device_id);
+            self.companion_rotate_armed = false;
+            self.companion_revoke_all_armed = false;
+            cx.notify();
+            return;
+        }
+        self.companion_revoke_armed_id = None;
+        self.companion_busy = true;
+        self.companion_error = None;
+        self.companion_action_gen = self.companion_action_gen.wrapping_add(1);
+        let my_gen = self.companion_action_gen;
+        let rt = self.tokio_rt.clone();
+        let weak = cx.entity().downgrade();
+        cx.notify();
+
+        cx.spawn(async move |_, cx| {
+            let outcome = rt
+                .spawn_blocking(move || {
+                    COMPANION_BRIDGE.revoke_device(&device_id)?;
+                    let status = COMPANION_BRIDGE.status();
+                    let cfg = CONFIG_STORE.get_sanitized_companion_bridge_config();
+                    Ok::<_, String>((status, cfg))
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+
+            let _ = weak.update(cx, |this, cx| {
+                if this.companion_action_gen != my_gen {
+                    return;
+                }
+                this.companion_busy = false;
+                match outcome {
+                    Ok((status, cfg)) => {
+                        this.companion_status = status;
+                        this.companion_config = cfg;
+                        this.companion_qr_matrix = None;
+                        this.companion_qr_uri = None;
+                        this.companion_qr_device_label = None;
+                        let msg =
+                            i18n::t(this.resolved_language, MsgKey::ToastCompanionRevoked)
+                                .into_owned();
+                        this.show_toast(msg, "success", cx);
+                    }
+                    Err(err) => {
+                        this.companion_error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn companion_revoke_all(&mut self, cx: &mut Context<Self>) {
+        if self.companion_busy || self.vault_status.locked {
+            return;
+        }
+        if !self.companion_revoke_all_armed {
+            self.companion_revoke_all_armed = true;
+            self.companion_rotate_armed = false;
+            self.companion_revoke_armed_id = None;
+            cx.notify();
+            return;
+        }
+        self.companion_revoke_all_armed = false;
+        self.companion_busy = true;
+        self.companion_error = None;
+        self.companion_qr_matrix = None;
+        self.companion_qr_uri = None;
+        self.companion_qr_device_label = None;
+        self.companion_action_gen = self.companion_action_gen.wrapping_add(1);
+        let my_gen = self.companion_action_gen;
+        let rt = self.tokio_rt.clone();
+        let weak = cx.entity().downgrade();
+        cx.notify();
+
+        cx.spawn(async move |_, cx| {
+            let outcome = rt
+                .spawn_blocking(|| {
+                    COMPANION_BRIDGE.revoke_all_devices()?;
+                    let status = COMPANION_BRIDGE.status();
+                    let cfg = CONFIG_STORE.get_sanitized_companion_bridge_config();
+                    Ok::<_, String>((status, cfg))
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+
+            let _ = weak.update(cx, |this, cx| {
+                if this.companion_action_gen != my_gen {
+                    return;
+                }
+                this.companion_busy = false;
+                match outcome {
+                    Ok((status, cfg)) => {
+                        this.companion_status = status;
+                        this.companion_config = cfg;
+                        this.companion_qr_matrix = None;
+                        this.companion_qr_uri = None;
+                        this.companion_qr_device_label = None;
+                        let msg =
+                            i18n::t(this.resolved_language, MsgKey::ToastCompanionRevoked)
+                                .into_owned();
+                        this.show_toast(msg, "success", cx);
+                    }
+                    Err(err) => {
+                        this.companion_error = Some(err);
+                    }
+                }
+                cx.notify();
             });
         })
         .detach();

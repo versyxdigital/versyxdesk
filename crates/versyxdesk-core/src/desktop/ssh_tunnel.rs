@@ -36,7 +36,7 @@ use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
 const SSH_DUPLEX_BUFFER_BYTES: usize = 256 * 1024;
-const MAX_SSH_PRIVATE_KEY_BYTES: u64 = 1024 * 1024; // 1 MiB
+pub const MAX_SSH_PRIVATE_KEY_BYTES: u64 = 1024 * 1024; // 1 MiB
 const MAX_KNOWN_HOSTS_BYTES: u64 = 4 * 1024 * 1024; // 4 MiB
 
 /// Result of probing an SSH jump host's presented host key (without authenticating).
@@ -576,6 +576,28 @@ fn expand_tilde_path(raw: &str) -> PathBuf {
     PathBuf::from(trimmed)
 }
 
+/// Safely decodes an in-memory OpenSSH/PEM/PKCS#8/PPK private key string (e.g. loaded from iOS
+/// Keychain or Android Keystore) while enforcing the 1 MiB ceiling and zeroizing temporary copies.
+pub fn decode_ssh_private_key_pem(
+    raw_pem: &str,
+    passphrase: Option<&str>,
+) -> Result<russh::keys::PrivateKey, String> {
+    if raw_pem.trim().is_empty() {
+        return Err("SSH private key PEM is empty.".into());
+    }
+    if raw_pem.len() as u64 > MAX_SSH_PRIVATE_KEY_BYTES {
+        return Err("SSH private key exceeds maximum supported size (1 MiB).".into());
+    }
+    let key_text = Zeroizing::new(raw_pem.to_string());
+    let pass_opt = passphrase.filter(|p| !p.is_empty());
+    russh::keys::decode_secret_key(&key_text, pass_opt).map_err(|err| match err {
+        russh::keys::Error::KeyIsEncrypted => {
+            "SSH private key is encrypted — enter the key passphrase.".to_string()
+        }
+        other => format!("Invalid SSH private key or wrong key passphrase: {other}"),
+    })
+}
+
 /// Safely loads and decodes an OpenSSH/PEM/PKCS#8/PPK private key file, rejecting symlinks,
 /// NTFS junctions, non-regular files, and oversized files (> 1 MiB).
 pub fn load_ssh_private_key_safe(
@@ -618,13 +640,7 @@ pub fn load_ssh_private_key_safe(
         String::from_utf8(std::mem::take(&mut *raw_bytes))
             .map_err(|_| "SSH private key file is not valid UTF-8 PEM/OpenSSH text.".to_string())?,
     );
-    let pass_opt = passphrase.filter(|p| !p.is_empty());
-    russh::keys::decode_secret_key(&key_text, pass_opt).map_err(|err| match err {
-        russh::keys::Error::KeyIsEncrypted => {
-            "SSH private key is encrypted — enter the key passphrase.".to_string()
-        }
-        other => format!("Invalid SSH private key or wrong key passphrase: {other}"),
-    })
+    decode_ssh_private_key_pem(&key_text, passphrase)
 }
 
 struct VerifiedSshClientHandler {
@@ -872,13 +888,20 @@ pub async fn open_ssh_tunnel_with_known_hosts(
     // Load private key off the async executor before initiating network handshake.
     let loaded_key = match ssh_cfg.auth_method {
         SshAuthMethod::PrivateKey => {
+            let key_pem = ssh_cfg
+                .private_key_pem
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| Zeroizing::new(s.to_string()));
             let key_path = ssh_cfg.private_key_path.clone().unwrap_or_default();
-            let key_pass = ssh_cfg
-                .key_passphrase
-                .clone()
-                .map(Zeroizing::new);
+            let key_pass = ssh_cfg.key_passphrase.clone().map(Zeroizing::new);
             let key = tokio::task::spawn_blocking(move || {
-                load_ssh_private_key_safe(&key_path, key_pass.as_deref().map(String::as_str))
+                let pass = key_pass.as_deref().map(String::as_str);
+                if let Some(pem) = key_pem {
+                    decode_ssh_private_key_pem(pem.as_str(), pass)
+                } else {
+                    load_ssh_private_key_safe(&key_path, pass)
+                }
             })
             .await
             .map_err(|e| format!("SSH key loader worker failed: {e}"))??;
@@ -1182,5 +1205,32 @@ mod tests {
         assert!(err.contains("not found") || err.contains("inaccessible"), "got: {err}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decode_private_key_pem_handles_plain_encrypted_empty_and_oversized() {
+        let mut rng = russh::keys::key::safe_rng();
+        let priv_key =
+            russh::keys::PrivateKey::random(&mut rng, russh::keys::Algorithm::Ed25519).unwrap();
+        let pem = priv_key
+            .to_openssh(russh::keys::ssh_key::LineEnding::LF)
+            .unwrap();
+        let decoded = decode_ssh_private_key_pem(pem.as_str(), None).unwrap();
+        assert_eq!(decoded.public_key(), priv_key.public_key());
+
+        let encrypted = priv_key.encrypt(&mut rng, "mobile-pass-123").unwrap();
+        let enc_pem = encrypted
+            .to_openssh(russh::keys::ssh_key::LineEnding::LF)
+            .unwrap();
+        let err_missing_pass = decode_ssh_private_key_pem(enc_pem.as_str(), None).unwrap_err();
+        assert!(err_missing_pass.contains("encrypted"), "got: {err_missing_pass}");
+        let decoded_enc =
+            decode_ssh_private_key_pem(enc_pem.as_str(), Some("mobile-pass-123")).unwrap();
+        assert_eq!(decoded_enc.public_key(), priv_key.public_key());
+
+        assert!(decode_ssh_private_key_pem("   ", None).is_err());
+        let huge = "A".repeat((MAX_SSH_PRIVATE_KEY_BYTES as usize) + 16);
+        let err_huge = decode_ssh_private_key_pem(&huge, None).unwrap_err();
+        assert!(err_huge.contains("maximum supported size"), "got: {err_huge}");
     }
 }

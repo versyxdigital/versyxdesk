@@ -1,0 +1,42 @@
+[package]
+name = "versyxdesk-mobile-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Cross-platform UniFFI mobile SDK for VersyxDesk iOS and Android clients"
+
+[lib]
+name = "versyxdesk_mobile_core"
+crate-type = ["lib", "cdylib", "staticlib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["cli"]
+
+[features]
+default = []
+cli = ["uniffi/cli"]
+
+[dependencies]
+versyxdesk-core = { path = "../versyxdesk-core", default-features = false }
+uniffi = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+zeroize = { workspace = true }
+chrono = { workspace = true }
+rand = { workspace = true }
+
+[dev-dependencies]
+# Integration tests spin up real in-process TLS 1.3 / QUIC Native v2, Direct VNC, and Companion Bridge servers.
+versyxdesk-core = { path = "../versyxdesk-core" }
+tokio-rustls = { workspace = true }
+quinn = { workspace = true }
+rcgen = { workspace = true }
+rustls = { workspace = true }
+rustls-pki-types = { workspace = true }

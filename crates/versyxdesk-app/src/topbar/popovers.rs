@@ -4556,7 +4556,71 @@ fn render_help_popover(
         ));
     }
 
-    menu.child(div().w_full().h(px(1.)).my(px(4.)).bg(theme::chrome_divider()))
+    let companion_connected = if wb.vault_status.locked {
+        0
+    } else {
+        wb.companion_status.connected_device_ids.len()
+    };
+
+    menu.when(companion_connected > 0, |m| {
+        let active_label = i18n::t_plural(
+            lang,
+            MsgKey::TopbarSecurityCompanionActive,
+            companion_connected as u64,
+            &[],
+        );
+        m.child(div().w_full().h(px(1.)).my(px(4.)).bg(theme::chrome_divider()))
+            .child(
+                div()
+                    .id("help-companion-active")
+                    .w_full()
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(theme::RADIUS_SM))
+                    .bg(theme::chrome_status_positive_bg())
+                    .border_1()
+                    .border_color(theme::signal_live_border())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .cursor_pointer()
+                    .hover(|s| s.opacity(0.9))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        dispatch_command(this, ChromeCommandId::OpenMobileCompanion, None, window, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .size(px(7.))
+                                    .rounded_full()
+                                    .bg(theme::signal_live()),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(11.5))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme::chrome_status_positive())
+                                    .child(active_label),
+                            ),
+                    )
+                    .child(
+                        Icon::new(VersyxIcon::QrCode)
+                            .size(px(13.))
+                            .text_color(theme::chrome_status_positive()),
+                    ),
+            )
+    })
+    .child(div().w_full().h(px(1.)).my(px(4.)).bg(theme::chrome_divider()))
         .child(help_row(
             "help-sandbox",
             HELP_MENU_COMMANDS.len(),

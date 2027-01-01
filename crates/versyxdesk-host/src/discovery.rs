@@ -7,10 +7,10 @@ use std::time::{Duration, Instant};
 use tokio::net::UdpSocket as TokioUdpSocket;
 use tokio::sync::watch;
 use versyxdesk_core::desktop::discovery::{
-    MAX_MDNS_PACKET_BYTES, MDNS_MULTICAST_V4, MDNS_PORT, MdnsServiceRecord,
+    MAX_MDNS_RECV_PACKET_BYTES, MDNS_MULTICAST_V4, MDNS_PORT, MDNS_SERVICE_TYPE, MdnsServiceRecord,
     bind_mdns_multicast_socket, build_mdns_local_hostname, build_mdns_service_announcement,
     cert_fingerprint_prefix16, detect_primary_lan_ipv4, is_discoverable_lan_ipv4,
-    parse_mdns_query_wants_versyxdesk, sanitize_mdns_instance_label,
+    parse_mdns_query_for_host, sanitize_mdns_instance_label,
 };
 
 const MDNS_RECORD_TTL_SECS: u32 = 120;
@@ -133,6 +133,7 @@ async fn run_host_mdns_loop(
 ) {
     let multicast_dest = SocketAddr::V4(SocketAddrV4::new(MDNS_MULTICAST_V4, MDNS_PORT));
     let mut logged_bind_failure = false;
+    let mut logged_no_lan_ip = false;
 
     while !*shutdown_rx.borrow() {
         // 1. Park completely at 0 wakeups/sec while LAN discovery is disabled.
@@ -150,14 +151,33 @@ async fn run_host_mdns_loop(
             continue;
         }
 
-        // 2. Resolve private LAN IPv4; if offline/disconnected, wait passively before retrying.
+        // 2. Resolve private LAN IPv4; if offline/disconnected or bound to a non-LAN IP (e.g.
+        //    Tailscale), log once and wait passively before retrying.
         let Some(lan_ip) = resolve_advertised_lan_ipv4(shared.listen_addr) else {
+            if !logged_no_lan_ip {
+                if !shared.listen_addr.ip().is_unspecified() {
+                    tracing::warn!(
+                        "LAN mDNS discovery is enabled, but host is bound to non-LAN address {} — bind to 0.0.0.0 or a private LAN IPv4 to advertise on Wi-Fi/LAN",
+                        shared.listen_addr
+                    );
+                } else {
+                    tracing::debug!(
+                        "LAN mDNS discovery waiting for an active private LAN IPv4 adapter"
+                    );
+                }
+                logged_no_lan_ip = true;
+            }
             wait_backoff_or_signal(&shared, &mut shutdown_rx, MDNS_RETRY_BACKOFF).await;
             continue;
         };
+        logged_no_lan_ip = false;
         shared.update_connect_ip_if_unspecified(lan_ip);
 
-        let std_sock = match bind_mdns_multicast_socket(Some(lan_ip)) {
+        let std_sock = match bind_mdns_multicast_socket(if shared.listen_addr.ip().is_unspecified() {
+            None
+        } else {
+            Some(lan_ip)
+        }) {
             Ok(s) => s,
             Err(err) => {
                 if !logged_bind_failure {
@@ -198,6 +218,7 @@ async fn run_host_mdns_loop(
             &shared.cert_fp,
             last_quic_advertised,
         );
+        let instance_fqdn = format!("{}.{MDNS_SERVICE_TYPE}", record.instance_name);
         let Ok(mut announce_pkt) = build_mdns_service_announcement(&record, MDNS_RECORD_TTL_SECS) else {
             break;
         };
@@ -260,27 +281,34 @@ async fn run_host_mdns_loop(
                 }
                 recv = sock.recv_from(&mut buf) => {
                     match recv {
-                        Ok((n, src)) if n > 0 && n <= MAX_MDNS_PACKET_BYTES => {
-                            // Intentionally answer only explicit `_versyxdesk._tcp.local.` service
-                            // queries (`wants_service_record`); ignore generic DNS-SD meta-browsing
-                            // (`wants_service_enum`) to minimize unsolicited LAN chatter.
-                            if let Some(qm) = parse_mdns_query_wants_versyxdesk(&buf[..n])
-                                && qm.wants_service_record
+                        Ok((n, src)) if n > 0 && n <= MAX_MDNS_RECV_PACKET_BYTES => {
+                            // Answer `_versyxdesk._tcp.local.` PTR browse queries as well as Apple
+                            // Bonjour / RFC 6762 follow-up SRV/TXT/A resolution queries for this
+                            // host instance, while ignoring generic DNS-SD meta-browsing.
+                            if let Some(qm) = parse_mdns_query_for_host(
+                                &buf[..n],
+                                Some(&instance_fqdn),
+                                Some(&record.hostname_local),
+                            ) && qm.wants_service_record
                             {
-                                // RFC 6762 §5.5: check reply eligibility & rate-limits FIRST so a
-                                // LAN query flood cannot trigger repeated IP-probe syscalls.
-                                let wants_unicast = qm.unicast_requested || src.port() != MDNS_PORT;
-                                let can_reply = if wants_unicast {
-                                    is_allowed_unicast_source(src)
-                                        && last_unicast_reply.is_none_or(|t| {
-                                            t.elapsed() >= MDNS_UNICAST_REPLY_MIN_INTERVAL
-                                        })
-                                } else {
-                                    last_multicast_reply.is_none_or(|t| {
+                                // RFC 6762 §5.4 / §5.5:
+                                // - Ephemeral-port one-shot queries (`src.port() != 5353`) receive
+                                //   strictly unicast replies to private LAN / loopback peers.
+                                // - Port-5353 `QU=1` queries (Apple Bonjour / `mDNSResponder` initial
+                                //   browse) receive BOTH a unicast reply and a rate-limited multicast
+                                //   reply so strict-unicast and multicast-cache-only clients both
+                                //   populate immediately.
+                                let ephemeral_unicast = src.port() != MDNS_PORT;
+                                let send_unicast = (qm.unicast_requested || ephemeral_unicast)
+                                    && is_allowed_unicast_source(src)
+                                    && last_unicast_reply.is_none_or(|t| {
+                                        t.elapsed() >= MDNS_UNICAST_REPLY_MIN_INTERVAL
+                                    });
+                                let send_multicast = !ephemeral_unicast
+                                    && last_multicast_reply.is_none_or(|t| {
                                         t.elapsed() >= MDNS_MULTICAST_REPLY_MIN_INTERVAL
-                                    })
-                                };
-                                if !can_reply {
+                                    });
+                                if !send_unicast && !send_multicast {
                                     continue;
                                 }
 
@@ -303,10 +331,11 @@ async fn run_host_mdns_loop(
                                     }
                                 }
 
-                                if wants_unicast {
+                                if send_unicast {
                                     last_unicast_reply = Some(Instant::now());
                                     let _ = sock.send_to(&announce_pkt, src).await;
-                                } else {
+                                }
+                                if send_multicast {
                                     last_multicast_reply = Some(Instant::now());
                                     let _ = sock.send_to(&announce_pkt, multicast_dest).await;
                                 }

@@ -1,0 +1,597 @@
+name: Mobile Store Release
+
+on:
+  push:
+    tags:
+      - 'mobile-v*'
+      - 'mobile-ios-v*'
+      - 'mobile-android-v*'
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: Target mobile platform(s) to build and package
+        type: choice
+        options:
+          - all
+          - ios
+          - android
+        default: all
+      upload_testflight:
+        description: Upload signed iOS IPA to Apple TestFlight (when App Store Connect secrets are configured)
+        type: boolean
+        default: true
+      play_track:
+        description: Google Play track for signed Android AAB upload (requires GOOGLE_PLAY_SERVICE_ACCOUNT_JSON)
+        type: choice
+        options:
+          - none
+          - internal
+          - alpha
+          - beta
+        default: internal
+      build_number_override:
+        description: Optional explicit positive integer build number / versionCode override
+        type: string
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mobile-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  meta:
+    name: Compute Mobile Release Version & Monotonic Build Number
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.compute.outputs.version }}
+      build_number: ${{ steps.compute.outputs.build_number }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compute version and monotonic build number
+        id: compute
+        env:
+          BUILD_OVERRIDE: ${{ inputs.build_number_override }}
+          RUN_NUM: ${{ github.run_number }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import os, re, sys
+
+          with open("Cargo.toml", "r", encoding="utf-8") as f:
+              toml = f.read()
+          m = re.search(r'\[workspace\.package\][^\[]*?^\s*version\s*=\s*"([^"]+)"', toml, re.M | re.S)
+          if not m:
+              sys.exit("Could not parse [workspace.package].version from Cargo.toml")
+          version = m.group(1).strip()
+          vm = re.match(r'^(\d+)\.(\d+)\.(\d+)', version)
+          if not vm:
+              sys.exit(f"Unsupported SemVer version: {version}")
+
+          event_name = os.environ.get("EVENT_NAME", "")
+          ref_name = os.environ.get("REF_NAME", "")
+          if event_name == "push":
+              valid_prefixes = (
+                  f"mobile-v{version}",
+                  f"mobile-ios-v{version}",
+                  f"mobile-android-v{version}",
+              )
+              if not any(ref_name == p or ref_name.startswith(f"{p}-") for p in valid_prefixes):
+                  sys.exit(
+                      f"Tag '{ref_name}' does not match Cargo.toml workspace version '{version}' "
+                      f"(expected 'mobile-[ios-|android-]v{version}[-*]')."
+                  )
+
+          base_code = int(vm.group(1)) * 10000 + int(vm.group(2)) * 100 + int(vm.group(3))
+
+          override = os.environ.get("BUILD_OVERRIDE", "").strip()
+          if override:
+              if not re.match(r'^[1-9][0-9]*$', override):
+                  sys.exit(f"Invalid build_number_override '{override}' (must be a positive integer).")
+              build_number = int(override)
+          else:
+              run_num = int(os.environ.get("RUN_NUM", "1"))
+              # Monotonic across both version bumps and repeat TestFlight / Play uploads.
+              build_number = base_code * 1000 + run_num
+
+          if build_number > 2100000000:
+              sys.exit(f"Computed build_number {build_number} exceeds Google Play max versionCode (2100000000).")
+
+          print(f"version={version}")
+          print(f"build_number={build_number}")
+          sys.stderr.write(f"Mobile release version={version} build_number={build_number}\n")
+          PY
+
+  ios-testflight:
+    name: iOS Archive, Sign & TestFlight Upload
+    runs-on: xcode-27
+    needs: [meta]
+    if: (github.event_name == 'push' && !startsWith(github.ref_name, 'mobile-android-v')) || inputs.platform == 'all' || inputs.platform == 'ios'
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check Apple signing & App Store Connect secret availability
+        id: secrets_gate
+        env:
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          CERT_B64: ${{ secrets.APPLE_DISTRIBUTION_CERT_P12_BASE64 }}
+          CERT_PASS: ${{ secrets.APPLE_DISTRIBUTION_CERT_PASSWORD }}
+          APP_PROF: ${{ secrets.APPLE_APP_PROVISIONING_PROFILE_BASE64 }}
+          EXT_PROF: ${{ secrets.APPLE_SHARE_EXT_PROVISIONING_PROFILE_BASE64 }}
+          ASC_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          ASC_ISSUER: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          ASC_P8: ${{ secrets.APP_STORE_CONNECT_API_PRIVATE_KEY_P8 }}
+        run: |
+          if [[ -n "$TEAM_ID" && -n "$CERT_B64" && -n "$CERT_PASS" && -n "$APP_PROF" && -n "$EXT_PROF" ]]; then
+            echo "has_signing=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_signing=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [[ -n "$ASC_KEY_ID" && -n "$ASC_ISSUER" && -n "$ASC_P8" ]]; then
+            echo "has_asc=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_asc=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Rust stable toolchain with iOS arm64 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: mobile-release-ios
+
+      - name: Verify cross-platform license audit
+        run: pwsh -File scripts/audit-licenses.ps1 -Check
+
+      - name: Install XcodeGen
+        run: |
+          xcodebuild -version
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+
+      - name: Generate Swift UniFFI bindings (release)
+        run: bash scripts/generate-mobile-bindings.sh --profile release --swift-only
+
+      - name: Build device-only release XCFramework
+        run: bash scripts/build-ios-xcframework.sh --profile release --device-only
+
+      - name: Generate Xcode project
+        working-directory: mobile/ios
+        run: xcodegen generate
+
+      - name: Unsigned Release verification (when Apple signing secrets are absent)
+        if: steps.secrets_gate.outputs.has_signing == 'false'
+        run: |
+          xcodebuild build \
+            -project mobile/ios/VersyxDesk.xcodeproj \
+            -scheme VersyxDesk \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            CODE_SIGNING_ALLOWED=NO
+          {
+            echo "## iOS Release Build Verified (Unsigned)"
+            echo ""
+            echo "Apple Distribution signing secrets are not configured; skipped signed IPA export and TestFlight upload."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Configure ephemeral Keychain, provisioning profiles & per-target signing xcconfig
+        if: steps.secrets_gate.outputs.has_signing == 'true'
+        id: signing_setup
+        env:
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          CERT_B64: ${{ secrets.APPLE_DISTRIBUTION_CERT_P12_BASE64 }}
+          CERT_PASS: ${{ secrets.APPLE_DISTRIBUTION_CERT_PASSWORD }}
+          APP_PROF_B64: ${{ secrets.APPLE_APP_PROVISIONING_PROFILE_BASE64 }}
+          EXT_PROF_B64: ${{ secrets.APPLE_SHARE_EXT_PROVISIONING_PROFILE_BASE64 }}
+          REL_VERSION: ${{ needs.meta.outputs.version }}
+          REL_BUILD: ${{ needs.meta.outputs.build_number }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN_PATH="$RUNNER_TEMP/versyx-signing.keychain-db"
+          KEYCHAIN_PASS="$(openssl rand -hex 24)"
+          CERT_PATH="$RUNNER_TEMP/apple-dist.p12"
+          APP_PROF_RAW="$RUNNER_TEMP/app.mobileprovision"
+          EXT_PROF_RAW="$RUNNER_TEMP/share.mobileprovision"
+          PROFILES_DIR="$HOME/Library/MobileDevice/Provisioning Profiles"
+          mkdir -p "$PROFILES_DIR"
+
+          printf '%s' "$CERT_B64" | tr -d '[:space:]' | base64 --decode > "$CERT_PATH"
+          chmod 600 "$CERT_PATH"
+
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$CERT_PASS" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+          security default-keychain -d user -s "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+
+          printf '%s' "$APP_PROF_B64" | tr -d '[:space:]' | base64 --decode > "$APP_PROF_RAW"
+          printf '%s' "$EXT_PROF_B64" | tr -d '[:space:]' | base64 --decode > "$EXT_PROF_RAW"
+          chmod 600 "$APP_PROF_RAW" "$EXT_PROF_RAW"
+
+          extract_profile() {
+            local raw_path="$1"
+            local expected_bundle="$2"
+            local plist_path="$RUNNER_TEMP/$(basename "$raw_path").plist"
+            security cms -D -i "$raw_path" > "$plist_path"
+            python3 - "$plist_path" "$TEAM_ID" "$expected_bundle" <<'PY'
+          import plistlib, sys
+
+          plist_path, team_id, expected_bundle = sys.argv[1:4]
+          with open(plist_path, "rb") as f:
+              data = plistlib.load(f)
+          uuid = data["UUID"]
+          name = data["Name"]
+          app_id = data.get("Entitlements", {}).get("application-identifier", "")
+          expected_app_id = f"{team_id}.{expected_bundle}"
+          if app_id != expected_app_id:
+              sys.exit(f"Provisioning profile '{name}' application-identifier '{app_id}' does not exactly match '{expected_app_id}'")
+          print(f"{uuid}\t{name}")
+          PY
+            rm -f "$plist_path"
+          }
+
+          IFS=$'\t' read -r APP_UUID APP_NAME < <(extract_profile "$APP_PROF_RAW" "digital.versyx.versyxdesk")
+          IFS=$'\t' read -r EXT_UUID EXT_NAME < <(extract_profile "$EXT_PROF_RAW" "digital.versyx.versyxdesk.share")
+
+          cp "$APP_PROF_RAW" "$PROFILES_DIR/${APP_UUID}.mobileprovision"
+          cp "$EXT_PROF_RAW" "$PROFILES_DIR/${EXT_UUID}.mobileprovision"
+          echo "app_profile_uuid=$APP_UUID" >> "$GITHUB_OUTPUT"
+          echo "ext_profile_uuid=$EXT_UUID" >> "$GITHUB_OUTPUT"
+
+          cat > "$RUNNER_TEMP/signing.xcconfig" <<EOF
+          CODE_SIGN_STYLE = Manual
+          DEVELOPMENT_TEAM = ${TEAM_ID}
+          CODE_SIGN_IDENTITY = Apple Distribution
+          MARKETING_VERSION = ${REL_VERSION}
+          CURRENT_PROJECT_VERSION = ${REL_BUILD}
+          VERSYX_APP_PROVISIONING_PROFILE = ${APP_NAME}
+          VERSYX_SHARE_EXT_PROVISIONING_PROFILE = ${EXT_NAME}
+          EOF
+
+          python3 - "$TEAM_ID" "$APP_NAME" "$EXT_NAME" "$RUNNER_TEMP/ExportOptions.plist" <<'PY'
+          import plistlib, sys
+
+          team_id, app_name, ext_name, out_path = sys.argv[1:5]
+          with open("mobile/ios/ExportOptions-AppStore.plist", "rb") as f:
+              opts = plistlib.load(f)
+          opts["teamID"] = team_id
+          opts["signingCertificate"] = "Apple Distribution"
+          opts["provisioningProfiles"] = {
+              "digital.versyx.versyxdesk": app_name,
+              "digital.versyx.versyxdesk.share": ext_name,
+          }
+          with open(out_path, "wb") as f:
+              plistlib.dump(opts, f)
+          PY
+
+      - name: Archive and export signed App Store IPA
+        if: steps.secrets_gate.outputs.has_signing == 'true'
+        id: export_ipa
+        run: |
+          set -euo pipefail
+          ARCHIVE_PATH="$RUNNER_TEMP/VersyxDesk.xcarchive"
+          EXPORT_DIR="$RUNNER_TEMP/ipa-export"
+          rm -rf "$ARCHIVE_PATH" "$EXPORT_DIR"
+
+          xcodebuild archive \
+            -project mobile/ios/VersyxDesk.xcodeproj \
+            -scheme VersyxDesk \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -archivePath "$ARCHIVE_PATH" \
+            -xcconfig "$RUNNER_TEMP/signing.xcconfig"
+
+          xcodebuild -exportArchive \
+            -archivePath "$ARCHIVE_PATH" \
+            -exportPath "$EXPORT_DIR" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist"
+
+          IPA_PATH="$(find "$EXPORT_DIR" -maxdepth 2 -name '*.ipa' | head -n 1)"
+          if [[ -z "$IPA_PATH" ]]; then
+            echo "Expected .ipa not found in $EXPORT_DIR" >&2
+            exit 1
+          fi
+          echo "ipa_path=$IPA_PATH" >> "$GITHUB_OUTPUT"
+
+      - name: Upload signed iOS IPA artifact
+        if: steps.secrets_gate.outputs.has_signing == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: versyxdesk-ios-v${{ needs.meta.outputs.version }}-${{ needs.meta.outputs.build_number }}
+          path: ${{ steps.export_ipa.outputs.ipa_path }}
+          retention-days: 14
+
+      - name: Upload IPA to Apple TestFlight
+        if: >
+          steps.secrets_gate.outputs.has_signing == 'true' &&
+          steps.secrets_gate.outputs.has_asc == 'true' &&
+          (github.event_name == 'push' || inputs.upload_testflight == true)
+        env:
+          IPA_PATH: ${{ steps.export_ipa.outputs.ipa_path }}
+          REL_VERSION: ${{ needs.meta.outputs.version }}
+          REL_BUILD: ${{ needs.meta.outputs.build_number }}
+          ASC_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          ASC_ISSUER: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          ASC_P8: ${{ secrets.APP_STORE_CONNECT_API_PRIVATE_KEY_P8 }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$ASC_KEY_ID" =~ ^[A-Za-z0-9]+$ ]]; then
+            echo "Invalid APP_STORE_CONNECT_API_KEY_ID format." >&2
+            exit 1
+          fi
+          KEY_DIR="$HOME/.appstoreconnect/private_keys"
+          KEY_FILE="$KEY_DIR/AuthKey_${ASC_KEY_ID}.p8"
+          mkdir -p "$KEY_DIR"
+          chmod 700 "$KEY_DIR"
+          if printf '%s' "$ASC_P8" | grep -q 'BEGIN PRIVATE KEY'; then
+            printf '%s\n' "$ASC_P8" > "$KEY_FILE"
+          else
+            printf '%s' "$ASC_P8" | tr -d '[:space:]' | base64 --decode > "$KEY_FILE"
+          fi
+          chmod 600 "$KEY_FILE"
+
+          xcrun altool --upload-app \
+            -f "$IPA_PATH" \
+            -t ios \
+            --apiKey "$ASC_KEY_ID" \
+            --apiIssuer "$ASC_ISSUER"
+
+          {
+            echo "## Uploaded iOS Build to TestFlight"
+            echo ""
+            echo "- Version: \`${REL_VERSION}\` (build \`${REL_BUILD}\`)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Clean up ephemeral Apple Keychain, profiles & API keys
+        if: always()
+        env:
+          APP_UUID: ${{ steps.signing_setup.outputs.app_profile_uuid }}
+          EXT_UUID: ${{ steps.signing_setup.outputs.ext_profile_uuid }}
+        run: |
+          security delete-keychain "$RUNNER_TEMP/versyx-signing.keychain-db" 2>/dev/null || true
+          security list-keychains -d user -s login.keychain-db 2>/dev/null || true
+          security default-keychain -d user -s login.keychain-db 2>/dev/null || true
+          rm -f \
+            "$RUNNER_TEMP/apple-dist.p12" \
+            "$RUNNER_TEMP/app.mobileprovision" \
+            "$RUNNER_TEMP/share.mobileprovision" \
+            "$RUNNER_TEMP/signing.xcconfig" \
+            "$RUNNER_TEMP/ExportOptions.plist"
+          if [[ -n "$APP_UUID" ]]; then
+            rm -f "$HOME/Library/MobileDevice/Provisioning Profiles/${APP_UUID}.mobileprovision"
+          fi
+          if [[ -n "$EXT_UUID" ]]; then
+            rm -f "$HOME/Library/MobileDevice/Provisioning Profiles/${EXT_UUID}.mobileprovision"
+          fi
+          rm -rf "$HOME/.appstoreconnect/private_keys"
+
+  android-play-store:
+    name: Android Play Store AAB & Upload
+    runs-on: ubuntu-latest
+    needs: [meta]
+    if: (github.event_name == 'push' && !startsWith(github.ref_name, 'mobile-ios-v')) || inputs.platform == 'all' || inputs.platform == 'android'
+    timeout-minutes: 40
+    env:
+      CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS: -C link-arg=-Wl,-z,max-page-size=16384
+      CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS: -C link-arg=-Wl,-z,max-page-size=16384
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check Android signing & Google Play secret availability
+        id: secrets_gate
+        env:
+          KS_B64: ${{ secrets.VERSYX_ANDROID_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.VERSYX_ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.VERSYX_ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.VERSYX_ANDROID_KEY_PASSWORD }}
+          PLAY_SA: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON }}
+          INPUT_TRACK: ${{ inputs.play_track }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [[ -n "$KS_B64" && -n "$KS_PASS" && -n "$KEY_ALIAS" && -n "$KEY_PASS" ]]; then
+            echo "has_signing=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_signing=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [[ -n "$PLAY_SA" ]]; then
+            echo "has_play=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_play=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            echo "effective_track=internal" >> "$GITHUB_OUTPUT"
+          else
+            echo "effective_track=${INPUT_TRACK:-internal}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Set up Android SDK, NDK 27 & CMake
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [[ ! -d "$SDK_ROOT" ]]; then
+            echo "Android SDK root not found at '$SDK_ROOT'" >&2
+            exit 1
+          fi
+          if [[ -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]]; then
+            SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          else
+            SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -maxdepth 3 -type f -name sdkmanager | sort -V | tail -n 1)"
+          fi
+          if [[ -z "${SDKMANAGER:-}" || ! -x "$SDKMANAGER" ]]; then
+            echo "Could not locate executable sdkmanager under '$SDK_ROOT/cmdline-tools'" >&2
+            exit 1
+          fi
+          echo "Using sdkmanager: $SDKMANAGER (SDK_ROOT=$SDK_ROOT)"
+          { yes || true; } | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;27.2.12479018" \
+            "cmake;3.22.1"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          printf '%s\n%s\n%s\n' \
+            "$(dirname "$SDKMANAGER")" \
+            "$SDK_ROOT/platform-tools" \
+            "$SDK_ROOT/build-tools/35.0.0" >> "$GITHUB_PATH"
+
+      - name: Install Rust stable toolchain with Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: mobile-release-android
+
+      - name: Install cargo-binstall
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-binstall
+
+      - name: Install cargo-ndk
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: cargo binstall -y --locked cargo-ndk
+
+      - name: Set up Gradle 8.11.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.11.1
+
+      - name: Verify cross-platform license audit
+        run: pwsh -File scripts/audit-licenses.ps1 -Check
+
+      - name: Generate Kotlin UniFFI bindings (release)
+        run: bash scripts/generate-mobile-bindings.sh --profile release --kotlin-only
+
+      - name: Cross-compile versyxdesk-mobile-core for Android ABIs (release, 16 KB aligned)
+        run: |
+          cargo ndk --platform 26 -t arm64-v8a -t x86_64 \
+            -o mobile/android/app/src/main/jniLibs \
+            build --locked --release -p versyxdesk-mobile-core
+
+      - name: Build Play Store Release AAB
+        env:
+          HAS_SIGNING: ${{ steps.secrets_gate.outputs.has_signing }}
+          KS_B64: ${{ secrets.VERSYX_ANDROID_KEYSTORE_BASE64 }}
+          VERSYX_KEYSTORE_PASSWORD: ${{ secrets.VERSYX_ANDROID_KEYSTORE_PASSWORD }}
+          VERSYX_KEY_ALIAS: ${{ secrets.VERSYX_ANDROID_KEY_ALIAS }}
+          VERSYX_KEY_PASSWORD: ${{ secrets.VERSYX_ANDROID_KEY_PASSWORD }}
+          REL_VERSION: ${{ needs.meta.outputs.version }}
+          REL_BUILD: ${{ needs.meta.outputs.build_number }}
+        run: |
+          set -euo pipefail
+          if [[ "$HAS_SIGNING" == "true" ]]; then
+            KS_PATH="$RUNNER_TEMP/versyx-release.jks"
+            printf '%s' "$KS_B64" | tr -d '[:space:]' | base64 --decode > "$KS_PATH"
+            chmod 600 "$KS_PATH"
+            export VERSYX_KEYSTORE_PATH="$KS_PATH"
+          fi
+
+          gradle -p mobile/android :app:bundleRelease \
+            -PversyxBundle=true \
+            -PversyxVersionName="$REL_VERSION" \
+            -PversyxVersionCode="$REL_BUILD" \
+            --stacktrace
+
+          AAB_PATH="mobile/android/app/build/outputs/bundle/release/app-release.aab"
+          bash scripts/verify-android-16kb-alignment.sh "$AAB_PATH"
+          if [[ "$HAS_SIGNING" == "true" ]]; then
+            VERIFY_OUT="$(jarsigner -verify -verbose -certs "$AAB_PATH")"
+            if ! printf '%s\n' "$VERIFY_OUT" | grep -q 'jar verified.' || printf '%s\n' "$VERIFY_OUT" | grep -q 'jar is unsigned'; then
+              printf '%s\n' "$VERIFY_OUT" >&2
+              echo "Signed AAB verification failed for $AAB_PATH" >&2
+              exit 1
+            fi
+          else
+            {
+              echo "## Android Play Store AAB Verified (Unsigned)"
+              echo ""
+              echo "Android signing secrets are not configured; skipped Play Store upload."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          mkdir -p dist-play
+          cp "$AAB_PATH" "dist-play/VersyxDesk-Android-v${REL_VERSION}-${REL_BUILD}.aab"
+          if [[ -f mobile/android/app/build/outputs/mapping/release/mapping.txt ]]; then
+            cp mobile/android/app/build/outputs/mapping/release/mapping.txt dist-play/mapping.txt
+          fi
+
+      - name: Upload Play Store AAB & R8 mapping artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: versyxdesk-android-aab-v${{ needs.meta.outputs.version }}-${{ needs.meta.outputs.build_number }}
+          path: dist-play/
+          retention-days: 14
+
+      - name: Prepare Google Play service account credentials
+        if: >
+          steps.secrets_gate.outputs.has_signing == 'true' &&
+          steps.secrets_gate.outputs.has_play == 'true' &&
+          steps.secrets_gate.outputs.effective_track != 'none'
+        env:
+          PLAY_SA: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON }}
+        run: |
+          set -euo pipefail
+          SA_FILE="$RUNNER_TEMP/play-service-account.json"
+          if printf '%s' "$PLAY_SA" | grep -q '"private_key"'; then
+            printf '%s\n' "$PLAY_SA" > "$SA_FILE"
+          else
+            printf '%s' "$PLAY_SA" | tr -d '[:space:]' | base64 --decode > "$SA_FILE"
+          fi
+          chmod 600 "$SA_FILE"
+
+      - name: Upload AAB to Google Play Console
+        if: >
+          steps.secrets_gate.outputs.has_signing == 'true' &&
+          steps.secrets_gate.outputs.has_play == 'true' &&
+          steps.secrets_gate.outputs.effective_track != 'none'
+        uses: r0adkll/upload-google-play@v1
+        with:
+          serviceAccountJson: ${{ runner.temp }}/play-service-account.json
+          packageName: digital.versyx.versyxdesk
+          releaseFiles: mobile/android/app/build/outputs/bundle/release/app-release.aab
+          mappingFile: mobile/android/app/build/outputs/mapping/release/mapping.txt
+          track: ${{ steps.secrets_gate.outputs.effective_track }}
+          status: draft
+
+      - name: Shred temporary Android signing keystore & Play credentials
+        if: always()
+        run: |
+          for f in "$RUNNER_TEMP/versyx-release.jks" "$RUNNER_TEMP/play-service-account.json"; do
+            if [[ -f "$f" ]]; then
+              shred -u "$f" || rm -f "$f"
+            fi
+          done

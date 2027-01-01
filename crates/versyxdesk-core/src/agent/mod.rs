@@ -10,6 +10,7 @@ use std::time::Duration;
 /// Shared pooled HTTP client reused across all AI provider discovery and inference calls
 /// (disables redirects to prevent redirect-based SSRF / credential leaks).
 pub static SHARED_HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    crate::ensure_rustls_crypto_provider();
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .pool_idle_timeout(Duration::from_secs(90))

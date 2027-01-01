@@ -756,6 +756,7 @@ impl DesktopCapturer {
     /// LZ4 RGB444 tiles *without* invoking `on_bgra`, so 4:2:0 video never washes out static
     /// syntax-highlighted text or colored UI icons elsewhere on screen.
     #[cfg(not(target_os = "windows"))]
+    #[allow(clippy::too_many_arguments)]
     pub fn capture_for_video<F>(
         &mut self,
         timeout_ms: u32,
@@ -763,6 +764,7 @@ impl DesktopCapturer {
         want_cursor: bool,
         lossless_dirty_seq: Option<u64>,
         track_hybrid_baseline: bool,
+        small_dirty_max_wire_bytes: usize,
         on_bgra: F,
     ) -> Result<(Option<NativeCursorShapeUpdate>, Option<NativeFrameUpdate>), CaptureError>
     where
@@ -776,6 +778,7 @@ impl DesktopCapturer {
                 want_cursor,
                 lossless_dirty_seq,
                 track_hybrid_baseline,
+                small_dirty_max_wire_bytes,
                 on_bgra,
             ),
             DesktopCapturer::SharedDxgi(s) => s.capture_for_video(
@@ -784,6 +787,7 @@ impl DesktopCapturer {
                 want_cursor,
                 lossless_dirty_seq,
                 track_hybrid_baseline,
+                small_dirty_max_wire_bytes,
                 on_bgra,
             ),
             DesktopCapturer::Gdi(g) => g.capture_for_video(
@@ -792,6 +796,7 @@ impl DesktopCapturer {
                 want_cursor,
                 lossless_dirty_seq,
                 track_hybrid_baseline,
+                small_dirty_max_wire_bytes,
                 on_bgra,
             ),
         }
@@ -812,6 +817,7 @@ impl DesktopCapturer {
         want_cursor: bool,
         lossless_dirty_seq: Option<u64>,
         track_hybrid_baseline: bool,
+        small_dirty_max_wire_bytes: usize,
         try_zero_copy_gpu: bool,
         mut on_frame: F,
     ) -> Result<(Option<NativeCursorShapeUpdate>, Option<NativeFrameUpdate>), CaptureError>
@@ -825,6 +831,7 @@ impl DesktopCapturer {
                 want_cursor,
                 lossless_dirty_seq,
                 track_hybrid_baseline,
+                small_dirty_max_wire_bytes,
                 try_zero_copy_gpu,
                 on_frame,
             ),
@@ -834,6 +841,7 @@ impl DesktopCapturer {
                 want_cursor,
                 lossless_dirty_seq,
                 track_hybrid_baseline,
+                small_dirty_max_wire_bytes,
                 |bgra, row_pitch, w, h, is_kf| {
                     let _ = on_frame(VideoCaptureFrame::CpuBgra { bgra, row_pitch }, w, h, is_kf);
                 },
@@ -844,6 +852,7 @@ impl DesktopCapturer {
                 want_cursor,
                 lossless_dirty_seq,
                 track_hybrid_baseline,
+                small_dirty_max_wire_bytes,
                 |bgra, row_pitch, w, h, is_kf| {
                     let _ = on_frame(VideoCaptureFrame::CpuBgra { bgra, row_pitch }, w, h, is_kf);
                 },
@@ -852,13 +861,18 @@ impl DesktopCapturer {
     }
 
     /// Encodes the most recently captured full BGRA frame as a 100% lossless LZ4 RGB444
-    /// `NativeFrameUpdate` (`jpeg_quality = 100`) for post-motion lossless text refinement.
-    pub fn encode_last_frame_lossless_lz4(&mut self, seq: u64) -> Option<NativeFrameUpdate> {
+    /// `NativeFrameUpdate` (`jpeg_quality = 100`) capped to `max_wire_bytes` for post-motion
+    /// lossless text refinement.
+    pub fn encode_last_frame_lossless_lz4(
+        &mut self,
+        seq: u64,
+        max_wire_bytes: usize,
+    ) -> Option<NativeFrameUpdate> {
         match self {
             #[cfg(target_os = "windows")]
-            DesktopCapturer::Dxgi(d) => d.encode_last_frame_lossless_lz4(seq),
-            DesktopCapturer::SharedDxgi(s) => s.encode_last_frame_lossless_lz4(seq),
-            DesktopCapturer::Gdi(g) => g.encode_last_frame_lossless_lz4(seq),
+            DesktopCapturer::Dxgi(d) => d.encode_last_frame_lossless_lz4(seq, max_wire_bytes),
+            DesktopCapturer::SharedDxgi(s) => s.encode_last_frame_lossless_lz4(seq, max_wire_bytes),
+            DesktopCapturer::Gdi(g) => g.encode_last_frame_lossless_lz4(seq, max_wire_bytes),
         }
     }
 }
@@ -1601,6 +1615,7 @@ pub struct DxgiCapturer {
     hybrid_prev_bgra: Vec<u8>,
     hybrid_baseline_stale: bool,
     hybrid_diff_cooldown_until: Option<Instant>,
+    hybrid_cooldown_streak: u8,
     need_keyframe: bool,
     empty_present_skips: u32,
     /// **MUST REMAIN THE LAST FIELD** so `duplication`, `device`, `context`, `staging`,
@@ -1750,6 +1765,7 @@ impl DxgiCapturer {
                 hybrid_prev_bgra: Vec::new(),
                 hybrid_baseline_stale: false,
                 hybrid_diff_cooldown_until: None,
+                hybrid_cooldown_streak: 0,
                 need_keyframe: true,
                 empty_present_skips: 0,
                 owner_lease,
@@ -2983,6 +2999,7 @@ impl DxgiCapturer {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn capture_for_video<F>(
         &mut self,
         timeout_ms: u32,
@@ -2990,6 +3007,7 @@ impl DxgiCapturer {
         want_cursor: bool,
         lossless_dirty_seq: Option<u64>,
         track_hybrid_baseline: bool,
+        small_dirty_max_wire_bytes: usize,
         mut on_bgra: F,
     ) -> Result<(Option<NativeCursorShapeUpdate>, Option<NativeFrameUpdate>), CaptureError>
     where
@@ -3239,6 +3257,7 @@ impl DxgiCapturer {
 
         if !track_hybrid_baseline {
             self.hybrid_diff_cooldown_until = None;
+            self.hybrid_cooldown_streak = 0;
             self.hybrid_baseline_stale = false;
             if !self.hybrid_prev_bgra.is_empty() {
                 // Reclaim the 8–33 MB baseline buffer immediately when lossless text polish is off.
@@ -3246,6 +3265,7 @@ impl DxgiCapturer {
             }
         } else if send_keyframe {
             self.hybrid_diff_cooldown_until = None;
+            self.hybrid_cooldown_streak = 0;
             self.hybrid_baseline_stale = false;
             copy_bgra_compact(&mut self.hybrid_prev_bgra, bgra_slice, row_pitch, w, h);
         } else if let Some(seq) = lossless_dirty_seq {
@@ -3286,22 +3306,25 @@ impl DxgiCapturer {
                             w,
                             h,
                             &rects,
+                            small_dirty_max_wire_bytes,
                             &mut self.encode_scratch,
                         ) {
+                            self.hybrid_cooldown_streak = 0;
                             return Ok((cursor, Some(update)));
                         }
                         // Small noisy area (e.g. windowed video playback <= 35% area) exceeded the
-                        // 512 KiB LZ4 cap; arm cooldown so we don't waste CPU compressing & throwing
-                        // away LZ4 tiles 60 times/sec.
+                        // ABR LZ4 cap; arm exponential cooldown so sustained video stays zero-diff.
                         self.hybrid_baseline_stale = true;
-                        self.hybrid_diff_cooldown_until =
-                            Some(Instant::now() + HYBRID_LARGE_MOTION_COOLDOWN);
+                        let cd = hybrid_cooldown_duration(self.hybrid_cooldown_streak);
+                        self.hybrid_cooldown_streak = self.hybrid_cooldown_streak.saturating_add(1);
+                        self.hybrid_diff_cooldown_until = Some(Instant::now() + cd);
                     }
                     DiffBlocksOutcome::Large => {
                         // Skip copying 33 MB on Large motion; mark baseline stale across cooldown.
                         self.hybrid_baseline_stale = true;
-                        self.hybrid_diff_cooldown_until =
-                            Some(Instant::now() + HYBRID_LARGE_MOTION_COOLDOWN);
+                        let cd = hybrid_cooldown_duration(self.hybrid_cooldown_streak);
+                        self.hybrid_cooldown_streak = self.hybrid_cooldown_streak.saturating_add(1);
+                        self.hybrid_diff_cooldown_until = Some(Instant::now() + cd);
                     }
                     DiffBlocksOutcome::BaselineInitialized => {}
                 }
@@ -3310,6 +3333,7 @@ impl DxgiCapturer {
             // Forced keyframe or initial frame before `has_emitted_full_frame`: seed baseline so
             // the very first post-connect / post-polish caret blink hits the lossless fast path.
             self.hybrid_diff_cooldown_until = None;
+            self.hybrid_cooldown_streak = 0;
             self.hybrid_baseline_stale = false;
             copy_bgra_compact(&mut self.hybrid_prev_bgra, bgra_slice, row_pitch, w, h);
         }
@@ -3327,6 +3351,7 @@ impl DxgiCapturer {
         want_cursor: bool,
         lossless_dirty_seq: Option<u64>,
         track_hybrid_baseline: bool,
+        small_dirty_max_wire_bytes: usize,
         try_zero_copy_gpu: bool,
         mut on_frame: F,
     ) -> Result<(Option<NativeCursorShapeUpdate>, Option<NativeFrameUpdate>), CaptureError>
@@ -3347,6 +3372,7 @@ impl DxgiCapturer {
                 want_cursor,
                 lossless_dirty_seq,
                 track_hybrid_baseline,
+                small_dirty_max_wire_bytes,
                 |bgra, row_pitch, w, h, is_kf| {
                     let _ = on_frame(VideoCaptureFrame::CpuBgra { bgra, row_pitch }, w, h, is_kf);
                 },
@@ -3356,6 +3382,7 @@ impl DxgiCapturer {
         self.encode_scratch.shrink_for_video_mode();
         if !track_hybrid_baseline {
             self.hybrid_diff_cooldown_until = None;
+            self.hybrid_cooldown_streak = 0;
             self.hybrid_baseline_stale = false;
             if !self.hybrid_prev_bgra.is_empty() {
                 self.hybrid_prev_bgra = Vec::new();
@@ -3480,12 +3507,26 @@ impl DxgiCapturer {
                 if !self.has_captured_once || force_keyframe {
                     let w = self.monitor.width;
                     let h = self.monitor.height;
+                    // Fast zero-copy VRAM re-encode on idle SDR keyframe requests (avoids a
+                    // 10-15 ms GDI BitBlt + CPU readback stall when the desktop is static!).
+                    if !self.hdr_active
+                        && self.has_captured_once
+                        && let Some(cached_tex) = self.last_gpu_video_tex.clone()
+                        && on_frame(VideoCaptureFrame::GpuTexture(&cached_tex), w, h, true)
+                    {
+                        self.need_keyframe = false;
+                        self.hybrid_diff_cooldown_until = None;
+                        self.hybrid_cooldown_streak = 0;
+                        self.hybrid_baseline_stale = false;
+                        return Ok((cursor, None));
+                    }
                     if let Ok(bgra) = capture_gdi_bgra(&self.monitor) {
                         self.has_captured_once = true;
                         if !self.hdr_active {
                             self.need_keyframe = false;
                         }
                         self.hybrid_diff_cooldown_until = None;
+                        self.hybrid_cooldown_streak = 0;
                         self.hybrid_baseline_stale = false;
                         self.maybe_publish_bgra_slice_to_followers(&bgra, (w as usize) * 4, w, h);
                         let _ = on_frame(
@@ -3656,14 +3697,16 @@ impl DxgiCapturer {
                     if dirty_area * 100 / screen_area <= HYBRID_SMALL_DIRTY_MAX_AREA_PCT {
                         small_dirty_rects = Some(coalesced);
                     } else {
-                        self.hybrid_diff_cooldown_until =
-                            Some(Instant::now() + HYBRID_LARGE_MOTION_COOLDOWN);
+                        let cd = hybrid_cooldown_duration(self.hybrid_cooldown_streak);
+                        self.hybrid_cooldown_streak = self.hybrid_cooldown_streak.saturating_add(1);
+                        self.hybrid_diff_cooldown_until = Some(Instant::now() + cd);
                     }
                 }
             } else {
                 // Smooth window scrolling / drag (MoveRects present) -> zero-copy GPU video!
-                self.hybrid_diff_cooldown_until =
-                    Some(Instant::now() + HYBRID_LARGE_MOTION_COOLDOWN);
+                let cd = hybrid_cooldown_duration(self.hybrid_cooldown_streak);
+                self.hybrid_cooldown_streak = self.hybrid_cooldown_streak.saturating_add(1);
+                self.hybrid_diff_cooldown_until = Some(Instant::now() + cd);
             }
         }
 
@@ -3853,11 +3896,13 @@ impl DxgiCapturer {
                     w,
                     h,
                     &rects,
+                    small_dirty_max_wire_bytes,
                     &mut self.encode_scratch,
                 ) {
                     drop(_unmap_guard);
                     self.has_captured_once = true;
                     self.need_keyframe = false;
+                    self.hybrid_cooldown_streak = 0;
                     self.last_gdi_bootstrap_bgra = None;
                     // Publish full VRAM texture to attached followers (copies to `self.staging`
                     // only when `has_followers()` is true), otherwise keep VRAM polish cache up
@@ -3878,8 +3923,10 @@ impl DxgiCapturer {
                 }
             }
             drop(_unmap_guard);
-            // Small noisy area exceeded 512 KiB LZ4 cap; arm cooldown and encode zero-copy GPU!
-            self.hybrid_diff_cooldown_until = Some(Instant::now() + HYBRID_LARGE_MOTION_COOLDOWN);
+            // Small noisy area exceeded ABR LZ4 cap; arm exponential cooldown and encode zero-copy GPU!
+            let cd = hybrid_cooldown_duration(self.hybrid_cooldown_streak);
+            self.hybrid_cooldown_streak = self.hybrid_cooldown_streak.saturating_add(1);
+            self.hybrid_diff_cooldown_until = Some(Instant::now() + cd);
         }
 
         // True Zero-Copy GPU Video Path: ZERO `CopyResource(&staging)` and ZERO `Map(&staging)`!
@@ -3895,9 +3942,15 @@ impl DxgiCapturer {
             if self.maybe_publish_gpu_tex_to_followers(&gpu_tex, w, h) {
                 self.has_full_staging = true;
                 self.staging_source = StagingSource::DxgiStaging;
-            } else if track_hybrid_baseline && self.copy_to_last_gpu_video_tex(&gpu_tex, None) {
-                self.has_full_staging = true;
-                self.staging_source = StagingSource::GpuVideoTexture;
+            } else if self.copy_to_last_gpu_video_tex(&gpu_tex, None) {
+                // Keep VRAM snapshot up to date in pure VRAM (<0.05 ms) for both post-motion
+                // lossless polish AND zero-copy idle SDR keyframe re-encodes!
+                self.has_full_staging = track_hybrid_baseline;
+                self.staging_source = if track_hybrid_baseline {
+                    StagingSource::GpuVideoTexture
+                } else {
+                    StagingSource::None
+                };
             } else {
                 self.has_full_staging = false;
                 self.staging_source = StagingSource::None;
@@ -3948,7 +4001,11 @@ impl DxgiCapturer {
         Ok((cursor, None))
     }
 
-    pub fn encode_last_frame_lossless_lz4(&mut self, seq: u64) -> Option<NativeFrameUpdate> {
+    pub fn encode_last_frame_lossless_lz4(
+        &mut self,
+        seq: u64,
+        max_wire_bytes: usize,
+    ) -> Option<NativeFrameUpdate> {
         let w = self.monitor.width;
         let h = self.monitor.height;
         if !self.has_full_staging {
@@ -3961,6 +4018,7 @@ impl DxgiCapturer {
                 copy_bgra_compact(&mut self.hybrid_prev_bgra, bgra, stride, w, h);
                 self.hybrid_baseline_stale = false;
                 self.hybrid_diff_cooldown_until = None;
+                self.hybrid_cooldown_streak = 0;
             }
             return encode_lossless_lz4_strips(
                 seq,
@@ -3969,6 +4027,7 @@ impl DxgiCapturer {
                 stride,
                 w,
                 h,
+                max_wire_bytes,
                 &mut self.encode_scratch,
             );
         }
@@ -3981,6 +4040,7 @@ impl DxgiCapturer {
                 copy_bgra_compact(&mut self.hybrid_prev_bgra, &self.cpu_hdr_bgra, stride, w, h);
                 self.hybrid_baseline_stale = false;
                 self.hybrid_diff_cooldown_until = None;
+                self.hybrid_cooldown_streak = 0;
             }
             return encode_lossless_lz4_strips(
                 seq,
@@ -3989,6 +4049,7 @@ impl DxgiCapturer {
                 stride,
                 w,
                 h,
+                max_wire_bytes,
                 &mut self.encode_scratch,
             );
         }
@@ -4024,6 +4085,7 @@ impl DxgiCapturer {
             copy_bgra_compact(&mut self.hybrid_prev_bgra, bgra_slice, row_pitch, w, h);
             self.hybrid_baseline_stale = false;
             self.hybrid_diff_cooldown_until = None;
+            self.hybrid_cooldown_streak = 0;
         }
         encode_lossless_lz4_strips(
             seq,
@@ -4032,6 +4094,7 @@ impl DxgiCapturer {
             row_pitch,
             w,
             h,
+            max_wire_bytes,
             &mut self.encode_scratch,
         )
     }
@@ -4057,6 +4120,7 @@ pub struct SharedDxgiCapturer {
     prev_bgra: Vec<u8>,
     hybrid_baseline_stale: bool,
     hybrid_diff_cooldown_until: Option<Instant>,
+    hybrid_cooldown_streak: u8,
     encode_scratch: TileEncodeScratch,
     cursor_tracker: CursorShapeTracker,
     last_cursor_poll: Instant,
@@ -4078,6 +4142,7 @@ impl SharedDxgiCapturer {
             prev_bgra: Vec::new(),
             hybrid_baseline_stale: false,
             hybrid_diff_cooldown_until: None,
+            hybrid_cooldown_streak: 0,
             encode_scratch: TileEncodeScratch::default(),
             cursor_tracker: CursorShapeTracker::new(),
             last_cursor_poll: Instant::now() - Duration::from_secs(1),
@@ -4342,6 +4407,7 @@ impl SharedDxgiCapturer {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn capture_for_video<F>(
         &mut self,
         timeout_ms: u32,
@@ -4349,6 +4415,7 @@ impl SharedDxgiCapturer {
         want_cursor: bool,
         lossless_dirty_seq: Option<u64>,
         track_hybrid_baseline: bool,
+        small_dirty_max_wire_bytes: usize,
         mut on_bgra: F,
     ) -> Result<(Option<NativeCursorShapeUpdate>, Option<NativeFrameUpdate>), CaptureError>
     where
@@ -4384,12 +4451,14 @@ impl SharedDxgiCapturer {
         let bgra_slice = &frame.bgra[..expected];
         if !track_hybrid_baseline {
             self.hybrid_diff_cooldown_until = None;
+            self.hybrid_cooldown_streak = 0;
             self.hybrid_baseline_stale = false;
             if !self.prev_bgra.is_empty() {
                 self.prev_bgra = Vec::new();
             }
         } else if send_keyframe {
             self.hybrid_diff_cooldown_until = None;
+            self.hybrid_cooldown_streak = 0;
             self.hybrid_baseline_stale = false;
             copy_bgra_compact(&mut self.prev_bgra, bgra_slice, stride, w, h);
         } else if let Some(seq) = lossless_dirty_seq {
@@ -4422,24 +4491,29 @@ impl SharedDxgiCapturer {
                             w,
                             h,
                             &rects,
+                            small_dirty_max_wire_bytes,
                             &mut self.encode_scratch,
                         ) {
+                            self.hybrid_cooldown_streak = 0;
                             return Ok((cursor, Some(update)));
                         }
                         self.hybrid_baseline_stale = true;
-                        self.hybrid_diff_cooldown_until =
-                            Some(Instant::now() + HYBRID_LARGE_MOTION_COOLDOWN);
+                        let cd = hybrid_cooldown_duration(self.hybrid_cooldown_streak);
+                        self.hybrid_cooldown_streak = self.hybrid_cooldown_streak.saturating_add(1);
+                        self.hybrid_diff_cooldown_until = Some(Instant::now() + cd);
                     }
                     DiffBlocksOutcome::Large => {
                         self.hybrid_baseline_stale = true;
-                        self.hybrid_diff_cooldown_until =
-                            Some(Instant::now() + HYBRID_LARGE_MOTION_COOLDOWN);
+                        let cd = hybrid_cooldown_duration(self.hybrid_cooldown_streak);
+                        self.hybrid_cooldown_streak = self.hybrid_cooldown_streak.saturating_add(1);
+                        self.hybrid_diff_cooldown_until = Some(Instant::now() + cd);
                     }
                     DiffBlocksOutcome::BaselineInitialized => {}
                 }
             }
         } else {
             self.hybrid_diff_cooldown_until = None;
+            self.hybrid_cooldown_streak = 0;
             self.hybrid_baseline_stale = false;
             copy_bgra_compact(&mut self.prev_bgra, bgra_slice, stride, w, h);
         }
@@ -4448,7 +4522,11 @@ impl SharedDxgiCapturer {
         Ok((cursor, None))
     }
 
-    pub fn encode_last_frame_lossless_lz4(&mut self, seq: u64) -> Option<NativeFrameUpdate> {
+    pub fn encode_last_frame_lossless_lz4(
+        &mut self,
+        seq: u64,
+        max_wire_bytes: usize,
+    ) -> Option<NativeFrameUpdate> {
         let frame = self.last_frame.as_ref()?;
         let w = self.monitor.width;
         let h = self.monitor.height;
@@ -4465,6 +4543,7 @@ impl SharedDxgiCapturer {
             copy_bgra_compact(&mut self.prev_bgra, bgra, stride, w, h);
             self.hybrid_baseline_stale = false;
             self.hybrid_diff_cooldown_until = None;
+            self.hybrid_cooldown_streak = 0;
         }
         encode_lossless_lz4_strips(
             seq,
@@ -4473,6 +4552,7 @@ impl SharedDxgiCapturer {
             stride,
             w,
             h,
+            max_wire_bytes,
             &mut self.encode_scratch,
         )
     }
@@ -4822,6 +4902,7 @@ impl GdiCapturer {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn capture_for_video<F>(
         &mut self,
         timeout_ms: u32,
@@ -4829,6 +4910,7 @@ impl GdiCapturer {
         want_cursor: bool,
         lossless_dirty_seq: Option<u64>,
         _track_hybrid_baseline: bool,
+        small_dirty_max_wire_bytes: usize,
         mut on_bgra: F,
     ) -> Result<(Option<NativeCursorShapeUpdate>, Option<NativeFrameUpdate>), CaptureError>
     where
@@ -4903,6 +4985,7 @@ impl GdiCapturer {
                             w,
                             h,
                             &rects,
+                            small_dirty_max_wire_bytes,
                             &mut self.encode_scratch,
                         ) {
                             return Ok((cursor, Some(update)));
@@ -4923,7 +5006,11 @@ impl GdiCapturer {
         Ok((cursor, None))
     }
 
-    pub fn encode_last_frame_lossless_lz4(&mut self, seq: u64) -> Option<NativeFrameUpdate> {
+    pub fn encode_last_frame_lossless_lz4(
+        &mut self,
+        seq: u64,
+        max_wire_bytes: usize,
+    ) -> Option<NativeFrameUpdate> {
         let w = self.monitor.width;
         let h = self.monitor.height;
         let stride = (w as usize) * 4;
@@ -4937,6 +5024,7 @@ impl GdiCapturer {
             stride,
             w,
             h,
+            max_wire_bytes,
             &mut self.encode_scratch,
         )
     }
@@ -4947,17 +5035,51 @@ impl GdiCapturer {
 const HYBRID_SMALL_DIRTY_MAX_AREA_PCT: u64 = 35;
 /// Maximum number of coalesced dirty rects handled on the hybrid lossless LZ4 fast path.
 const HYBRID_SMALL_DIRTY_MAX_RECTS: usize = 24;
-/// Maximum encoded LZ4 wire size (512 KiB) for a hybrid lossless update; noisier patches
-/// (e.g. an embedded photo/video clip inside <=35% area) fall straight through to H.264/HEVC.
+/// Maximum encoded LZ4 wire size (512 KiB) for a hybrid lossless update; scaled down dynamically
+/// from live ABR bitrate so slow links never queue multi-frame LZ4 bursts.
 const HYBRID_SMALL_DIRTY_MAX_WIRE_BYTES: usize = 512 * 1024;
-/// Cooldown after a `Large` (> 35% changed) frame so sustained 4K60 video playback skips redundant
-/// CPU block-diffs and baseline copies while remaining well inside the 750 ms polish debounce.
-const HYBRID_LARGE_MOTION_COOLDOWN: Duration = Duration::from_millis(250);
+/// Maximum full-screen lossless polish wire size (18 MiB on high-bandwidth LAN); scaled down
+/// dynamically from live ABR bitrate and skipped entirely on constrained / low-bandwidth links.
+const MAX_POLISH_WIRE_BYTES: usize = 18 * 1024 * 1024;
+
+/// Exponential backoff cooldown for consecutive `Large` / noisy frames during sustained video or
+/// gaming playback (`250 ms → 500 ms → 1 s → 2 s`) so high-motion sessions stay zero-diff.
+fn hybrid_cooldown_duration(streak: u8) -> Duration {
+    match streak {
+        0 => Duration::from_millis(250),
+        1 => Duration::from_millis(500),
+        2 => Duration::from_secs(1),
+        _ => Duration::from_secs(2),
+    }
+}
+
+/// Computes the ABR-bounded wire byte budget for a single post-motion full-screen lossless LZ4
+/// polish frame (~0.5 s of link budget), or `None` when full-screen polish should be skipped
+/// (low-bandwidth/mobile data profile or congested link `< 2 Mbps`).
+pub fn polish_max_wire_bytes(target_bitrate_kbps: u32, low_bandwidth_profile: bool) -> Option<usize> {
+    if low_bandwidth_profile || target_bitrate_kbps < 2_000 {
+        return None;
+    }
+    Some(
+        ((target_bitrate_kbps as usize).saturating_mul(125) / 2)
+            .clamp(256 * 1024, MAX_POLISH_WIRE_BYTES),
+    )
+}
+
+/// Computes the ABR-bounded wire byte budget for a hybrid small-dirty lossless LZ4 update
+/// (~1 frame at 15 FPS of live link budget, clamped `[32 KiB, 512 KiB]`).
+pub fn small_dirty_max_wire_bytes(target_bitrate_kbps: u32) -> usize {
+    if target_bitrate_kbps == 0 {
+        return HYBRID_SMALL_DIRTY_MAX_WIRE_BYTES;
+    }
+    ((target_bitrate_kbps as usize).saturating_mul(125) / 15)
+        .clamp(32 * 1024, HYBRID_SMALL_DIRTY_MAX_WIRE_BYTES)
+}
 
 /// Attempts to encode small dirty UI updates (caret blink, typed line, hover, telemetry pill,
 /// spinner, small popup) as strictly lossless LZ4 RGBA (`jpeg_quality = 100`) so YUV 4:2:0 video
 /// never washes out static syntax-highlighted text or colored UI icons elsewhere on screen.
-/// Returns `None` if area > 35%, `rects` is empty / > 24, or encoded wire bytes exceed `512 KiB`.
+/// Returns `None` if area > 35%, `rects` is empty / > 24, or encoded wire bytes exceed `max_wire_bytes`.
 #[allow(clippy::too_many_arguments)]
 fn try_encode_small_dirty_lossless_lz4(
     seq: u64,
@@ -4967,9 +5089,11 @@ fn try_encode_small_dirty_lossless_lz4(
     w: u32,
     h: u32,
     rects: &[(u32, u32, u32, u32)],
+    max_wire_bytes: usize,
     scratch: &mut TileEncodeScratch,
 ) -> Option<NativeFrameUpdate> {
-    if w == 0 || h == 0 || rects.is_empty() || rects.len() > HYBRID_SMALL_DIRTY_MAX_RECTS {
+    let wire_cap = max_wire_bytes.min(HYBRID_SMALL_DIRTY_MAX_WIRE_BYTES);
+    if w == 0 || h == 0 || wire_cap == 0 || rects.is_empty() || rects.len() > HYBRID_SMALL_DIRTY_MAX_RECTS {
         return None;
     }
     let total_area = (w as u64).checked_mul(h as u64)?;
@@ -5015,7 +5139,7 @@ fn try_encode_small_dirty_lossless_lz4(
             scratch,
         )?;
         wire_bytes = wire_bytes.saturating_add(tile.payload.len() + 32);
-        if wire_bytes > HYBRID_SMALL_DIRTY_MAX_WIRE_BYTES {
+        if wire_bytes > wire_cap {
             return None;
         }
         tiles.push(tile);
@@ -5220,7 +5344,9 @@ fn diff_changed_blocks_rgb_64(
 }
 
 /// Encodes a full BGRA surface as 100% lossless LZ4 RGBA strips (`quality = 100`) capped safely
-/// below `MAX_NATIVE_PACKET_BYTES` so post-motion text polish never triggers wire-limit errors.
+/// below `max_wire_bytes` (and `MAX_POLISH_WIRE_BYTES`) so post-motion text polish never floods
+/// constrained links or triggers wire-limit errors.
+#[allow(clippy::too_many_arguments)]
 fn encode_lossless_lz4_strips(
     seq: u64,
     monitor_index: u32,
@@ -5228,10 +5354,14 @@ fn encode_lossless_lz4_strips(
     row_pitch: usize,
     w: u32,
     h: u32,
+    max_wire_bytes: usize,
     scratch: &mut TileEncodeScratch,
 ) -> Option<NativeFrameUpdate> {
     const STRIP_H: u32 = 256;
-    const MAX_POLISH_WIRE_BYTES: usize = 18 * 1024 * 1024;
+    let wire_cap = max_wire_bytes.min(MAX_POLISH_WIRE_BYTES);
+    if wire_cap == 0 {
+        return None;
+    }
     let mut tiles = Vec::with_capacity((h.div_ceil(STRIP_H)) as usize);
     let mut total_bytes = 0usize;
     let mut y = 0u32;
@@ -5250,7 +5380,7 @@ fn encode_lossless_lz4_strips(
             scratch,
         )?;
         total_bytes = total_bytes.saturating_add(tile.payload.len() + 32);
-        if total_bytes > MAX_POLISH_WIRE_BYTES {
+        if total_bytes > wire_cap {
             return None;
         }
         tiles.push(tile);
@@ -5453,6 +5583,7 @@ mod tests {
             w,
             h,
             &[(60, 40, 4, 18)],
+            HYBRID_SMALL_DIRTY_MAX_WIRE_BYTES,
             &mut scratch,
         )
         .expect("caret rect should take hybrid lossless LZ4 fast path");
@@ -5473,6 +5604,7 @@ mod tests {
                 w,
                 h,
                 &[(0, 0, 200, 130)],
+                HYBRID_SMALL_DIRTY_MAX_WIRE_BYTES,
                 &mut scratch,
             )
             .is_none()
@@ -5481,14 +5613,34 @@ mod tests {
         // > 24 rects must fall through
         let many_rects: Vec<(u32, u32, u32, u32)> = (0..25).map(|i| (i * 2, 0, 1, 1)).collect();
         assert!(
-            try_encode_small_dirty_lossless_lz4(9, 0, &bgra, stride, w, h, &many_rects, &mut scratch)
-                .is_none()
+            try_encode_small_dirty_lossless_lz4(
+                9,
+                0,
+                &bgra,
+                stride,
+                w,
+                h,
+                &many_rects,
+                HYBRID_SMALL_DIRTY_MAX_WIRE_BYTES,
+                &mut scratch,
+            )
+            .is_none()
         );
 
         // Empty rects must return None
         assert!(
-            try_encode_small_dirty_lossless_lz4(10, 0, &bgra, stride, w, h, &[], &mut scratch)
-                .is_none()
+            try_encode_small_dirty_lossless_lz4(
+                10,
+                0,
+                &bgra,
+                stride,
+                w,
+                h,
+                &[],
+                HYBRID_SMALL_DIRTY_MAX_WIRE_BYTES,
+                &mut scratch,
+            )
+            .is_none()
         );
 
         // 64×64 RGB-only content diff: baseline -> identical -> alpha-only ignored -> scattered
@@ -5592,10 +5744,23 @@ mod tests {
                 hd_w,
                 hd_h,
                 &[(100, 100, 512, 320)],
+                HYBRID_SMALL_DIRTY_MAX_WIRE_BYTES,
                 &mut scratch,
             )
             .is_none(),
             "incompressible 512x320 patch (~640 KiB) should exceed 512 KiB wire cap"
+        );
+
+        // ABR wire-budget helpers disable full-screen polish under low-bandwidth or <2 Mbps
+        // and scale small-dirty caps smoothly across cellular/LAN bitrates.
+        assert_eq!(polish_max_wire_bytes(10_000, true), None);
+        assert_eq!(polish_max_wire_bytes(1_500, false), None);
+        assert_eq!(polish_max_wire_bytes(8_000, false), Some(500_000));
+        assert_eq!(small_dirty_max_wire_bytes(600), 32 * 1024);
+        assert_eq!(small_dirty_max_wire_bytes(15_000), 125_000);
+        assert_eq!(
+            small_dirty_max_wire_bytes(100_000),
+            HYBRID_SMALL_DIRTY_MAX_WIRE_BYTES
         );
     }
 
@@ -5766,7 +5931,7 @@ mod tests {
         // `need_keyframe` so the subsequent non-forced tick still emits a keyframe!
         let mut called_before_publish = false;
         let (_, small_pre) = cap
-            .capture_for_video(10, true, false, None, true, |_, _, _, _, _| {
+            .capture_for_video(10, true, false, None, true, 512 * 1024, |_, _, _, _, _| {
                 called_before_publish = true;
             })
             .expect("initial wait timeout before owner publishes");
@@ -5778,7 +5943,7 @@ mod tests {
         // Next tick with force_keyframe=false still delivers the latched keyframe + HDR flag.
         let mut got_kf = false;
         let (_, small) = cap
-            .capture_for_video(50, false, false, None, true, |slice, rp, w, h, is_kf| {
+            .capture_for_video(50, false, false, None, true, 512 * 1024, |slice, rp, w, h, is_kf| {
                 assert_eq!(w, 320);
                 assert_eq!(h, 200);
                 assert_eq!(rp, stride);
@@ -5797,7 +5962,7 @@ mod tests {
         owner.publish_bgra(&bgra, stride, 320, 200, true);
         let mut called_video = false;
         let (_, small_upd) = cap
-            .capture_for_video(50, false, false, Some(2), true, |_, _, _, _, _| {
+            .capture_for_video(50, false, false, Some(2), true, 512 * 1024, |_, _, _, _, _| {
                 called_video = true;
             })
             .expect("small lossless dirty update");
@@ -5806,7 +5971,7 @@ mod tests {
 
         // Lossless post-motion polish encodes cleanly from cached Arc frame.
         let polish = cap
-            .encode_last_frame_lossless_lz4(3)
+            .encode_last_frame_lossless_lz4(3, 4 * 1024 * 1024)
             .expect("lossless polish from cached shared frame");
         assert_eq!(polish.seq, 3);
         assert!(!polish.tiles.is_empty());
@@ -5833,7 +5998,7 @@ mod tests {
         // Dropping owner immediately yields PromoteToDxgi on next call.
         drop(owner);
         assert!(matches!(
-            cap.capture_for_video(50, true, false, None, false, |_, _, _, _, _| {}),
+            cap.capture_for_video(50, true, false, None, false, 512 * 1024, |_, _, _, _, _| {}),
             Err(CaptureError::PromoteToDxgi)
         ));
     }

@@ -28,7 +28,9 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
+use versyxdesk_core::desktop::discovery::{PairingAddressKind, PairingAddressOption};
 use versyxdesk_core::desktop::native_proto::{SupportChatSender, TokenPermissions, TokenRole};
+use versyxdesk_core::desktop::qr::{QR_QUIET_ZONE_MODULES, QrMatrix, encode_qr_matrix};
 use versyxdesk_core::i18n::{
     self, LanguagePreference, Locale, MsgKey, ResolvedLanguage, format_language_picker_label,
     format_system_default_label,
@@ -38,6 +40,7 @@ use versyxdesk_core::updater::{
     self, DEFAULT_RELEASES_PAGE_URL, DownloadProgress, DownloadStage, InstallEligibility, SemVer,
     UpdateCheckOutcome, UpdateReleaseInfo, UpdateTarget,
 };
+use zeroize::Zeroizing;
 
 pub(crate) const UI_FONT: &str = "Geist";
 pub(crate) const MONO_FONT: &str = "Geist Mono";
@@ -572,6 +575,140 @@ struct ToastMsg {
     expires_at: Instant,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+enum QrModalTarget {
+    Owner,
+    Scoped {
+        token_id: String,
+        label: String,
+        role: TokenRole,
+        expires_at_iso: Option<String>,
+        expires_at_unix: Option<i64>,
+    },
+}
+
+struct QrModalState {
+    target: QrModalTarget,
+    token_secret: Zeroizing<String>,
+    selected_ip: String,
+    uri: Zeroizing<String>,
+    matrix: Result<Arc<QrMatrix>, String>,
+    addr_error: Option<String>,
+}
+
+impl QrModalState {
+    fn build(
+        snapshot: &HostSnapshot,
+        target: QrModalTarget,
+        token_secret: String,
+        selected_ip: String,
+    ) -> Result<Self, String> {
+        let token_secret = Zeroizing::new(token_secret);
+        let (role_opt, exp_unix) = match &target {
+            QrModalTarget::Owner => (None, None),
+            QrModalTarget::Scoped {
+                role,
+                expires_at_unix,
+                ..
+            } => (Some(*role), *expires_at_unix),
+        };
+        let uri_str = snapshot.qr_pairing_uri(&selected_ip, &token_secret, role_opt, exp_unix)?;
+        let matrix = encode_qr_matrix(&uri_str).map(Arc::new);
+        Ok(Self {
+            target,
+            token_secret,
+            selected_ip,
+            uri: Zeroizing::new(uri_str),
+            matrix,
+            addr_error: None,
+        })
+    }
+
+    fn rebuild_for_ip(&mut self, snapshot: &HostSnapshot, next_ip: String) -> Result<(), String> {
+        let (role_opt, exp_unix) = match &self.target {
+            QrModalTarget::Owner => (None, None),
+            QrModalTarget::Scoped {
+                role,
+                expires_at_unix,
+                ..
+            } => (Some(*role), *expires_at_unix),
+        };
+        let uri_str = snapshot.qr_pairing_uri(&next_ip, &self.token_secret, role_opt, exp_unix)?;
+        let matrix = encode_qr_matrix(&uri_str).map(Arc::new);
+        self.selected_ip = next_ip;
+        self.uri = Zeroizing::new(uri_str);
+        self.matrix = matrix;
+        self.addr_error = None;
+        Ok(())
+    }
+
+    fn is_invalidated_by(&self, snapshot: &HostSnapshot, now_unix: i64) -> bool {
+        match &self.target {
+            QrModalTarget::Owner => snapshot.access_token != self.token_secret.as_str(),
+            QrModalTarget::Scoped {
+                token_id,
+                expires_at_unix,
+                ..
+            } => {
+                if expires_at_unix.is_some_and(|exp| now_unix >= exp) {
+                    return true;
+                }
+                !snapshot.scoped_tokens.iter().any(|t| {
+                    t.id == *token_id && !t.max_uses.is_some_and(|max| t.use_count >= max)
+                })
+            }
+        }
+    }
+}
+
+fn classify_ip_kind(ip: &str) -> PairingAddressKind {
+    if let Ok(parsed) = ip.parse::<std::net::IpAddr>() {
+        if parsed.is_loopback() {
+            return PairingAddressKind::Loopback;
+        }
+        if versyxdesk_core::desktop::quic_transport::is_tailscale_ip(parsed) {
+            return PairingAddressKind::Tailscale;
+        }
+        if let std::net::IpAddr::V4(v4) = parsed {
+            let oct = v4.octets();
+            if oct[0] == 10
+                || (oct[0] == 172 && (16..=31).contains(&oct[1]))
+                || (oct[0] == 192 && oct[1] == 168)
+            {
+                return PairingAddressKind::Lan;
+            }
+        }
+    }
+    PairingAddressKind::Other
+}
+
+fn resolve_qr_address_options(snapshot: &HostSnapshot) -> Vec<PairingAddressOption> {
+    if !snapshot.pairing_addresses.is_empty() {
+        return snapshot.pairing_addresses.clone();
+    }
+    vec![PairingAddressOption {
+        ip: snapshot.connect_ip.clone(),
+        kind: classify_ip_kind(&snapshot.connect_ip),
+        adapter_label: None,
+    }]
+}
+
+fn is_loopback_address(ip: &str, options: &[PairingAddressOption]) -> bool {
+    if let Some(opt) = options.iter().find(|o| o.ip == ip) {
+        return opt.kind == PairingAddressKind::Loopback;
+    }
+    classify_ip_kind(ip) == PairingAddressKind::Loopback
+}
+
+fn localized_qr_addr_kind(kind: PairingAddressKind, lang: ResolvedLanguage) -> String {
+    let key = match kind {
+        PairingAddressKind::Lan => MsgKey::HostCardQrAddrLan,
+        PairingAddressKind::Tailscale => MsgKey::HostCardQrAddrTailscale,
+        PairingAddressKind::Other | PairingAddressKind::Loopback => MsgKey::HostCardQrAddrOther,
+    };
+    i18n::t(lang, key).into_owned()
+}
+
 enum HostBackend {
     Local(Arc<SharedHostState>),
     RemoteIpc { unreachable: bool },
@@ -647,6 +784,9 @@ pub(crate) struct HostCardView {
     new_token_busy: bool,
     revoke_armed: Option<(String, Instant)>,
     copied_scoped_token: Option<(String, Instant)>,
+    qr_modal: Option<QrModalState>,
+    qr_opening_token_id: Option<String>,
+    qr_copied_until: Option<Instant>,
     open_menu: Option<FooterMenu>,
     vdd_guide_expanded: bool,
     os_detected_locale: Locale,
@@ -901,6 +1041,9 @@ impl HostCardView {
             new_token_busy: false,
             revoke_armed: None,
             copied_scoped_token: None,
+            qr_modal: None,
+            qr_opening_token_id: None,
+            qr_copied_until: None,
             open_menu: None,
             vdd_guide_expanded: false,
             os_detected_locale,
@@ -1013,11 +1156,23 @@ impl HostCardView {
             || self.clear_log_armed_until.is_some()
             || self.revoke_armed.is_some()
             || self.copied_scoped_token.is_some()
+            || self.qr_copied_until.is_some()
         {
             return true;
         }
         if self.hidden_in_tray.load(Ordering::Relaxed) {
             return false;
+        }
+        if self.qr_modal.as_ref().is_some_and(|m| {
+            matches!(
+                m.target,
+                QrModalTarget::Scoped {
+                    expires_at_unix: Some(_),
+                    ..
+                }
+            )
+        }) {
+            return true;
         }
         if !self.snapshot.clients.is_empty() || !self.snapshot.pending_knocks.is_empty() {
             return true;
@@ -1391,6 +1546,15 @@ impl HostCardView {
             return;
         }
         self.revoke_armed = None;
+        if self.qr_opening_token_id.as_deref() == Some(token_id.as_str()) {
+            self.qr_opening_token_id = None;
+        }
+        if self.qr_modal.as_ref().is_some_and(|m| {
+            matches!(&m.target, QrModalTarget::Scoped { token_id: tid, .. } if tid == &token_id)
+        }) {
+            self.qr_modal = None;
+            self.qr_copied_until = None;
+        }
         match &self.backend {
             HostBackend::Local(shared) => {
                 let shared_bg = shared.clone();
@@ -1600,10 +1764,259 @@ impl HostCardView {
 
     fn hide_to_tray(&mut self, cx: &mut Context<Self>) {
         self.dismiss_footer_menu();
+        self.close_qr_modal_silently();
         self.hidden_in_tray.store(true, Ordering::SeqCst);
         let h = self.hwnd.load(Ordering::Acquire);
         tray::hide_window_async(h);
         cx.notify();
+    }
+
+    fn close_qr_modal_silently(&mut self) {
+        self.qr_modal = None;
+        self.qr_opening_token_id = None;
+        self.qr_copied_until = None;
+    }
+
+    fn close_qr_modal(&mut self, cx: &mut Context<Self>) {
+        if self.qr_modal.is_some() || self.qr_opening_token_id.is_some() {
+            self.close_qr_modal_silently();
+            cx.notify();
+        }
+    }
+
+    fn open_owner_qr_modal(&mut self, cx: &mut Context<Self>) {
+        let lang = self.resolved_language;
+        if self.backend.is_unreachable() {
+            self.show_toast(
+                i18n::t(lang, MsgKey::HostCardErrServiceUnavailable).into_owned(),
+                true,
+                cx,
+            );
+            return;
+        }
+        self.dismiss_footer_menu();
+        let options = resolve_qr_address_options(&self.snapshot);
+        let selected_ip = options
+            .first()
+            .map(|o| o.ip.clone())
+            .unwrap_or_else(|| self.snapshot.connect_ip.clone());
+        match QrModalState::build(
+            &self.snapshot,
+            QrModalTarget::Owner,
+            self.snapshot.access_token.clone(),
+            selected_ip,
+        ) {
+            Ok(modal) => {
+                self.qr_modal = Some(modal);
+                self.qr_opening_token_id = None;
+                self.qr_copied_until = None;
+                cx.notify();
+            }
+            Err(err) => {
+                self.show_toast(
+                    i18n::t_fmt(lang, MsgKey::HostCardQrEncodeErr, &[("error", &err)]),
+                    true,
+                    cx,
+                );
+            }
+        }
+    }
+
+    fn open_scoped_qr_modal(&mut self, token: ScopedTokenDto, cx: &mut Context<Self>) {
+        let lang = self.resolved_language;
+        if self.backend.is_unreachable() {
+            self.show_toast(
+                i18n::t(lang, MsgKey::HostCardErrServiceUnavailable).into_owned(),
+                true,
+                cx,
+            );
+            return;
+        }
+        if self.qr_opening_token_id.is_some() {
+            return;
+        }
+        self.dismiss_footer_menu();
+        let tid = token.id.clone();
+        let label = token.label.clone();
+        let role = token.role;
+        let expires_at_iso = token.expires_at.clone();
+        let expires_at_unix = expires_at_iso
+            .as_deref()
+            .and_then(|iso| chrono::DateTime::parse_from_rfc3339(iso).ok())
+            .map(|dt| dt.timestamp());
+        let target = QrModalTarget::Scoped {
+            token_id: tid.clone(),
+            label,
+            role,
+            expires_at_iso,
+            expires_at_unix,
+        };
+        self.qr_opening_token_id = Some(tid.clone());
+        cx.notify();
+
+        match &self.backend {
+            HostBackend::Local(shared) => {
+                let shared_bg = shared.clone();
+                let req_tid = tid.clone();
+                let expected_tid = tid;
+                let weak = cx.entity().downgrade();
+                cx.spawn(async move |_, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move { shared_bg.scoped_token_pairing_uri(&req_tid) })
+                        .await;
+                    let _ = weak.update(cx, |this, cx| {
+                        // Discard stale completion if user cancelled, hid to tray, revoked the
+                        // token, or opened another QR modal while this lookup was in flight.
+                        if this.qr_opening_token_id.as_deref() != Some(expected_tid.as_str())
+                            || this.hidden_in_tray.load(Ordering::Acquire)
+                        {
+                            if this.qr_opening_token_id.as_deref() == Some(expected_tid.as_str()) {
+                                this.qr_opening_token_id = None;
+                            }
+                            return;
+                        }
+                        this.qr_opening_token_id = None;
+                        match res {
+                            Ok((_, secret)) => this.finish_open_scoped_qr_modal(target, secret, cx),
+                            Err(err) => this.show_toast(err, true, cx),
+                        }
+                    });
+                })
+                .detach();
+            }
+            HostBackend::RemoteIpc { .. } => {
+                let req_tid = tid.clone();
+                let expected_tid = tid;
+                let weak = cx.entity().downgrade();
+                cx.spawn(async move |_, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move {
+                            ipc::send_ipc_request(&IpcRequest::CopyScopedTokenLink {
+                                token_id: req_tid,
+                            })
+                        })
+                        .await;
+                    let _ = weak.update(cx, |this, cx| {
+                        if this.qr_opening_token_id.as_deref() != Some(expected_tid.as_str())
+                            || this.hidden_in_tray.load(Ordering::Acquire)
+                        {
+                            if this.qr_opening_token_id.as_deref() == Some(expected_tid.as_str()) {
+                                this.qr_opening_token_id = None;
+                            }
+                            return;
+                        }
+                        this.qr_opening_token_id = None;
+                        match res {
+                            Ok(IpcResponse::PairingLink {
+                                snapshot,
+                                token: secret,
+                                ..
+                            }) => {
+                                this.backend = HostBackend::RemoteIpc { unreachable: false };
+                                this.apply_snapshot(*snapshot, cx);
+                                this.finish_open_scoped_qr_modal(target, secret, cx);
+                            }
+                            Ok(IpcResponse::Error { message }) => {
+                                this.show_toast(message, true, cx);
+                            }
+                            Ok(_) => {
+                                let msg = i18n::t(
+                                    this.resolved_language,
+                                    MsgKey::HostCardErrUnexpectedServiceResp,
+                                )
+                                .into_owned();
+                                this.show_toast(msg, true, cx);
+                            }
+                            Err(err) => {
+                                this.backend = HostBackend::RemoteIpc { unreachable: true };
+                                this.show_toast(err, true, cx);
+                            }
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    fn finish_open_scoped_qr_modal(
+        &mut self,
+        target: QrModalTarget,
+        secret: String,
+        cx: &mut Context<Self>,
+    ) {
+        let options = resolve_qr_address_options(&self.snapshot);
+        let selected_ip = options
+            .first()
+            .map(|o| o.ip.clone())
+            .unwrap_or_else(|| self.snapshot.connect_ip.clone());
+        match QrModalState::build(&self.snapshot, target, secret, selected_ip) {
+            Ok(modal) => {
+                if modal.is_invalidated_by(&self.snapshot, chrono::Utc::now().timestamp()) {
+                    drop(modal);
+                    let msg = i18n::t(self.resolved_language, MsgKey::HostCardQrClosedExpired)
+                        .into_owned();
+                    self.show_toast(msg, true, cx);
+                    return;
+                }
+                self.qr_modal = Some(modal);
+                self.qr_copied_until = None;
+                self.tick_wake.notify_one();
+                cx.notify();
+            }
+            Err(err) => {
+                let msg = i18n::t_fmt(
+                    self.resolved_language,
+                    MsgKey::HostCardQrEncodeErr,
+                    &[("error", &err)],
+                );
+                self.show_toast(msg, true, cx);
+            }
+        }
+    }
+
+    fn select_qr_address(&mut self, next_ip: String, cx: &mut Context<Self>) {
+        if let Some(ref mut modal) = self.qr_modal {
+            if modal.selected_ip == next_ip && modal.addr_error.is_none() {
+                return;
+            }
+            if let Err(err) = modal.rebuild_for_ip(&self.snapshot, next_ip) {
+                modal.addr_error = Some(i18n::t_fmt(
+                    self.resolved_language,
+                    MsgKey::HostCardQrEncodeErr,
+                    &[("error", &err)],
+                ));
+            }
+            cx.notify();
+        }
+    }
+
+    fn copy_qr_modal_uri(&mut self, cx: &mut Context<Self>) {
+        let Some(ref modal) = self.qr_modal else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(modal.uri.as_str().to_string()));
+        self.qr_copied_until = Some(Instant::now() + Duration::from_millis(1600));
+        self.tick_wake.notify_one();
+        cx.notify();
+    }
+
+    fn check_and_invalidate_qr_modal(&mut self, cx: &mut Context<Self>) -> bool {
+        let now_unix = chrono::Utc::now().timestamp();
+        let invalidated = self
+            .qr_modal
+            .as_ref()
+            .is_some_and(|m| m.is_invalidated_by(&self.snapshot, now_unix));
+        if invalidated {
+            self.close_qr_modal_silently();
+            let msg =
+                i18n::t(self.resolved_language, MsgKey::HostCardQrClosedExpired).into_owned();
+            self.show_toast(msg, true, cx);
+            return true;
+        }
+        false
     }
 
     fn on_restored_from_tray(&mut self, cx: &mut Context<Self>) {
@@ -1654,6 +2067,10 @@ impl HostCardView {
                 self.update_overlay_open = false;
                 cx.notify();
             }
+            return true;
+        }
+        if self.qr_modal.is_some() || self.qr_opening_token_id.is_some() {
+            self.close_qr_modal(cx);
             return true;
         }
         if self.dismiss_footer_menu() {
@@ -1779,6 +2196,7 @@ impl HostCardView {
             && snapshot.support_chat_unread > 0;
         self.snapshot = snapshot;
         self.snapshot_at = Instant::now();
+        let qr_closed = self.check_and_invalidate_qr_modal(cx);
         let lang_changed = self.sync_language_from_snapshot(cx);
         if chat_grew {
             self.chat_scroll.set_offset(point(px(0.), px(-1_000_000.)));
@@ -1841,7 +2259,7 @@ impl HostCardView {
                     .detach();
             }
             cx.notify();
-        } else if (!unchanged || cleared_update_banner || lang_changed)
+        } else if (!unchanged || cleared_update_banner || lang_changed || qr_closed)
             && !self.hidden_in_tray.load(Ordering::Relaxed)
         {
             cx.notify();
@@ -2109,6 +2527,21 @@ impl HostCardView {
                     false,
                 )
             }
+            PermissionKind::Gamepad => {
+                let next = !self.snapshot.allow_gamepad;
+                let ready = self.snapshot.vigembus_installed;
+                (
+                    next,
+                    if !next {
+                        MsgKey::HostCardToastGamepadDisabled
+                    } else if ready {
+                        MsgKey::HostCardSettingsGamepadSubReady
+                    } else {
+                        MsgKey::HostCardSettingsGamepadSubMissing
+                    },
+                    !next || !ready,
+                )
+            }
             PermissionKind::Quic => {
                 let next = !self.snapshot.allow_quic;
                 (
@@ -2344,6 +2777,32 @@ impl HostCardView {
                         })
                         .detach();
                     }
+                    PermissionKind::Gamepad => {
+                        shared.allow_gamepad.store(next, Ordering::SeqCst);
+                        let shared_bg = shared.clone();
+                        let weak = cx.entity().downgrade();
+                        cx.spawn(async move |_, cx| {
+                            let res = cx
+                                .background_executor()
+                                .spawn(async move { shared_bg.sync_gamepad_policy_from_atomic() })
+                                .await;
+                            let _ = weak.update(cx, |this, cx| {
+                                this.sync_local_state(cx);
+                                if let Err(err) = res {
+                                    tracing::warn!(
+                                        "Failed persisting allowGamepad={next}: {err}"
+                                    );
+                                    this.dismiss_footer_menu();
+                                    this.show_toast(
+                                        i18n::t_fmt(this.resolved_language, MsgKey::HostCardToastSaveSettingErr, &[("error", &err)]),
+                                        true,
+                                        cx,
+                                    );
+                                }
+                            });
+                        })
+                        .detach();
+                    }
                     PermissionKind::Quic => {
                         shared.allow_quic.store(next, Ordering::SeqCst);
                         shared.quic_notify.notify_waiters();
@@ -2442,6 +2901,15 @@ impl HostCardView {
                 if matches!(kind, PermissionKind::RemoteShell | PermissionKind::FileBrowser)
                     && self.service_lacks_m15_ipc()
                 {
+                    self.dismiss_footer_menu();
+                    self.show_toast(
+                        i18n::t(lang, MsgKey::HostCardToastUpgradeSetting).into_owned(),
+                        true,
+                        cx,
+                    );
+                    return;
+                }
+                if kind == PermissionKind::Gamepad && self.service_lacks_m25_ipc() {
                     self.dismiss_footer_menu();
                     self.show_toast(
                         i18n::t(lang, MsgKey::HostCardToastUpgradeSetting).into_owned(),
@@ -2608,6 +3076,13 @@ impl HostCardView {
     }
 
     fn rotate_token(&mut self, cx: &mut Context<Self>) {
+        if self
+            .qr_modal
+            .as_ref()
+            .is_some_and(|m| matches!(m.target, QrModalTarget::Owner))
+        {
+            self.close_qr_modal_silently();
+        }
         match &self.backend {
             HostBackend::Local(shared) => {
                 let shared_bg = shared.clone();
@@ -3828,6 +4303,15 @@ impl HostCardView {
         )
     }
 
+    pub(crate) fn service_lacks_m25_ipc(&self) -> bool {
+        update_ui::service_lacks_m25_ipc(
+            self.backend.is_remote(),
+            !self.backend.is_unreachable(),
+            &self.snapshot.host_version,
+            env!("CARGO_PKG_VERSION"),
+        )
+    }
+
     pub(crate) fn effective_version(&self) -> String {
         update_ui::effective_current_version(
             self.backend.is_remote(),
@@ -4873,6 +5357,24 @@ impl HostCardView {
             self.copied_scoped_token = None;
             need_repaint = true;
         }
+        if let Some(exp) = self.qr_copied_until
+            && now >= exp
+        {
+            self.qr_copied_until = None;
+            need_repaint = true;
+        }
+        if self.check_and_invalidate_qr_modal(cx) {
+            need_repaint = true;
+        }
+        let has_live_qr_ttl = self.qr_modal.as_ref().is_some_and(|m| {
+            matches!(
+                m.target,
+                QrModalTarget::Scoped {
+                    expires_at_unix: Some(_),
+                    ..
+                }
+            )
+        });
         let has_live_activity = self.active_tab == HostCardTab::Activity
             && !self.backend.is_unreachable()
             && self
@@ -4892,7 +5394,8 @@ impl HostCardView {
                 || !self.snapshot.clients.is_empty()
                 || !self.snapshot.pending_knocks.is_empty()
                 || has_live_activity
-                || has_live_access_ttl)
+                || has_live_access_ttl
+                || has_live_qr_ttl)
         {
             cx.notify();
         }
@@ -5854,73 +6357,128 @@ impl Render for HostCardView {
                                                 div()
                                                     .w_full()
                                                     .flex()
+                                                    .flex_wrap()
                                                     .items_center()
                                                     .justify_between()
-                                                    .gap(px(8.))
+                                                    .gap(px(6.))
                                                     .child(section_eyebrow(
                                                         i18n::t(lang, MsgKey::HostCardSecConnection).into_owned(),
                                                     ))
                                                     .child(
                                                         div()
-                                                            .id("copy-pairing-link-btn")
                                                             .flex_none()
-                                                            .h(px(22.))
-                                                            .px(px(7.))
-                                                            .rounded(px(RADIUS_SM))
-                                                            .bg(if copied_link {
-                                                                live_bg()
-                                                            } else {
-                                                                bg_card()
-                                                            })
-                                                            .border_1()
-                                                            .border_color(if copied_link {
-                                                                live_border()
-                                                            } else {
-                                                                border_hairline()
-                                                            })
                                                             .flex()
                                                             .items_center()
                                                             .gap(px(5.))
-                                                            .cursor_pointer()
-                                                            .hover(|s| {
-                                                                if copied_link {
-                                                                    s
-                                                                } else {
-                                                                    s.bg(bg_card_hover())
-                                                                        .border_color(border_strong())
-                                                                }
-                                                            })
-                                                            .on_click(cx.listener(
-                                                                |this, _, _, cx| {
-                                                                    this.copy_pairing_link(cx);
-                                                                },
-                                                            ))
-                                                            .child(if copied_link {
-                                                                Icon::new(IconName::Check)
-                                                                    .size(px(11.5))
-                                                                    .text_color(live_text())
-                                                                    .into_any_element()
-                                                            } else {
-                                                                Icon::new(HostIcon::Link2)
-                                                                    .size(px(11.5))
-                                                                    .text_color(text_secondary())
-                                                                    .into_any_element()
-                                                            })
                                                             .child(
                                                                 div()
-                                                                    .whitespace_nowrap()
-                                                                    .text_size(px(11.))
-                                                                    .font_weight(FontWeight::MEDIUM)
-                                                                    .text_color(if copied_link {
-                                                                        live_text()
+                                                                    .id("copy-pairing-link-btn")
+                                                                    .flex_none()
+                                                                    .h(px(22.))
+                                                                    .px(px(7.))
+                                                                    .rounded(px(RADIUS_SM))
+                                                                    .bg(if copied_link {
+                                                                        live_bg()
                                                                     } else {
-                                                                        text_primary()
+                                                                        bg_card()
                                                                     })
-                                                                    .child(if copied_link {
-                                                                        i18n::t(lang, MsgKey::HostCardCopiedLink).into_owned()
+                                                                    .border_1()
+                                                                    .border_color(if copied_link {
+                                                                        live_border()
                                                                     } else {
-                                                                        i18n::t(lang, MsgKey::HostCardCopyPairingLink).into_owned()
-                                                                    }),
+                                                                        border_hairline()
+                                                                    })
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap(px(5.))
+                                                                    .cursor_pointer()
+                                                                    .hover(|s| {
+                                                                        if copied_link {
+                                                                            s
+                                                                        } else {
+                                                                            s.bg(bg_card_hover())
+                                                                                .border_color(border_strong())
+                                                                        }
+                                                                    })
+                                                                    .on_click(cx.listener(
+                                                                        |this, _, _, cx| {
+                                                                            this.copy_pairing_link(cx);
+                                                                        },
+                                                                    ))
+                                                                    .child(if copied_link {
+                                                                        Icon::new(IconName::Check)
+                                                                            .size(px(11.5))
+                                                                            .text_color(live_text())
+                                                                            .into_any_element()
+                                                                    } else {
+                                                                        Icon::new(HostIcon::Link2)
+                                                                            .size(px(11.5))
+                                                                            .text_color(text_secondary())
+                                                                            .into_any_element()
+                                                                    })
+                                                                    .child(
+                                                                        div()
+                                                                            .whitespace_nowrap()
+                                                                            .text_size(px(11.))
+                                                                            .font_weight(FontWeight::MEDIUM)
+                                                                            .text_color(if copied_link {
+                                                                                live_text()
+                                                                            } else {
+                                                                                text_primary()
+                                                                            })
+                                                                            .child(if copied_link {
+                                                                                i18n::t(lang, MsgKey::HostCardCopiedLink).into_owned()
+                                                                            } else {
+                                                                                i18n::t(lang, MsgKey::HostCardCopyPairingLink).into_owned()
+                                                                            }),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .id("show-owner-qr-btn")
+                                                                    .flex_none()
+                                                                    .h(px(22.))
+                                                                    .px(px(7.))
+                                                                    .rounded(px(RADIUS_SM))
+                                                                    .bg(bg_card())
+                                                                    .border_1()
+                                                                    .border_color(border_hairline())
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap(px(4.))
+                                                                    .when(!unreachable, |btn| {
+                                                                        btn.cursor_pointer()
+                                                                            .hover(|s| {
+                                                                                s.bg(bg_card_hover())
+                                                                                    .border_color(border_strong())
+                                                                            })
+                                                                            .on_click(cx.listener(
+                                                                                |this, _, _, cx| {
+                                                                                    this.open_owner_qr_modal(cx);
+                                                                                },
+                                                                            ))
+                                                                    })
+                                                                    .child(
+                                                                        Icon::new(HostIcon::QrCode)
+                                                                            .size(px(11.5))
+                                                                            .text_color(if unreachable {
+                                                                                text_dim()
+                                                                            } else {
+                                                                                text_secondary()
+                                                                            }),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .whitespace_nowrap()
+                                                                            .text_size(px(11.))
+                                                                            .font_weight(FontWeight::MEDIUM)
+                                                                            .text_color(if unreachable {
+                                                                                text_dim()
+                                                                            } else {
+                                                                                text_primary()
+                                                                            })
+                                                                            .child(i18n::t(lang, MsgKey::HostCardBtnShowQr).into_owned()),
+                                                                    ),
                                                             ),
                                                     ),
                                             )
@@ -6701,7 +7259,9 @@ impl Render for HostCardView {
                     ),
             )
             // ---- FLOATING MICRO TOAST (HIDDEN WHEN A POPOVER OR MODAL IS OPEN) ----
-            .when(self.open_menu.is_none() && !self.update_overlay_open, |root| {
+            .when(
+                self.open_menu.is_none() && !self.update_overlay_open && self.qr_modal.is_none(),
+                |root| {
                 root.when_some(self.toast.as_ref(), |root, t| {
                     root.child(
                         div()
@@ -6744,6 +7304,10 @@ impl Render for HostCardView {
             // ---- ANCHORED FOOTER POPOVER (SETTINGS / HELP) ----
             .when_some(self.open_menu, |root, menu| {
                 root.child(self.render_footer_popover(menu, is_service, unreachable, cx))
+            })
+            // ---- MONOCHROME QR CODE PAIRING MODAL ----
+            .when_some(self.qr_modal.as_ref(), |root, modal| {
+                root.child(self.render_qr_modal(modal, cx))
             })
             // ---- CENTERED UPDATE OVERLAY ----
             .when_some(
@@ -8019,6 +8583,8 @@ impl HostCardView {
                                                 .children(tokens.into_iter().enumerate().map(|(ix, tok)| {
                                                     let tid_copy = tok.id.clone();
                                                     let tid_rev = tok.id.clone();
+                                                    let tok_for_qr = tok.clone();
+                                                    let qr_busy = self.qr_opening_token_id.is_some();
                                                     let active_c = tok.active_clients;
                                                     let is_copied = self
                                                         .copied_scoped_token
@@ -8195,6 +8761,52 @@ impl HostCardView {
                                                                                 })
                                                                                 .into_any_element()
                                                                         })
+                                                                        .when(!is_exhausted, |btns| {
+                                                                            btns.child(
+                                                                                div()
+                                                                                    .id(("scoped-show-qr", ix))
+                                                                                    .h(px(22.))
+                                                                                    .px(px(6.))
+                                                                                    .rounded(px(RADIUS_XS))
+                                                                                    .bg(bg_elevated())
+                                                                                    .border_1()
+                                                                                    .border_color(border_hairline())
+                                                                                    .flex()
+                                                                                    .items_center()
+                                                                                    .gap(px(3.))
+                                                                                    .when(!unreachable && !qr_busy, |b| {
+                                                                                        b.cursor_pointer()
+                                                                                            .hover(|s| {
+                                                                                                s.bg(bg_card_hover())
+                                                                                                    .border_color(border_strong())
+                                                                                            })
+                                                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                                                this.open_scoped_qr_modal(tok_for_qr.clone(), cx);
+                                                                                            }))
+                                                                                    })
+                                                                                    .child(
+                                                                                        Icon::new(HostIcon::QrCode)
+                                                                                            .size(px(10.5))
+                                                                                            .text_color(if unreachable || qr_busy {
+                                                                                                text_dim()
+                                                                                            } else {
+                                                                                                text_secondary()
+                                                                                            }),
+                                                                                    )
+                                                                                    .child(
+                                                                                        div()
+                                                                                            .whitespace_nowrap()
+                                                                                            .text_size(px(10.5))
+                                                                                            .font_weight(FontWeight::MEDIUM)
+                                                                                            .text_color(if unreachable || qr_busy {
+                                                                                                text_dim()
+                                                                                            } else {
+                                                                                                text_primary()
+                                                                                            })
+                                                                                            .child(i18n::t(lang, MsgKey::HostCardBtnShowQr).into_owned()),
+                                                                                    ),
+                                                                            )
+                                                                        })
                                                                         .child(
                                                                             div()
                                                                                 .id(("scoped-revoke-btn", ix))
@@ -8295,6 +8907,49 @@ impl HostCardView {
                                                             } else {
                                                                 i18n::t(lang, MsgKey::HostCardAccessBtnCopyLink).into_owned()
                                                             }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id("access-owner-show-qr")
+                                                            .h(px(22.))
+                                                            .px(px(6.))
+                                                            .rounded(px(RADIUS_XS))
+                                                            .bg(bg_card())
+                                                            .border_1()
+                                                            .border_color(border_hairline())
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(3.))
+                                                            .when(!unreachable, |b| {
+                                                                b.cursor_pointer()
+                                                                    .hover(|s| {
+                                                                        s.bg(bg_card_hover())
+                                                                            .border_color(border_strong())
+                                                                    })
+                                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                                        this.open_owner_qr_modal(cx);
+                                                                    }))
+                                                            })
+                                                            .child(
+                                                                Icon::new(HostIcon::QrCode)
+                                                                    .size(px(10.5))
+                                                                    .text_color(if unreachable {
+                                                                        text_dim()
+                                                                    } else {
+                                                                        text_secondary()
+                                                                    }),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .whitespace_nowrap()
+                                                                    .text_size(px(10.5))
+                                                                    .text_color(if unreachable {
+                                                                        text_dim()
+                                                                    } else {
+                                                                        text_secondary()
+                                                                    })
+                                                                    .child(i18n::t(lang, MsgKey::HostCardBtnShowQr).into_owned()),
+                                                            ),
                                                     )
                                                     .child(
                                                         div()
@@ -8709,6 +9364,534 @@ impl HostCardView {
                     })
                     .into_any_element()
             })
+    }
+
+    fn render_qr_modal(&self, modal: &QrModalState, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = self.resolved_language;
+        let options = resolve_qr_address_options(&self.snapshot);
+        let selected_ip = modal.selected_ip.clone();
+        let loopback_warn = is_loopback_address(&selected_ip, &options);
+        let qr_copied = self
+            .qr_copied_until
+            .is_some_and(|exp| Instant::now() < exp);
+
+        let (is_owner, scope_badge, scoped_label): (bool, String, Option<String>) =
+            match &modal.target {
+                QrModalTarget::Owner => (
+                    true,
+                    i18n::t(lang, MsgKey::HostCardQrScopeOwner).into_owned(),
+                    None,
+                ),
+                QrModalTarget::Scoped {
+                    label,
+                    role,
+                    expires_at_iso,
+                    ..
+                } => {
+                    let role_str = audit::localized_token_role_label(*role, lang).into_owned();
+                    let expiry_str = match expires_at_iso.as_deref() {
+                        Some(iso) => format_scoped_token_expiry_localized(iso, lang),
+                        None => {
+                            i18n::t(lang, MsgKey::HostCardAccessNeverExpires).into_owned()
+                        }
+                    };
+                    (
+                        false,
+                        i18n::t_fmt(
+                            lang,
+                            MsgKey::HostCardQrScopeScoped,
+                            &[("role", &role_str), ("expiry", &expiry_str)],
+                        ),
+                        Some(label.clone()),
+                    )
+                }
+            };
+
+        let qr_visual: AnyElement = match &modal.matrix {
+            Ok(mat) => div()
+                .w_full()
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .size(px(216.))
+                        .p(px(4.))
+                        .rounded(px(RADIUS_SM))
+                        .bg(rgba(0xffffffff))
+                        .border_1()
+                        .border_color(border_hairline())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(render_qr_canvas(mat.clone(), 208.0)),
+                )
+                .into_any_element(),
+            Err(err) => div()
+                .w_full()
+                .p(px(10.))
+                .rounded(px(RADIUS_SM))
+                .bg(amber_bg())
+                .border_1()
+                .border_color(amber_border())
+                .text_size(px(11.))
+                .text_color(amber_text())
+                .child(i18n::t_fmt(
+                    lang,
+                    MsgKey::HostCardQrEncodeErr,
+                    &[("error", err)],
+                ))
+                .into_any_element(),
+        };
+
+        div()
+            .id("qr-modal-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x000000a8))
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p(px(16.))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.close_qr_modal(cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    this.close_qr_modal(cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .child(
+                div()
+                    .id("qr-modal-card")
+                    .w(px(356.))
+                    .max_h(px(CARD_HEIGHT - 44.))
+                    .min_h(px(0.))
+                    .rounded(px(RADIUS_MD))
+                    .bg(bg_elevated())
+                    .border_1()
+                    .border_color(border_hairline())
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    // Header
+                    .child(
+                        div()
+                            .flex_none()
+                            .w_full()
+                            .px(px(14.))
+                            .py(px(10.))
+                            .border_b_1()
+                            .border_color(border_subtle())
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(7.))
+                                    .child(
+                                        Icon::new(HostIcon::QrCode)
+                                            .size(px(14.))
+                                            .flex_none()
+                                            .text_color(text_white()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(text_white())
+                                            .child(
+                                                i18n::t(lang, MsgKey::HostCardQrTitle).into_owned(),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("qr-modal-close-icon")
+                                    .flex_none()
+                                    .size(px(24.))
+                                    .rounded(px(RADIUS_SM))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(bg_hover()))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.close_qr_modal(cx);
+                                    }))
+                                    .child(
+                                        Icon::new(IconName::Close)
+                                            .size(px(13.))
+                                            .text_color(text_secondary()),
+                                    ),
+                            ),
+                    )
+                    // Scrollable body (strict GPUI Flex wrapper around overflow_y_scrollbar)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h(px(0.))
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .id("qr-modal-scroll")
+                                    .size_full()
+                                    .overflow_y_scrollbar()
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .p(px(14.))
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(10.))
+                                            // Subtitle
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .text_size(px(11.5))
+                                                    .text_color(text_secondary())
+                                                    .child(
+                                                        i18n::t(lang, MsgKey::HostCardQrSubtitle)
+                                                            .into_owned(),
+                                                    ),
+                                            )
+                                            // Scope / expiry badge
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .px(px(9.))
+                                                    .py(px(6.))
+                                                    .rounded(px(RADIUS_SM))
+                                                    .bg(bg_card())
+                                                    .border_1()
+                                                    .border_color(border_subtle())
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(2.))
+                                                    .when_some(scoped_label, |card, lbl| {
+                                                        card.child(
+                                                            div()
+                                                                .w_full()
+                                                                .truncate()
+                                                                .text_size(px(11.5))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(text_white())
+                                                                .child(lbl),
+                                                        )
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .w_full()
+                                                            .truncate()
+                                                            .font_family(MONO_FONT)
+                                                            .text_size(px(10.5))
+                                                            .text_color(if is_owner {
+                                                                text_primary()
+                                                            } else {
+                                                                text_secondary()
+                                                            })
+                                                            .child(scope_badge),
+                                                    ),
+                                            )
+                                            // Monochrome QR code canvas
+                                            .child(qr_visual)
+                                            // Network address selector pills
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(5.))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(text_muted())
+                                                            .child(
+                                                                i18n::t(
+                                                                    lang,
+                                                                    MsgKey::HostCardQrAddrLabel,
+                                                                )
+                                                                .into_owned(),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .w_full()
+                                                            .flex()
+                                                            .flex_wrap()
+                                                            .gap(px(5.))
+                                                            .children(
+                                                                options
+                                                                    .iter()
+                                                                    .enumerate()
+                                                                    .map(|(ix, opt)| {
+                                                                        let is_sel =
+                                                                            opt.ip == selected_ip;
+                                                                        let ip_click =
+                                                                            opt.ip.clone();
+                                                                        let kind_lbl =
+                                                                            localized_qr_addr_kind(
+                                                                                opt.kind, lang,
+                                                                            );
+                                                                        div()
+                                                                            .id((
+                                                                                "qr-addr-pill",
+                                                                                ix,
+                                                                            ))
+                                                                            .h(px(23.))
+                                                                            .px(px(7.))
+                                                                            .rounded(px(RADIUS_XS))
+                                                                            .bg(if is_sel {
+                                                                                bg_selected()
+                                                                            } else {
+                                                                                bg_field()
+                                                                            })
+                                                                            .border_1()
+                                                                            .border_color(if is_sel {
+                                                                                border_strong()
+                                                                            } else {
+                                                                                border_subtle()
+                                                                            })
+                                                                            .flex()
+                                                                            .items_center()
+                                                                            .cursor_pointer()
+                                                                            .hover(|s| {
+                                                                                if is_sel {
+                                                                                    s
+                                                                                } else {
+                                                                                    s.bg(bg_hover())
+                                                                                        .border_color(
+                                                                                            border_hairline(),
+                                                                                        )
+                                                                                }
+                                                                            })
+                                                                            .on_click(cx.listener(
+                                                                                move |this,
+                                                                                      _,
+                                                                                      _,
+                                                                                      cx| {
+                                                                                    this.select_qr_address(
+                                                                                        ip_click.clone(),
+                                                                                        cx,
+                                                                                    );
+                                                                                },
+                                                                            ))
+                                                                            .font_family(MONO_FONT)
+                                                                            .text_size(px(10.5))
+                                                                            .text_color(if is_sel {
+                                                                                text_white()
+                                                                            } else {
+                                                                                text_secondary()
+                                                                            })
+                                                                            .child(format!(
+                                                                                "{kind_lbl} · {}",
+                                                                                opt.ip
+                                                                            ))
+                                                                    }),
+                                                            ),
+                                                    ),
+                                            )
+                                            // Inline IP-switch error banner (visible inside QR modal while toasts are hidden)
+                                            .when_some(modal.addr_error.clone(), |col, err_msg| {
+                                                col.child(
+                                                    div()
+                                                        .w_full()
+                                                        .px(px(9.))
+                                                        .py(px(7.))
+                                                        .rounded(px(RADIUS_SM))
+                                                        .bg(amber_bg())
+                                                        .border_1()
+                                                        .border_color(amber_border())
+                                                        .text_size(px(10.5))
+                                                        .text_color(amber_text())
+                                                        .child(err_msg),
+                                                )
+                                            })
+                                            // Loopback reachability warning (when bound only to 127.0.0.1)
+                                            .when(loopback_warn, |col| {
+                                                col.child(
+                                                    div()
+                                                        .w_full()
+                                                        .px(px(9.))
+                                                        .py(px(7.))
+                                                        .rounded(px(RADIUS_SM))
+                                                        .bg(amber_bg())
+                                                        .border_1()
+                                                        .border_color(amber_border())
+                                                        .text_size(px(10.5))
+                                                        .text_color(amber_text())
+                                                        .child(
+                                                            i18n::t(
+                                                                lang,
+                                                                MsgKey::HostCardQrAddrLoopbackWarn,
+                                                            )
+                                                            .into_owned(),
+                                                        ),
+                                                )
+                                            })
+                                            // Token-exposure amber warning
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .px(px(9.))
+                                                    .py(px(7.))
+                                                    .rounded(px(RADIUS_SM))
+                                                    .bg(amber_bg())
+                                                    .border_1()
+                                                    .border_color(amber_border())
+                                                    .text_size(px(10.5))
+                                                    .text_color(amber_text())
+                                                    .child(
+                                                        i18n::t(
+                                                            lang,
+                                                            MsgKey::HostCardQrTokenWarning,
+                                                        )
+                                                        .into_owned(),
+                                                    ),
+                                            )
+                                            // Owner scoped-link sharing tip
+                                            .when(is_owner, |col| {
+                                                col.child(
+                                                    div()
+                                                        .w_full()
+                                                        .text_size(px(10.5))
+                                                        .text_color(text_dim())
+                                                        .child(
+                                                            i18n::t(
+                                                                lang,
+                                                                MsgKey::HostCardQrOwnerTip,
+                                                            )
+                                                            .into_owned(),
+                                                        ),
+                                                )
+                                            }),
+                                    ),
+                            ),
+                    )
+                    // Footer dock
+                    .child(
+                        div()
+                            .flex_none()
+                            .w_full()
+                            .px(px(14.))
+                            .py(px(9.))
+                            .border_t_1()
+                            .border_color(border_subtle())
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .id("qr-modal-copy-link")
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h(px(28.))
+                                    .px(px(9.))
+                                    .rounded(px(RADIUS_SM))
+                                    .bg(if qr_copied { live_bg() } else { bg_card() })
+                                    .border_1()
+                                    .border_color(if qr_copied {
+                                        live_border()
+                                    } else {
+                                        border_hairline()
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(px(5.))
+                                    .cursor_pointer()
+                                    .hover(|s| {
+                                        if qr_copied {
+                                            s
+                                        } else {
+                                            s.bg(bg_card_hover()).border_color(border_strong())
+                                        }
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.copy_qr_modal_uri(cx);
+                                    }))
+                                    .child(if qr_copied {
+                                        Icon::new(IconName::Check)
+                                            .size(px(12.))
+                                            .flex_none()
+                                            .text_color(live_text())
+                                            .into_any_element()
+                                    } else {
+                                        Icon::new(HostIcon::Link2)
+                                            .size(px(12.))
+                                            .flex_none()
+                                            .text_color(text_secondary())
+                                            .into_any_element()
+                                    })
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if qr_copied {
+                                                live_text()
+                                            } else {
+                                                text_primary()
+                                            })
+                                            .child(if qr_copied {
+                                                i18n::t(lang, MsgKey::CommonCopied).into_owned()
+                                            } else {
+                                                i18n::t(lang, MsgKey::HostCardCopyPairingLink)
+                                                    .into_owned()
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("qr-modal-close-btn")
+                                    .flex_none()
+                                    .h(px(28.))
+                                    .px(px(12.))
+                                    .rounded(px(RADIUS_SM))
+                                    .bg(bg_card())
+                                    .border_1()
+                                    .border_color(border_hairline())
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| {
+                                        s.bg(bg_card_hover()).border_color(border_strong())
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.close_qr_modal(cx);
+                                    }))
+                                    .whitespace_nowrap()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(text_primary())
+                                    .child(i18n::t(lang, MsgKey::CommonClose).into_owned()),
+                            ),
+                    ),
+            )
     }
 
     fn render_footer_popover(
@@ -9710,6 +10893,95 @@ impl HostCardView {
                         unreachable,
                     ))
             })
+            // Row 2c6b: Opt-in Virtual Gamepad (Owner-only Xbox 360 via ViGEmBus; default Off)
+            .child({
+                let m25_ipc_unsupported = self.service_lacks_m25_ipc();
+                let allow_gamepad = self.snapshot.allow_gamepad;
+                let vigembus_installed = self.snapshot.vigembus_installed;
+                let active_gamepads = self.snapshot.active_gamepads;
+                let disabled = unreachable || m25_ipc_unsupported;
+                let (subtitle, sub_color) = if m25_ipc_unsupported {
+                    (
+                        i18n::t(resolved_lang, MsgKey::HostCardSettingsUpdateService).into_owned(),
+                        amber_text(),
+                    )
+                } else if active_gamepads > 0 {
+                    (
+                        i18n::t_plural(
+                            resolved_lang,
+                            MsgKey::HostCardSettingsGamepadActive,
+                            active_gamepads as u64,
+                            &[],
+                        ),
+                        live_text(),
+                    )
+                } else if vigembus_installed {
+                    (
+                        i18n::t(resolved_lang, MsgKey::HostCardSettingsGamepadSubReady)
+                            .into_owned(),
+                        text_dim(),
+                    )
+                } else {
+                    (
+                        i18n::t(resolved_lang, MsgKey::HostCardSettingsGamepadSubMissing)
+                            .into_owned(),
+                        if allow_gamepad {
+                            amber_text()
+                        } else {
+                            text_dim()
+                        },
+                    )
+                };
+                div()
+                    .id("settings-allow-gamepad")
+                    .w_full()
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(RADIUS_SM))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .when(!unreachable, |row| {
+                        row.cursor_pointer()
+                            .hover(|s| s.bg(bg_hover()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_permission(PermissionKind::Gamepad, cx);
+                            }))
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if disabled { text_dim() } else { text_primary() })
+                                    .child(
+                                        i18n::t(resolved_lang, MsgKey::HostCardSettingsGamepad)
+                                            .into_owned(),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_size(px(10.5))
+                                    .text_color(sub_color)
+                                    .child(subtitle),
+                            ),
+                    )
+                    .child(toggle_switch(
+                        allow_gamepad && !m25_ipc_unsupported,
+                        m25_ipc_unsupported,
+                        unreachable,
+                    ))
+            })
             // Row 2c7: QUIC UDP + TLS 1.3 transport (default On; falls back to TCP)
             .child({
                 let m16_ipc_unsupported = self.service_lacks_m16_ipc();
@@ -9974,6 +11246,22 @@ impl HostCardView {
                                             .text_size(px(10.5))
                                             .text_color(text_dim())
                                             .child(i18n::t(resolved_lang, MsgKey::HostCardSettingsDiscoveryLoopback).into_owned()),
+                                    )
+                                },
+                            )
+                            .when(
+                                !m4_ipc_unsupported
+                                    && !unreachable
+                                    && !self.snapshot.listen_is_loopback
+                                    && self.snapshot.listen_is_non_lan,
+                                |c| {
+                                    c.child(
+                                        div()
+                                            .w_full()
+                                            .truncate()
+                                            .text_size(px(10.5))
+                                            .text_color(amber_text())
+                                            .child(i18n::t(resolved_lang, MsgKey::HostCardSettingsDiscoveryNonLan).into_owned()),
                                     )
                                 },
                             ),
@@ -11188,6 +12476,44 @@ fn format_idle_subtitle(is_service: bool, unreachable: bool, fps: u32) -> String
     format_idle_subtitle_localized(is_service, unreachable, fps, ResolvedLanguage::ENGLISH)
 }
 
+fn render_qr_canvas(matrix: Arc<QrMatrix>, size_px: f32) -> impl IntoElement {
+    canvas(
+        |bounds, _window, _cx| bounds,
+        move |bounds, _, window, _cx| {
+            let ox: f32 = bounds.origin.x.into();
+            let oy: f32 = bounds.origin.y.into();
+            let w: f32 = bounds.size.width.into();
+            let h: f32 = bounds.size.height.into();
+            let dim = w.min(h).max(1.0);
+
+            window.paint_quad(fill(bounds, rgba(0xffffffff)));
+
+            let mod_count = matrix.size();
+            if mod_count == 0 {
+                return;
+            }
+            let total_mods = mod_count.saturating_add(QR_QUIET_ZONE_MODULES.saturating_mul(2));
+            let cell = (dim / total_mods as f32).floor().max(1.0);
+            let symbol_px = cell * (total_mods as f32);
+            let start_x = ox + ((w - symbol_px) * 0.5).floor();
+            let start_y = oy + ((h - symbol_px) * 0.5).floor();
+            let qz_px = cell * (QR_QUIET_ZONE_MODULES as f32);
+
+            for (y, x_start, run_len) in matrix.dark_row_spans() {
+                let rx = start_x + qz_px + (x_start as f32) * cell;
+                let ry = start_y + qz_px + (y as f32) * cell;
+                let rw = (run_len as f32) * cell;
+                window.paint_quad(fill(
+                    Bounds::new(point(px(rx), px(ry)), size(px(rw), px(cell))),
+                    rgba(0x000000ff),
+                ));
+            }
+        },
+    )
+    .size(px(size_px))
+    .flex_none()
+}
+
 fn section_divider() -> impl IntoElement {
     div()
         .w_full()
@@ -12103,5 +13429,112 @@ mod tests {
         assert!(!super::should_submit_host_chat_enter(false, true));
         assert!(!super::should_submit_host_chat_enter(true, false));
         assert!(!super::should_submit_host_chat_enter(true, true));
+    }
+
+    #[test]
+    fn host_card_qr_modal_state_builds_switches_ips_and_invalidates_cleanly() {
+        use super::{
+            HostSnapshot, PairingAddressKind, PairingAddressOption, QrModalState, QrModalTarget,
+            ScopedTokenDto, TokenPermissions, TokenRole, classify_ip_kind, is_loopback_address,
+            resolve_qr_address_options,
+        };
+
+        // RFC 1918 fixture for Lan classification
+        assert_eq!(classify_ip_kind("192.168.1.25"), PairingAddressKind::Lan);
+        assert_eq!(classify_ip_kind("100.64.10.2"), PairingAddressKind::Tailscale);
+        assert_eq!(classify_ip_kind("127.0.0.1"), PairingAddressKind::Loopback);
+        assert_eq!(classify_ip_kind("192.0.2.10"), PairingAddressKind::Other);
+
+        let mut fixture = crate::SharedHostState::new_test_fixture();
+        fixture.cert_fp =
+            "01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF"
+                .into();
+        let mut snap = HostSnapshot::from_shared(&fixture);
+
+        // Legacy snapshot fallback (empty pairing_addresses) synthesizes option from connect_ip.
+        snap.pairing_addresses.clear();
+        snap.connect_ip = "127.0.0.1".into();
+        let fallback_opts = resolve_qr_address_options(&snap);
+        assert_eq!(fallback_opts.len(), 1);
+        assert_eq!(fallback_opts[0].kind, PairingAddressKind::Loopback);
+        assert!(is_loopback_address("127.0.0.1", &fallback_opts));
+
+        // Explicit LAN + Tailscale options build and switch IP cleanly without re-querying IPC.
+        snap.pairing_addresses = vec![
+            PairingAddressOption {
+                ip: "192.0.2.10".into(),
+                kind: PairingAddressKind::Lan,
+                adapter_label: Some("Ethernet".into()),
+            },
+            PairingAddressOption {
+                ip: "100.64.0.5".into(),
+                kind: PairingAddressKind::Tailscale,
+                adapter_label: Some("Tailscale".into()),
+            },
+        ];
+        let mut owner_modal = QrModalState::build(
+            &snap,
+            QrModalTarget::Owner,
+            snap.access_token.clone(),
+            "192.0.2.10".into(),
+        )
+        .expect("owner QR modal");
+        assert!(owner_modal.matrix.is_ok());
+        assert!(owner_modal.uri.contains("host=192.0.2.10"));
+        assert!(owner_modal.uri.contains("fp=0123456789abcdef"));
+        assert!(!owner_modal.is_invalidated_by(&snap, 1_700_000_000));
+
+        // Switch IP pill to Tailscale -> URI & matrix update in place.
+        owner_modal
+            .rebuild_for_ip(&snap, "100.64.0.5".into())
+            .expect("rebuild IP");
+        assert_eq!(owner_modal.selected_ip, "100.64.0.5");
+        assert!(owner_modal.uri.contains("host=100.64.0.5"));
+        assert!(owner_modal.matrix.is_ok());
+
+        // Rotating primary Owner token invalidates open Owner QR modal immediately.
+        let mut rotated_snap = snap.clone();
+        rotated_snap.access_token = "VXD-DEMO-9999-8888-7777".into();
+        assert!(owner_modal.is_invalidated_by(&rotated_snap, 1_700_000_000));
+
+        // Scoped QR modal invalidates on expiry, revocation, or single-use exhaustion.
+        snap.scoped_tokens.push(ScopedTokenDto {
+            id: "tok-12345678".into(),
+            label: "Mobile Guest".into(),
+            role: TokenRole::SupportGuest,
+            permissions: TokenPermissions::for_role(TokenRole::SupportGuest),
+            token_preview: "VXD-••••-ABCD".into(),
+            created_at: "2026-12-29T00:00:00Z".into(),
+            expires_at: Some("2026-12-29T01:00:00Z".into()),
+            max_uses: Some(1),
+            use_count: 0,
+            active_clients: 0,
+        });
+        let scoped_modal = QrModalState::build(
+            &snap,
+            QrModalTarget::Scoped {
+                token_id: "tok-12345678".into(),
+                label: "Mobile Guest".into(),
+                role: TokenRole::SupportGuest,
+                expires_at_iso: Some("2026-12-29T01:00:00Z".into()),
+                expires_at_unix: Some(1_800_000_000),
+            },
+            "VXD-DEMO-5555-6666-ABCD".into(),
+            "192.0.2.10".into(),
+        )
+        .expect("scoped QR modal");
+        assert!(scoped_modal.uri.contains("role=support_guest"));
+        assert!(scoped_modal.uri.contains("exp=1800000000"));
+        assert!(!scoped_modal.is_invalidated_by(&snap, 1_799_999_999));
+        // Wall-clock expiry
+        assert!(scoped_modal.is_invalidated_by(&snap, 1_800_000_000));
+        // Single-use exhausted
+        let mut exhausted_snap = snap.clone();
+        exhausted_snap.scoped_tokens[0].use_count = 1;
+        assert!(scoped_modal.is_invalidated_by(&exhausted_snap, 1_799_999_000));
+        // Revoked / removed
+        let mut revoked_snap = snap.clone();
+        revoked_snap.scoped_tokens.clear();
+        assert!(scoped_modal.is_invalidated_by(&revoked_snap, 1_799_999_000));
     }
 }

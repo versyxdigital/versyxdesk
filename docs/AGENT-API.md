@@ -2,10 +2,11 @@
 
 This guide is for **AI agents** and **developers building agent integrations** that operate remote Windows desktops through a running **VersyxDesk** instance (`versyxdesk.exe` or headless `versyxdesk-server.exe`).
 
-By default, VersyxDesk serves its local control plane at **`http://127.0.0.1:4680`**:
+By default, VersyxDesk serves its local control plane at **`http://127.0.0.1:4680`** (strictly loopback-only):
 - **Streamable HTTP MCP server:** `http://127.0.0.1:4680/mcp` (JSON-RPC 2.0 over `POST`, discovery JSON / SSE resource notifications over `GET` with `Accept: text/event-stream`, session teardown over `DELETE`; server name `versyxdesk`, **25 tools**, **MCP Prompts** backed by Playbooks, and **MCP Resources** with live SSE subscriptions)
 - **REST API:** `http://127.0.0.1:4680/api/*`
 - **WebSockets:** `ws://127.0.0.1:4680/ws/events` (telemetry, DVR, agent & MCP gate events) and `/ws/stream`
+- **Opt-In Mobile AI Co-Pilot Companion Bridge:** Disabled by default (`enabled: false`, separate TLS 1.3 listener defaulting to `127.0.0.1:4686` — see [§6](#6-opt-in-mobile-ai-co-pilot-companion-bridge-authenticated-tls-13)); never weakens `127.0.0.1:4680`'s loopback `security_guard_middleware`.
 
 ---
 
@@ -130,7 +131,7 @@ When multiple external MCP subagents or built-in agents collaborate on the same 
 - **`workspaceRegion` (`{ x, y, width, height }`):** Optional bounding box in native desktop pixels. Spatial targets (clicks, drags, scrolls, and resolved UIA/OCR elements — re-verified after Co-Pilot approval) outside `workspaceRegion` fail closed with an error before any wire input is sent.
 
 > **Strictly Human-Only Operations (Intentionally Excluded from MCP):**
-> Built-in paid agent spawning (`POST /api/agent/run`), Conversation Thread management (`/api/threads*`), Security Vault lock/configuration, `.vxdbackup` encrypted config export/import, SSH jump-host probing (`POST /api/hosts/ssh/probe`) and ad-hoc bastion configuration, Host Reachability Probes (`POST /api/hosts/reachability`), Remote Host Self-Updates, Wake-on-LAN, Remote Power Actions (`Lock` / `Sleep` / `Restart`), DVR Replay Export, Zero-Re-Encode Session Video Recording (`/api/sessions/{id}/recording*`), Attended Support (On-Screen Laser/Annotations & Host ↔ Client Chat `/api/sessions/{id}/chat`), Dynamic Display Resolution/DPI Resize, Privacy Curtain Mode, Customizable Windows Key Deck management (`/api/key-deck`, `/api/hosts/{id}/key-deck`), Fleet Playbook Dispatch, Visual Region Watchers, and Knock-to-Connect approval are **never exposed as MCP tools** so autonomous AI agents cannot trigger paid model fan-out, exfiltrate credentials/backups, probe networks, resize monitors, blank physical screens, lock/reboot machines, trigger binary upgrades, or bypass attended host approval.
+> Built-in paid agent spawning (`POST /api/agent/run`), Conversation Thread management (`/api/threads*`), Security Vault lock/configuration, `.vxdbackup` encrypted config export/import, Mobile Companion Bridge pairing/revocation/configuration, SSH jump-host probing (`POST /api/hosts/ssh/probe`) and ad-hoc bastion configuration, Host Reachability Probes (`POST /api/hosts/reachability`), Remote Host Self-Updates, Wake-on-LAN, Remote Power Actions (`Lock` / `Sleep` / `Restart`), DVR Replay Export, Zero-Re-Encode Session Video Recording (`/api/sessions/{id}/recording*`), Attended Support (On-Screen Laser/Annotations & Host ↔ Client Chat `/api/sessions/{id}/chat`), Dynamic Display Resolution/DPI Resize, Privacy Curtain Mode, Native Multi-Touch (`0x3F`) & Opt-In Virtual Gamepad (`0x3E`/`0x4C`), Customizable Windows Key Deck management (`/api/key-deck`, `/api/hosts/{id}/key-deck`), Fleet Playbook Dispatch, Visual Region Watchers, and Knock-to-Connect approval are **never exposed as MCP tools** so autonomous AI agents cannot trigger paid model fan-out, exfiltrate credentials/backups, pair mobile devices, probe networks, resize monitors, blank physical screens, lock/reboot machines, trigger binary upgrades, or bypass attended host approval.
 
 ### MCP Prompts (`prompts/list`, `prompts/get`)
 
@@ -298,7 +299,71 @@ Every non-human action (`ActionSource::Agent` or `ActionSource::Mcp`) passes thr
 
 ---
 
-## 6. Quick Smoke Test with `curl` / PowerShell
+## 6. Opt-In Mobile AI Co-Pilot Companion Bridge (Authenticated TLS 1.3)
+
+VersyxDesk ships an **opt-in, disabled-by-default** Mobile AI Co-Pilot Companion Bridge (`crates/versyxdesk-core/src/server/companion/` + cross-platform client `crates/versyxdesk-core/src/companion/`) that lets paired iOS and Android devices monitor multi-agent runs, chat in per-host threads, inspect Ghost Action Previews, and approve/deny/take over/stop runs — **without ever weakening `127.0.0.1:4680`'s strict loopback `security_guard_middleware`**.
+
+### Security & Transport Architecture
+
+- **Disabled by default (`0` sockets/tasks when off):** Defaults to `enabled: false`, `bind: "127.0.0.1"`, `port: 4686` (`COMPANION_DEFAULT_PORT`). Supports binding to loopback (`127.0.0.1`, accessed from mobile over an in-process SSH jump-host `direct-tcpip` tunnel), LAN/Tailscale (`0.0.0.0`), or a specific Tailscale/LAN IPv4 address.
+- **Strict TLS 1.3 + mandatory pre-auth pinning:** Serves HTTP/1.1 + WebSocket/SSE exclusively over TLS 1.3 (`rustls` over `ring`, ALPN `http/1.1`, `max_early_data_size = 0`, `send_tls13_tickets = 0`) using a persistent self-signed ECDSA P-256 identity (`companion-cert.der` + DPAPI-sealed `companion-key.sealed` via `CLIENT_COMPANION_KEY_DPAPI_ENTROPY`, held in `Zeroizing<Vec<u8>>`). Mobile clients verify `SHA-256(peer_cert_der) == pinned_fp` in constant time **before** sending any auth request.
+- **Channel-bound mutual HMAC-SHA256 (`VXDC-AUTH-V1` / `VXDC-SERVER-V1`):**
+  1. `POST /companion/v1/auth/challenge` returns `{ protocolVersion: 1, challengeId, serverNonce }` with **strictly zero desktop metadata** (single-use `challengeId` bound to `(peer_ip, cert_sha256)`, `30 s` TTL, capped at `4` per IP / `64` globally).
+  2. `POST /companion/v1/auth/verify` verifies `HMAC-SHA256(device_token, "VXDC-AUTH-V1" || cert_sha256 || server_nonce || client_nonce)` across all active paired devices (`MAX_COMPANION_DEVICES = 16`) via non-short-circuiting `subtle::ConstantTimeEq`, returning a mutual `serverHmac` (`"VXDC-SERVER-V1"`) and an ephemeral bearer `sessionToken` (`12 h` hard TTL, `30 m` idle TTL, max `4` sessions/device, `16` globally).
+- **Anti-abuse & perimeter hardening:** Rejects any request carrying a browser `Origin` header (`403 Forbidden`), enforces per-IP brute-force lockout (`5` failures including malformed verify JSON in `5 m` → `60 s` `429` + `Retry-After`), separates pre-auth TLS handshakes (`MAX_COMPANION_PREAUTH_CONNS = 16`, `10 s` handshake timeout) from authenticated connections (`MAX_COMPANION_CONNS = 32`), caps client responses during streaming via `http_body_util::Limited` (`8 MiB`), and restricts automatic keep-alive reconnect-and-retry to safe methods (`GET`/`HEAD`/`OPTIONS`) on pre-header stale-socket errors only.
+- **At-rest sealing, `.vxdbackup` exclusion & fail-closed `423 Locked` Vault gate:** Paired device tokens (`VXDC-...`) are sealed in `config.json` via Windows DPAPI or the active Master Passphrase, masked in `ConfigStore::get_sanitized_config()`, wiped in `strip_secrets_for_locked_ram()`, and **excluded from `/mcp` and `.vxdbackup` exports**. Locking the Security Vault synchronously invokes `COMPANION_BRIDGE.on_vault_locked()` inside `ConfigStore::lock_vault()`, immediately terminating all active WS (`4423`) / SSE streams and returning `423 Locked` on every Companion route.
+
+### Pairing URI (`versyxdesk://companion`)
+
+Generated on-demand from desktop **Security & Vault → Mobile Companion** (crisp `220 × 220` monochrome QR canvas) or headless `versyxdesk-server --companion-pair <LABEL>` (UTF-8 terminal QR):
+
+```text
+versyxdesk://companion?host=192.0.2.10&port=4686&fp=<64-hex-sha256>&token=VXDC-DEMO-...&name=STUDIO-PC&device=Phone&v=1[&tunnel=ssh]
+```
+
+### Scoped `/companion/v1/*` Route Table
+
+| Method | Path | Purpose & Guards |
+| :--- | :--- | :--- |
+| `POST` | `/companion/v1/auth/challenge` | Pre-auth single-use nonce challenge (`512 B` body cap; strictly zero desktop metadata) |
+| `POST` | `/companion/v1/auth/verify` | Channel-bound mutual HMAC-SHA256 verification (`2 KiB` cap; returns `serverHmac` + ephemeral bearer `sessionToken`) |
+| `POST` | `/companion/v1/auth/logout` | Invalidate the caller's active ephemeral session (`256 B` cap) |
+| `GET` | `/companion/v1/summary` | Least-privilege desktop summary: sanitized hosts (zero IPs/credentials/SSH bastions), active sessions, active runs (step screenshots stripped), enriched pending approvals with Ghost Action Preview metadata, watchers, and recent alerts |
+| `GET` | `/companion/v1/sessions/{id}` | Scoped session summary, active runs, cooperative lease/board snapshot, and recent MCP activity |
+| `GET` | `/companion/v1/sessions/{id}/snapshot` | Rate-limited (`<= 4 req/s` per device) viewport JPEG/PNG snapshot (`?maxWidth=960&format=jpeg`) with `desktopWidth`, `desktopHeight`, `frameSeq`, and `inputEpoch` headers |
+| `GET` | `/companion/v1/sessions/{id}/coop` | Current cooperative lease, `inputEpoch`, and Shared Coordination Board snapshot |
+| `POST` | `/companion/v1/sessions/{id}/coop/notes` | Post a human operator steering note to the session's Shared Coordination Board (`4 KiB` cap) |
+| `POST` | `/companion/v1/sessions/{id}/take-over` | Human-only emergency Take Over: stops active runs on the session, switches `controlMode` to `human`, and bumps `inputEpoch` (`1 KiB` cap) |
+| `GET` / `POST` | `/companion/v1/threads` | List per-host conversation threads or create a new thread (`16 KiB` cap) |
+| `GET` / `PATCH` / `DELETE` | `/companion/v1/threads/{id}` | Read full chronological thread, rename/archive, or delete (`4 KiB` cap) |
+| `POST` | `/companion/v1/threads/{id}/branch` | Branch a thread from an existing message (`4 KiB` cap) |
+| `POST` | `/companion/v1/threads/{id}/send` | Send a prompt message into a thread and start/steer an agent run (`64 KiB` cap) |
+| `GET` | `/companion/v1/playbooks` | List saved and built-in playbooks (read-only; `secret: true` defaults never present) |
+| `POST` | `/companion/v1/playbooks/{id}/run` | Run a saved or built-in Playbook (`64 KiB` cap); secret-parameter runs zeroize `params` via RAII guard, mask `display_goal`, set `skip_thread = true` & `redact_text_telemetry = true`, and disable `spawn_agents` |
+| `GET` | `/companion/v1/runs` · `/runs/{runId}` | List active runs or inspect a specific run (step screenshots stripped) |
+| `POST` | `/companion/v1/runs/stop` | Stop a specific run, session, or all active runs (`{ sessionId?, runId?, all? }`, `4 KiB` cap) |
+| `GET` | `/companion/v1/approvals` | List unified cross-session pending Co-Pilot + MCP approvals with bounds-clamped Ghost Action Preview metadata and relative `snapshotPath` |
+| `POST` | `/companion/v1/approvals/resolve` | Approve or deny a pending Co-Pilot step or MCP tool call (`{ kind, sessionId?, itemId, approved }`, `4 KiB` cap) |
+| `GET` (WS / SSE) | `/companion/v1/events/ws` · `/companion/v1/events` | Multiplexed real-time event streams (max `16` concurrent streams, bounded `256`-event queue shedding high-frequency `telemetry_update` first while preserving approvals/alerts/disconnects). Emits `companion_hello`, `session_list_changed`, `session_update`, `thread_updated`, `thread_deleted`, `agent_run_update`, `agent_step_update`, `agent_lease_update`, `coop_board_update`, `approval_queue_update`, `region_watcher_update`, `region_watcher_triggered`, `telemetry_update`, and `bridge_disconnect`. WebSocket close codes: `4423` (`vault_locked`), `4401` (`device_revoked`), `4408` (`session_expired`), `1001` (`bridge_disabled` / `cert_rotated`). |
+
+### Explicitly Excluded Routes (`404 Not Found` on Companion Bridge)
+
+The Companion listener mounts **only** `/companion/v1/*`. Requests to `/mcp*`, `/api/vault/*`, `/api/backup/*`, `/api/hosts*`, `/api/providers*`, `/api/config*`, `/api/playbooks/{id}/fleet-run`, Playbook CRUD (`POST`/`PUT`/`DELETE /api/playbooks*`), raw desktop input (`/api/sessions/{id}/action*`), file transfers, remote power, and Companion Bridge pairing/revocation management all fail closed with `404 Not Found`.
+
+### Headless Server (`versyxdesk-server`) Companion CLI & Env Flags
+
+| CLI Flag | Environment Variable | Purpose |
+| :--- | :--- | :--- |
+| `--companion-bridge` / `--no-companion-bridge` | `VERSYXDESK_COMPANION_BRIDGE` (`1`/`true`/`0`/`false`) | Enable or disable the opt-in TLS 1.3 Companion Bridge for this run |
+| `--companion-bind <IP>` | `VERSYXDESK_COMPANION_BIND` | Override Companion Bridge bind IP (default: config or `127.0.0.1`) |
+| `--companion-port <PORT>` | `VERSYXDESK_COMPANION_PORT` | Override Companion Bridge TLS 1.3 port (default: config or `4686`; must be `1024..=65535` and differ from `--port`) |
+| `--companion-pair <LABEL>` | *(CLI one-shot)* | Mint a revocable `VXDC-...` mobile device token, print `versyxdesk://companion?...` URI + UTF-8 terminal QR, and exit |
+| `--companion-list-devices` | *(CLI one-shot)* | Print sanitized paired mobile companion devices and exit |
+| `--companion-revoke <ID>` | *(CLI one-shot)* | Revoke a paired mobile device by ID and exit |
+
+---
+
+## 7. Quick Smoke Test with `curl` / PowerShell
 
 With `versyxdesk.exe` or `versyxdesk-server.exe` running on `127.0.0.1:4680`:
 

@@ -6,6 +6,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use tokio::sync::watch;
+use versyxdesk_core::desktop::discovery::{
+    PairingAddressOption, PairingUri, format_pairing_uri, normalize_cert_fingerprint_hex,
+};
 use versyxdesk_core::desktop::native_proto::{
     HeadlessDisplayStatus, SupportChatEventPayload, TokenPermissions, TokenRole,
 };
@@ -38,6 +41,7 @@ pub enum PermissionKind {
     AttendedSupport,
     RemoteShell,
     FileBrowser,
+    Gamepad,
     Quic,
     PauseScreen,
 }
@@ -101,6 +105,8 @@ pub struct HostSnapshot {
     pub host_version: String,
     pub host_name: String,
     pub connect_ip: String,
+    #[serde(default)]
+    pub pairing_addresses: Vec<PairingAddressOption>,
     pub listen_port: u16,
     pub cert_fp: String,
     pub access_token: String,
@@ -139,6 +145,12 @@ pub struct HostSnapshot {
     pub allow_remote_shell: bool,
     #[serde(default)]
     pub allow_file_browser: bool,
+    #[serde(default)]
+    pub allow_gamepad: bool,
+    #[serde(default)]
+    pub vigembus_installed: bool,
+    #[serde(default)]
+    pub active_gamepads: u32,
     #[serde(default = "default_true")]
     pub allow_quic: bool,
     #[serde(default)]
@@ -159,6 +171,8 @@ pub struct HostSnapshot {
     pub remote_update_eligible: bool,
     #[serde(default)]
     pub listen_is_loopback: bool,
+    #[serde(default)]
+    pub listen_is_non_lan: bool,
     pub pause_screen: bool,
     pub running_as_service: bool,
     pub active_desktop: String,
@@ -172,6 +186,16 @@ pub struct HostSnapshot {
         deserialize_with = "versyxdesk_core::i18n::deserialize_language_preference_or_default"
     )]
     pub language: versyxdesk_core::i18n::LanguagePreference,
+}
+
+fn is_non_lan_bind_addr(addr: std::net::SocketAddr) -> bool {
+    !addr.ip().is_loopback()
+        && !addr.ip().is_unspecified()
+        && !matches!(
+            addr.ip(),
+            std::net::IpAddr::V4(v4)
+                if versyxdesk_core::desktop::discovery::is_discoverable_lan_ipv4(v4)
+        )
 }
 
 impl HostSnapshot {
@@ -203,6 +227,7 @@ impl HostSnapshot {
             host_version: env!("CARGO_PKG_VERSION").to_string(),
             host_name: shared.host_name.clone(),
             connect_ip: shared.current_connect_ip(),
+            pairing_addresses: shared.pairing_addresses_snapshot(),
             listen_port: shared.listen_port,
             cert_fp: shared.cert_fp.clone(),
             access_token: shared.current_token(),
@@ -229,6 +254,9 @@ impl HostSnapshot {
             allow_attended_support: shared.allow_attended_support.load(Ordering::Relaxed),
             allow_remote_shell: shared.allow_remote_shell.load(Ordering::Relaxed),
             allow_file_browser: shared.allow_file_browser.load(Ordering::Relaxed),
+            allow_gamepad: shared.allow_gamepad.load(Ordering::Relaxed),
+            vigembus_installed: shared.gamepad_manager.driver_available(),
+            active_gamepads: shared.gamepad_manager.active_count(),
             allow_quic: shared.allow_quic.load(Ordering::Relaxed),
             quic_active: shared.quic_active.load(Ordering::Relaxed),
             active_shells: shared.shell_registry.active_count(),
@@ -243,6 +271,7 @@ impl HostSnapshot {
                 .map(|g| g.clone()),
             remote_update_eligible: shared.remote_update_eligible,
             listen_is_loopback: shared.listen_addr.ip().is_loopback(),
+            listen_is_non_lan: is_non_lan_bind_addr(shared.listen_addr),
             pause_screen: shared.pause_screen.load(Ordering::Relaxed),
             running_as_service: shared.running_as_service,
             active_desktop,
@@ -264,15 +293,42 @@ impl HostSnapshot {
     /// Formats a full 1-click `versyxdesk://pair?...` link containing the host address, port,
     /// display name, current Access Token, and pinned TLS SHA-256 certificate fingerprint.
     pub fn pairing_uri(&self) -> Result<String, String> {
-        use versyxdesk_core::desktop::discovery::{
-            PairingUri, format_pairing_uri, normalize_cert_fingerprint_hex,
-        };
         format_pairing_uri(&PairingUri {
             host: self.connect_ip.clone(),
             port: self.listen_port,
             name: Some(self.host_name.clone()),
             token: Some(self.access_token.clone()),
             fingerprint: normalize_cert_fingerprint_hex(&self.cert_fp),
+            ..Default::default()
+        })
+    }
+
+    /// Formats a QR-code `versyxdesk://pair?...` URI for a chosen host IP, token secret, and
+    /// optional advisory scope metadata (`role`, `expires_at_unix`).
+    ///
+    /// Fails closed if the host's pinned TLS SHA-256 certificate fingerprint is missing or invalid
+    /// so QR codes NEVER omit mandatory certificate pinning (`fp=`).
+    pub fn qr_pairing_uri(
+        &self,
+        host_ip: &str,
+        token: &str,
+        role: Option<TokenRole>,
+        expires_at_unix: Option<i64>,
+    ) -> Result<String, String> {
+        if token.trim().is_empty() {
+            return Err("Host access token is unavailable for QR code pairing.".to_string());
+        }
+        let fp = normalize_cert_fingerprint_hex(&self.cert_fp).ok_or_else(|| {
+            "Host TLS certificate fingerprint is unavailable for QR code pinning.".to_string()
+        })?;
+        format_pairing_uri(&PairingUri {
+            host: host_ip.to_string(),
+            port: self.listen_port,
+            name: Some(self.host_name.clone()),
+            token: Some(token.to_string()),
+            fingerprint: Some(fp),
+            role,
+            expires_at_unix,
         })
     }
 }
@@ -404,6 +460,7 @@ fn dispatch_ipc_request(shared: &SharedHostState, req: IpcRequest) -> IpcRespons
                 PermissionKind::AttendedSupport => shared.set_allow_attended_support(value),
                 PermissionKind::RemoteShell => shared.set_allow_remote_shell(value),
                 PermissionKind::FileBrowser => shared.set_allow_file_browser(value),
+                PermissionKind::Gamepad => shared.set_allow_gamepad(value),
                 PermissionKind::Quic => shared.set_allow_quic(value),
                 PermissionKind::PauseScreen => shared.set_pause_screen(value),
             }
@@ -1825,6 +1882,17 @@ mod tests {
             !legacy.listen_is_loopback,
             "legacy snapshot without listenIsLoopback must default to false"
         );
+        assert!(
+            !legacy.listen_is_non_lan,
+            "legacy snapshot without listenIsNonLan must default to false"
+        );
+
+        // Verify non-LAN bind classifier distinguishes Tailscale/WAN binds from wildcard,
+        // loopback, and private LAN binds.
+        assert!(is_non_lan_bind_addr("100.64.0.10:4685".parse().unwrap()));
+        assert!(!is_non_lan_bind_addr("0.0.0.0:4685".parse().unwrap()));
+        assert!(!is_non_lan_bind_addr("127.0.0.1:4685".parse().unwrap()));
+        assert!(!is_non_lan_bind_addr("192.168.1.20:4685".parse().unwrap()));
 
         // Modern payload with `hostVersion`, `allowAudio: false`, and `allowUiAutomation: false` round-trips cleanly.
         let mut modern = legacy;
@@ -2524,5 +2592,68 @@ mod tests {
         legacy_val["language"] = serde_json::Value::String("xx-FUTURE".into());
         let future_snap: HostSnapshot = serde_json::from_value(legacy_val).unwrap();
         assert_eq!(future_snap.language, LanguagePreference::System);
+    }
+
+    #[test]
+    fn ipc_m25_gamepad_permission_qr_uri_and_legacy_snapshot_compat() {
+        let mut fixture = SharedHostState::new_test_fixture();
+        fixture.cert_fp =
+            "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99"
+                .into();
+
+        // Default opt-in gamepad policy is false; snapshot exposes pairing_addresses.
+        let snap0 = HostSnapshot::from_shared(&fixture);
+        assert!(!snap0.allow_gamepad);
+        assert_eq!(snap0.active_gamepads, 0);
+        assert!(!snap0.pairing_addresses.is_empty());
+
+        // qr_pairing_uri includes pinned fp, chosen host IP, role, and exp.
+        let qr_uri = snap0
+            .qr_pairing_uri(
+                "192.0.2.10",
+                &snap0.access_token,
+                Some(TokenRole::SupportGuest),
+                Some(1_800_000_000),
+            )
+            .expect("qr uri");
+        assert!(qr_uri.contains("host=192.0.2.10"));
+        assert!(qr_uri.contains("fp=aabbccddeeff"));
+        assert!(qr_uri.contains("role=support_guest"));
+        assert!(qr_uri.contains("exp=1800000000"));
+
+        // Fail closed when cert_fp is missing/malformed or token is empty/whitespace.
+        assert!(snap0.qr_pairing_uri("192.0.2.10", "", None, None).is_err());
+        assert!(snap0.qr_pairing_uri("192.0.2.10", "   ", None, None).is_err());
+        let mut no_fp = snap0.clone();
+        no_fp.cert_fp.clear();
+        assert!(no_fp.qr_pairing_uri("192.0.2.10", "VXD-DEMO-1111-2222-3333", None, None).is_err());
+
+        // Framed SetPermission(Gamepad, true/false) IPC round-trip.
+        let on_wire = encode_framed_json(
+            &IpcRequest::SetPermission {
+                kind: PermissionKind::Gamepad,
+                value: true,
+            },
+            MAX_IPC_REQUEST_BYTES,
+        )
+        .unwrap();
+        let on_dec: IpcRequest = decode_framed_json(&on_wire, MAX_IPC_REQUEST_BYTES).unwrap();
+        match dispatch_ipc_request(&fixture, on_dec) {
+            IpcResponse::State { snapshot, .. } => assert!(snapshot.allow_gamepad),
+            other => panic!("expected State on Gamepad toggle on, got {other:?}"),
+        }
+
+        // Legacy HostSnapshot JSON without M25 fields deserializes cleanly with safe defaults.
+        let mut legacy_val = serde_json::to_value(HostSnapshot::from_shared(&fixture)).unwrap();
+        let obj = legacy_val.as_object_mut().unwrap();
+        obj.remove("pairingAddresses");
+        obj.remove("allowGamepad");
+        obj.remove("vigembusInstalled");
+        obj.remove("activeGamepads");
+        let legacy_snap: HostSnapshot = serde_json::from_value(legacy_val).unwrap();
+        assert!(legacy_snap.pairing_addresses.is_empty());
+        assert!(!legacy_snap.allow_gamepad);
+        assert!(!legacy_snap.vigembus_installed);
+        assert_eq!(legacy_snap.active_gamepads, 0);
     }
 }

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <cache-path
+        name="clipboard_images"
+        path="clipboard_images/" />
+    <cache-path
+        name="shared_downloads"
+        path="shared_downloads/" />
+</paths>

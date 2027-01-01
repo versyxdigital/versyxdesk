@@ -7,3 +7,7 @@ agent-activity/
 !.env.example
 .DS_Store
 Thumbs.db
+mobile/ios/Generated/
+mobile/ios/Frameworks/*.xcframework/
+mobile/android/app/src/main/java/uniffi/
+mobile/android/app/src/main/jniLibs/

@@ -431,6 +431,19 @@ fn main() -> anyhow::Result<()> {
         server_handle.local_addr
     );
 
+    // Sync opt-in Mobile AI Co-Pilot Companion Bridge (disabled by default: 0 sockets/tasks when off).
+    tokio_rt.block_on(async {
+        let cb_cfg = versyxdesk_core::store::config::CONFIG_STORE.get_companion_bridge_config();
+        if cb_cfg.enabled && cb_cfg.port != bound_port {
+            let status = versyxdesk_core::server::companion::COMPANION_BRIDGE
+                .sync_with_config()
+                .await;
+            if let Some(err) = status.last_error {
+                tracing::warn!("Mobile Companion Bridge startup failed: {err}");
+            }
+        }
+    });
+
     // Keep the Tokio runtime entered on the GPUI main thread so any in-process
     // session/agent call always has a live Tokio reactor.
     let _tokio_guard = tokio_rt.enter();
@@ -500,6 +513,7 @@ fn main() -> anyhow::Result<()> {
             .detach();
         });
 
+    versyxdesk_core::server::companion::COMPANION_BRIDGE.shutdown();
     versyxdesk_core::desktop::session_manager::SESSION_MANAGER.dispose_all();
     server_handle.shutdown();
     Ok(())

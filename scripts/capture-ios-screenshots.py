@@ -29,6 +29,7 @@ from typing import Dict, List, Optional, Tuple
 
 BUNDLE_ID = "digital.versyx.versyxdesk"
 
+# Canonical App Store display order (`01` .. `08`)
 SCREENS: List[str] = [
     "01_live_desktop",
     "02_mission_control",
@@ -38,6 +39,19 @@ SCREENS: List[str] = [
     "06_add_pc_pairing",
     "07_file_transfers",
     "08_security_vault",
+]
+
+# Grouped capture order: keeps the single Metal RemoteSessionView alive across all 3 session
+# screens (`01 -> 05 -> 07`), then transitions once to TabView (`02 -> 06 -> 08 -> 03 -> 04`).
+CAPTURE_ORDER: List[str] = [
+    "01_live_desktop",
+    "05_session_controls",
+    "07_file_transfers",
+    "02_mission_control",
+    "06_add_pc_pairing",
+    "08_security_vault",
+    "03_copilot_live",
+    "04_copilot_thread",
 ]
 
 
@@ -168,7 +182,7 @@ def strip_png_alpha_to_rgb(png_path: Path) -> None:
             else:
                 rgb = im.convert("RGB")
             tmp = png_path.with_suffix(".rgb.png")
-            rgb.save(tmp, format="PNG", optimize=True)
+            rgb.save(tmp, format="PNG", compress_level=3)
             os.replace(tmp, png_path)
     except ImportError:
         # macOS fallback if Pillow isn't installed in the calling Python interpreter
@@ -235,6 +249,87 @@ def boot_and_configure_simulator(udid: str, device_class: str) -> None:
     run_cmd(status_cmd, check=True)
 
 
+def dump_recent_crash_reports() -> None:
+    diag_dir = Path.home() / "Library" / "Logs" / "DiagnosticReports"
+    if not diag_dir.is_dir():
+        return
+    reports = sorted(
+        (p for p in diag_dir.iterdir() if "VersyxDesk" in p.name),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    if not reports:
+        return
+    latest = reports[0]
+    sys.stderr.write(f"[capture] Latest DiagnosticReport: {latest.name}\n")
+    try:
+        snippet = latest.read_text(encoding="utf-8", errors="replace")[:2400]
+        sys.stderr.write(snippet + "\n")
+    except OSError:
+        pass
+
+
+def capture_locale_once(
+    udid: str,
+    spec: LocaleSpec,
+    cmd_path: Path,
+    ready_path: Path,
+    locale_dir: Path,
+) -> Tuple[List[str], Optional[Tuple[int, int]]]:
+    run_cmd(["xcrun", "simctl", "terminate", udid, BUNDLE_ID], check=False)
+    time.sleep(0.5)
+    for p in (cmd_path, ready_path):
+        if p.exists():
+            p.unlink()
+
+    launch_cmd = [
+        "xcrun",
+        "simctl",
+        "launch",
+        udid,
+        BUNDLE_ID,
+        "-AppleLanguages",
+        f"({spec.apple_lang})",
+        "-AppleLocale",
+        spec.apple_locale,
+        "--versyx-screenshot-mode",
+        "--versyx-screenshot-locale",
+        spec.bcp47,
+        "--versyx-screenshot-screen",
+        CAPTURE_ORDER[0],
+    ]
+    run_cmd(launch_cmd, check=True)
+
+    locale_dir.mkdir(parents=True, exist_ok=True)
+    recorded_dims: Optional[Tuple[int, int]] = None
+
+    for idx, screen in enumerate(CAPTURE_ORDER):
+        s_t0 = time.monotonic()
+        if idx > 0:
+            atomic_write_json(cmd_path, {"screen": screen, "seq": idx})
+        wait_for_ready(
+            ready_path,
+            expected_screen=screen,
+            expected_locale=spec.bcp47,
+            expected_seq=idx,
+            timeout_s=60.0 if idx == 0 else 35.0,
+        )
+        time.sleep(0.25)
+
+        out_png = locale_dir / f"{screen}.png"
+        run_cmd(
+            ["xcrun", "simctl", "io", udid, "screenshot", "--type=png", "--mask=ignored", str(out_png)],
+            check=True,
+        )
+        strip_png_alpha_to_rgb(out_png)
+        w, h, _ = read_png_info(out_png)
+        if recorded_dims is None:
+            recorded_dims = (w, h)
+        print(f"[capture]     {spec.asc_locale}/{screen}.png ({w}x{h}, {time.monotonic() - s_t0:.1f}s)", flush=True)
+
+    return [f"{s}.png" for s in SCREENS], recorded_dims
+
+
 def capture_device_screenshots(
     device_class: str,
     app_path: Path,
@@ -264,55 +359,25 @@ def capture_device_screenshots(
         for spec in selected_locales:
             t0 = time.monotonic()
             print(f"[capture] Locale {spec.bcp47} -> ASC '{spec.asc_locale}' ...", flush=True)
-            run_cmd(["xcrun", "simctl", "terminate", udid, BUNDLE_ID], check=False)
-            for p in (cmd_path, ready_path):
-                if p.exists():
-                    p.unlink()
-
-            launch_cmd = [
-                "xcrun",
-                "simctl",
-                "launch",
-                udid,
-                BUNDLE_ID,
-                "-AppleLanguages",
-                f"({spec.apple_lang})",
-                "-AppleLocale",
-                spec.apple_locale,
-                "--versyx-screenshot-mode",
-                "--versyx-screenshot-locale",
-                spec.bcp47,
-                "--versyx-screenshot-screen",
-                SCREENS[0],
-            ]
-            run_cmd(launch_cmd, check=True)
-
             locale_dir = device_out / spec.asc_locale
-            locale_dir.mkdir(parents=True, exist_ok=True)
+
             captured_files: List[str] = []
-
-            for idx, screen in enumerate(SCREENS):
-                if idx > 0:
-                    atomic_write_json(cmd_path, {"screen": screen, "seq": idx})
-                wait_for_ready(
-                    ready_path,
-                    expected_screen=screen,
-                    expected_locale=spec.bcp47,
-                    expected_seq=idx,
-                    timeout_s=35.0 if idx == 0 else 20.0,
-                )
-                time.sleep(0.25)
-
-                out_png = locale_dir / f"{screen}.png"
-                run_cmd(
-                    ["xcrun", "simctl", "io", udid, "screenshot", "--type=png", "--mask=ignored", str(out_png)],
-                    check=True,
-                )
-                strip_png_alpha_to_rgb(out_png)
-                w, h, _ = read_png_info(out_png)
-                if recorded_dims is None:
-                    recorded_dims = (w, h)
-                captured_files.append(out_png.name)
+            max_attempts = 2
+            for attempt in range(1, max_attempts + 1):
+                try:
+                    captured_files, dims = capture_locale_once(udid, spec, cmd_path, ready_path, locale_dir)
+                    if dims is not None and recorded_dims is None:
+                        recorded_dims = dims
+                    break
+                except Exception as exc:
+                    sys.stderr.write(
+                        f"[capture] Attempt {attempt}/{max_attempts} failed for {spec.asc_locale}: {exc}\n"
+                    )
+                    dump_recent_crash_reports()
+                    if attempt == max_attempts:
+                        raise
+                    run_cmd(["xcrun", "simctl", "terminate", udid, BUNDLE_ID], check=False)
+                    time.sleep(2.0)
 
             elapsed = time.monotonic() - t0
             locale_results[spec.asc_locale] = captured_files

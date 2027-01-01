@@ -68,19 +68,19 @@ struct RemoteSessionView: View {
         onShowcaseViewModelReady: @escaping (SessionViewModel) -> Void,
         onDismiss: @escaping () -> Void
     ) {
-        _viewModel = StateObject(
-            wrappedValue: SessionViewModel(
-                spec: spec,
-                coreBridge: coreBridge,
-                keymapStore: keymapStore,
-                shareInbox: shareInbox,
-                keyDeck: keyDeck,
-                initialTouchMode: initialTouchMode,
-                naturalScrolling: naturalScrolling,
-                autoSyncClipboard: autoSyncClipboard,
-                controllerFallbackToKeymap: controllerFallbackToKeymap
-            )
+        let vm = SessionViewModel(
+            spec: spec,
+            coreBridge: coreBridge,
+            keymapStore: keymapStore,
+            shareInbox: shareInbox,
+            keyDeck: keyDeck,
+            initialTouchMode: initialTouchMode,
+            naturalScrolling: naturalScrolling,
+            autoSyncClipboard: autoSyncClipboard,
+            controllerFallbackToKeymap: controllerFallbackToKeymap
         )
+        vm.isScreenshotShowcaseMode = true
+        _viewModel = StateObject(wrappedValue: vm)
         self._pendingShareBatchId = pendingShareBatchId
         self.onDismiss = onDismiss
         self.showcaseControlsDetent = showcaseControlsDetent

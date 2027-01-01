@@ -1637,38 +1637,42 @@ struct ScreenshotShowcaseRootView: View {
 
     private func configureSessionViewModel(_ vm: SessionViewModel, for screen: ScreenshotScreenId) {
         sessionVmBox.value = vm
-        let transfers = demoTransfers
         Task { @MainActor in
             for _ in 0..<40 {
                 if vm.state.isConnected { break }
                 try? await Task.sleep(nanoseconds: 50_000_000)
             }
             try? await Task.sleep(nanoseconds: 80_000_000)
-            switch screen {
-            case .liveDesktop:
-                vm.applyScreenshotShowcaseState(
-                    expandedTelemetry: true,
-                    keyboardBar: .shortcuts,
-                    activeSheet: nil,
-                    transfers: []
-                )
-            case .sessionControls:
-                vm.applyScreenshotShowcaseState(
-                    expandedTelemetry: false,
-                    keyboardBar: nil,
-                    activeSheet: .controls,
-                    transfers: []
-                )
-            case .fileTransfers:
-                vm.applyScreenshotShowcaseState(
-                    expandedTelemetry: false,
-                    keyboardBar: nil,
-                    activeSheet: .fileTransfers,
-                    transfers: transfers
-                )
-            default:
-                break
-            }
+            applySessionStateImmediately(vm, for: screen)
+        }
+    }
+
+    @MainActor
+    private func applySessionStateImmediately(_ vm: SessionViewModel, for screen: ScreenshotScreenId) {
+        switch screen {
+        case .liveDesktop:
+            vm.applyScreenshotShowcaseState(
+                expandedTelemetry: true,
+                keyboardBar: .shortcuts,
+                activeSheet: nil,
+                transfers: []
+            )
+        case .sessionControls:
+            vm.applyScreenshotShowcaseState(
+                expandedTelemetry: false,
+                keyboardBar: nil,
+                activeSheet: .controls,
+                transfers: []
+            )
+        case .fileTransfers:
+            vm.applyScreenshotShowcaseState(
+                expandedTelemetry: false,
+                keyboardBar: nil,
+                activeSheet: .fileTransfers,
+                transfers: demoTransfers
+            )
+        default:
+            break
         }
     }
 
@@ -1763,12 +1767,19 @@ struct ScreenshotShowcaseRootView: View {
 
         switch screen {
         case .liveDesktop, .sessionControls, .fileTransfers:
-            if !(isInitialLaunch && activeScreen == screen) {
-                activeSessionLaunchId = UUID()
+            if wasSessionView, let existingVm = sessionVmBox.value {
+                // Reuse the live Metal session across 01_live_desktop -> 05_session_controls -> 07_file_transfers
+                // without tearing down and rebuilding MTKView/Metal pipelines 3x per locale.
+                activeScreen = screen
+                applySessionStateImmediately(existingVm, for: screen)
+            } else {
+                if !(isInitialLaunch && activeScreen == screen) {
+                    activeSessionLaunchId = UUID()
+                }
+                activeScreen = screen
             }
-            activeScreen = screen
             // Allow Metal frame upload + sheet presentation animation + layout settle
-            try? await Task.sleep(nanoseconds: 950_000_000)
+            try? await Task.sleep(nanoseconds: 850_000_000)
 
         case .missionControl:
             selectedTab = .targets

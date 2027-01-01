@@ -173,6 +173,9 @@ final class SessionViewModel: ObservableObject {
     private var userManuallyToggledAbr: Bool = false
     private var appliedLowBandwidthAbr: Bool? = false
     private var latestNetworkPath: NetworkPathWatcher.PathSnapshot?
+    #if DEBUG
+    var isScreenshotShowcaseMode: Bool = false
+    #endif
 
     init(
         spec: HostConnectionSpec,
@@ -236,11 +239,23 @@ final class SessionViewModel: ObservableObject {
             keymapStore.selectProfile(bound.id)
         }
 
-        let opus = try? coreBridge.makeOpusDecoder()
-        let player = MobileAudioPlayer(opusDecoder: opus)
-        player.setMuted(audioMuted)
-        if !audioMuted {
-            player.start()
+        #if DEBUG
+        let showcaseMode = isScreenshotShowcaseMode
+        #else
+        let showcaseMode = false
+        #endif
+
+        let player: MobileAudioPlayer
+        if showcaseMode {
+            // Avoid touching CoreAudio / AVAudioEngine in headless CI Simulator screenshot runs.
+            player = MobileAudioPlayer(opusDecoder: nil)
+        } else {
+            let opus = try? coreBridge.makeOpusDecoder()
+            player = MobileAudioPlayer(opusDecoder: opus)
+            player.setMuted(audioMuted)
+            if !audioMuted {
+                player.start()
+            }
         }
         self.audioPlayer = player
 
@@ -280,14 +295,18 @@ final class SessionViewModel: ObservableObject {
         )
         self.observerProxy = proxy
 
-        startPeripheralBridges()
+        if !showcaseMode {
+            startPeripheralBridges()
+        }
 
         do {
             let driver = try coreBridge.connectSession(spec: spec, observer: proxy)
             self.sessionDriver = driver
             self.hotInputState.setDriver(driver)
             self.syncHotInputGate()
-            startNetworkPathWatcher(driver: driver)
+            if !showcaseMode {
+                startNetworkPathWatcher(driver: driver)
+            }
             syncRendererViewport()
         } catch {
             let msg = error.localizedDescription

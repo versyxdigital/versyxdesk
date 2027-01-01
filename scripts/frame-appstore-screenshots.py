@@ -522,7 +522,7 @@ def frame_screenshot(
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     # App Store Connect requires RGB PNGs with NO alpha channel!
-    canvas.convert("RGB").save(out_path, format="PNG", optimize=True)
+    canvas.convert("RGB").save(out_path, format="PNG", compress_level=4)
     return canvas_w, canvas_h
 
 
